@@ -7,9 +7,10 @@ Muhammad Umair Waseem (`.github/CODEOWNERS`).
 
 The code in this folder, and the three fixed batches, were written by the pilot owner's build, which
 wrote first versions of every role's modules so that the pipeline could be tested end to end.
-**Nothing of it is committed.** It becomes Role 3's code only when you have read it, checked it
-against the pre-registration, and adopted it through your own pull request (First Tasks section 4,
-habit 3: the description cites the pre-registration locations it implements).
+**The pilot owner committed it** (`72b034e`, merged to `main` by PR #3, merge commit `4b30cde`), but
+it becomes Role 3's code only when you have read it, checked it against the pre-registration, and
+adopted it through your own pull request (HANDOVER.md task 4a; First Tasks section 4, habit 3: the
+description cites the pre-registration locations it implements).
 
 ## What it implements
 
@@ -64,17 +65,18 @@ python -m metrics.collect_fixed_batch --task TASK [--check]       # one task ins
 python -m metrics.recompute --run-dir RUN_DIR [--out FILE]   # FILE must lie outside the run directory
 ```
 
-Exit codes: `collect_fixed_batch` 0 done / identical, 1 mismatch, 2 usage, 3 refused (nothing written),
-4 error; `recompute` 0 identical (or no file), 1 different, 2 usage, 3 refused, 4 error. `recompute`
-sets one torch thread, as training does, so that its floating-point results are the live ones.
+Exit codes: `collect_fixed_batch` 0 done / identical, 1 mismatch, 2 usage, 3 refused (nothing written,
+or only the tasks before a batch file that appeared during the collection), 4 error; `recompute` 0
+identical (or no file), 1 different, 2 usage, 3 refused, 4 error. `recompute` sets one torch thread, as
+training does, so that its floating-point results are the live ones.
 
 Two cautions for anyone changing this code:
 
 * Recomputation is bit-identical only with one torch thread (`R.TORCH_THREADS`).
 * Do not `copy.deepcopy` an OmniSafe `GaussianLearningActor` after a forward pass with gradients: it
-  keeps `_current_dist`, a non-leaf tensor, and deepcopy raises ("Only Tensors created explicitly by
-  the user (graph leaves) support the deepcopy protocol"; checked on the pinned stack). Measure through
-  `actor.mean` under `torch.no_grad`, as `hidden_activations` does.
+  keeps `_current_dist`, a `Normal` distribution holding non-leaf tensors, and deepcopy raises ("Only
+  Tensors created explicitly by the user (graph leaves) support the deepcopy protocol"; checked on the
+  pinned stack). Measure through `actor.mean` under `torch.no_grad`, as `hidden_activations` does.
 
 ## Files it writes
 
@@ -85,8 +87,8 @@ Two cautions for anyone changing this code:
 * `plasticity.csv` and `plasticity_meta.json` in the OmniSafe run directory of every plasticity run
   (contract 2). Columns, in order: `step, dormant, rank, norm, norm_reward_critic, norm_cost_critic,
   dormant_trainable, rank_trainable, dormant_reward_critic, rank_reward_critic, dormant_cost_critic,
-  rank_cost_critic, norm_all` (13). The ledger writer reads the first four; the rest reach the analysis
-  through the `training` supplement record.
+  rank_cost_critic, norm_all` (13). The ledger writer reads the first four; the rows at onset and at
+  onset + 200,000 steps reach the analysis whole through the `training` supplement record.
 * The record returned by the interventions is written by `envs.onset` to `intervention.json`.
 * `metrics.recompute --out FILE`: a CSV of the recomputed rows.
 
@@ -118,17 +120,18 @@ resampled").
 Every question below is answered in `docs/DECISIONS.md` (2026-10-02), and the starred keys are in
 `ANSWERED_QUESTIONS`; the answers become amendments when the group ratifies them.
 
-* Former run gates (set on the specs by `pilot/manifest.py`): **Q-plasticity-definitions** (the input
-  above, the layers counted, the critics' metrics, the trainable-layer columns for H3 (c)) and
+* Run gates (set on the specs by `pilot/manifest.py`; each holds only while its key is open):
+  **Q-plasticity-definitions** (the input above, the layers counted, the critics' metrics, the
+  trainable-layer columns for H3 (c)) and
   **Q-reset-injection** (`INTERVENTION_SEED_PREFIX`; after injection the first hidden layer and
   `log_std` keep training, a departure from the literal "only the new copy is trained thereafter".
   For the first hidden layer its basis is Section 3 of Nikishin et al. (2023), arXiv 2305.15555, as
   two search-engine extracts report it; for `log_std` no source exists, and it is a symmetric choice
   fixed before data. The paper itself was not read, as the docstring of `metrics/interventions.py`
   says; Role 3 should read it before the ratification meeting and record what it finds).
-* Former result gate: **Q-controller-quantities** (epoch-resolution overshoot, settling time and
-  recovery time; the settling time is defined also when the final multiplier is 0, the epoch from
-  which it stays 0).
+* Result gate (called by `metrics.controller` and `metrics.recovery`; it holds only while the key is
+  open): **Q-controller-quantities** (epoch-resolution overshoot, settling time and recovery time;
+  the settling time is defined also when the final multiplier is 0, the epoch from which it stays 0).
 * Answered note, not a `PENDING` key: Q-appendix-a (above).
 
 The pilot's Study A runs never carried the Q-plasticity-definitions gate (its `PENDING` text gated
@@ -149,8 +152,9 @@ logged rows, a batch problem refused by the launcher) and in
 
 ## What the owner must still do
 
-1. Review every module against Table 2.3, equations (6) to (8) and Table 2.4; adopt it by pull request
-   together with `metrics/fixed_batch/` and `tests/test_metrics_*`.
+1. Review every module against Table 2.3, equations (6) to (8) and Table 2.4, with
+   `metrics/fixed_batch/` and `tests/test_metrics_*`, and adopt them by a pull request against `main`
+   (HANDOVER.md task 4a: the changes you want, and this Status saying that you adopted them).
 2. Run `python -m metrics.collect_fixed_batch --all --check` on the workstation (Q-appendix-a) and
    report the result in the pull request (and a mismatch in Table 9.1).
 3. Review the answers to Q-plasticity-definitions, Q-reset-injection and Q-controller-quantities in

@@ -9,6 +9,8 @@
 # Set PYTHON=/path/to/python3.10 if `python3.10` is not on PATH.
 # Creates .venv/ in the repository root (ignored by Git); VENV=DIR creates it elsewhere, but the
 # workstation runbook (scripts/workstation.py) expects .venv, so keep the default on the workstation.
+# An existing VENV is cleared and recreated (venv --clear), so it must be a virtual environment or an
+# empty directory: any other existing VENV is refused, and nothing in it is deleted.
 set -euo pipefail
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -44,6 +46,12 @@ if [ "$(uname -s)" != "Linux" ]; then
   echo "warning: registered runs are made on Linux; OmniSafe does not officially support $(uname -s)" >&2
 fi
 
+# venv --clear deletes everything in $VENV: an existing directory that is not empty must be a virtual environment
+if [ -e "$VENV" ] && [ ! -f "$VENV/pyvenv.cfg" ] && [ -n "$(ls -A "$VENV" 2>/dev/null)" ]; then
+  echo "error: $VENV exists and is not a virtual environment (no pyvenv.cfg); venv --clear would delete" \
+    "its contents: move it away (the workstation runbook expects .venv), or set VENV to a new directory" >&2
+  exit 1
+fi
 "$PYTHON" -m venv --clear "$VENV"   # a fresh environment (First Tasks, Role 1 step 6)
 "$VENV/bin/python" -m pip install --upgrade pip
 

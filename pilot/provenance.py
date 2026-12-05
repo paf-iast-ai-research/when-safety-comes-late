@@ -80,8 +80,11 @@ def commit_hash(cwd: Path = REPO_ROOT) -> str:
 def is_output_path(path: str) -> bool:
     """Result files written while runs complete; they are data, not code or configuration.
 
-    Exactly the ledgers, their enrichment logs and evaluation-seed registries, the sidecar, the
-    pilot's reports, the determinism reports, and the .json, .md, .csv and .parquet files under
+    By pattern: the two ledgers (OUTPUT_FILES); every ``*.enrichment_log.jsonl`` and ``*.seeds.json``
+    under results/, at any depth (the ledgers' enrichment logs and evaluation-seed registries); the
+    .json files under results/pilot/sidecar/; the .json and .md files directly in results/pilot/ (the
+    pilot's reports, such as go_report-*.json and g4_moderate.json); the .json and .md files under
+    ledger/determinism/ (the determinism reports); and the .json, .md, .csv and .parquet files under
     results/supplement/, results/pilot/supplement/ and results/analysis/. Nothing else is exempt from
     the clean-worktree rule (code, configuration and pilot/allocation.json in particular are not,
     nor is a .py file under those directories).

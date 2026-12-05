@@ -10,17 +10,20 @@
   factory imports it (nothing has trained; a name missing from a library too), and is a crash like
   any other error during training (Part 5.6).
 * A refusal raised by a plug-in or hook during training (an intervention refused at onset,
-  HANDOVER.md section 8; a result gate inside a hook) exits 5 and leaves the run directory as found, so the run stays
-  pending; the train log (stderr) records how many epochs were discarded and the traceback.
+  HANDOVER.md section 8; a result gate inside a hook) exits 5 and leaves the run directory as
+  found, so the run stays pending; the train log (stderr) records how many epochs were discarded
+  and the traceback.
 * Unless training had already gone non-finite (the log or the live state): then the run fails with
   that cause and keeps its output, as Part 5.6 excludes it (for example Role 3's injection refusing
   NaN weights at onset, metrics.interventions.plasticity_injection: torch.equal(nan, nan) is False).
 
 The harnesses and plug-ins are real module files on a temporary ``sys.path`` entry, loaded through
 the real ``pilot.contracts.load_evaluator`` and ``pilot.algorithms.load_plugin``; only the target
-they are registered under changes. The ``python -m pilot.launch`` tests run the launcher as
-``__main__``, as the scheduler starts it. The slow tests train a tiny PPO-Lagrangian (2,000 steps
-per epoch, 2 epochs) that refuses after one trained epoch.
+they are registered under changes, except in the plasticity-hook test (the real ``make_ppolag``)
+and the slow tests, which hand the launcher a factory directly (``load_plugin`` patched). The
+``python -m pilot.launch`` tests run the launcher as ``__main__``, as the scheduler starts it. The
+slow tests train a tiny PPO-Lagrangian (2,000 steps per epoch, 2 epochs) that refuses after one
+trained epoch.
 """
 
 from __future__ import annotations
@@ -38,7 +41,7 @@ import pytest
 from configs import registered as R
 from pilot import contracts, launch, manifest
 from pilot.manifest import RunSpec
-from test_core_launch import _det_spec, _trained_run
+from test_core_launch import _argv, _det_spec, _trained_run
 
 REPO = Path(__file__).resolve().parents[1]
 MISSING_METRICS = "metrics.wpcore_not_written_yet"  # a submodule of Role 3's package, never written
@@ -91,10 +94,6 @@ def _untrained_run(tmp_path: Path, spec: RunSpec) -> Path:
     run_dir.mkdir()
     (run_dir / "spec.json").write_text(spec.to_json())
     return run_dir
-
-
-def _argv(run_dir: Path, stage: str) -> list[str]:
-    return [stage, "--spec", str(run_dir / "spec.json"), "--run-dir", str(run_dir), "--allow-dirty"]
 
 
 def _left(run_dir: Path) -> list[str]:
@@ -276,7 +275,7 @@ def test_a_study_a_run_whose_plasticity_hook_is_not_written_yet_is_unavailable(h
     """The mixin's own lazy import (``_init_log``: ``from metrics.hook import install_plasticity_hook``,
     pilot/contracts.py contract 2) with the real ``make_ppolag``: Role 3's module not written yet, or written without the
     function, is exit 4 and leaves the run as found; never a crash that the scheduler would exclude
-    (Part 5.6) and replace with the next seed."""
+    (Part 5.6) and replace with the next unused seed."""
     pytest.importorskip("omnisafe")
     import pilot.algorithms as algorithms
 

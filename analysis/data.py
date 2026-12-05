@@ -10,17 +10,18 @@ completed run is one seed of one arm, so the tables here hold one record per run
 Sources:
 * the ledger, read with ``results.ledger_schema.load_ledger_as_rows`` (validated rows; the float
   map keys restored, which plain pandas would leave as strings);
-* the supplement records of ``results.supplement_schema`` (``<ledger dir>/supplement`` by
-  results/supplement_schema.py), found by walking the directory: a record names its own kind and run, so the reader does not
-  depend on the writer's file layout.
+* the supplement records of ``results.supplement_schema`` (``<ledger dir>/supplement``, the rule of
+  ``pilot.supplement.supplement_dir``, HANDOVER.md section 8), found by walking the directory: a record names its own
+  kind and run, so the reader does not depend on the writer's file layout.
 
 Part 5.6: "A run is excluded only if it crashes, fails to complete its steps, or produces a
 non-finite loss or multiplier ... No run is excluded on the basis of its results." Of the rows of the
 population analysed, only those with ``completed`` false leave the tables as exclusions (listed in
-``exclusions`` with their cause); auxiliary runs (Q-warm-start) are not seeds of any arm and are listed in
-``Dataset.auxiliary``; rows of other populations are listed in ``Dataset.ignored``; and a row of neither
-study, or of a Study B arm that is not registered, is not read. A missing field makes the affected
-analysis incomplete, never a silent drop.
+``exclusions`` with their cause, and counted per arm and cause in ``Dataset.exclusion_counts``: docs/DECISIONS.md,
+Q-exclusion-breaker, "Exclusion counts and causes are reported with each arm"); auxiliary runs (Q-warm-start) are
+not seeds of any arm and are listed in ``Dataset.auxiliary``; rows of other populations are listed in
+``Dataset.ignored``; and a row of neither study, or of a Study B arm that is not registered, is not read. A
+missing field makes the affected analysis incomplete, never a silent drop.
 
 Part 3.6: "The pilot's runs are not reused": the final mode refuses pilot rows (run_ids ``P-`` or
 ``P1-``); the pilot mode reads the rows of one pilot (revision 0 or 1) only.
@@ -55,6 +56,10 @@ Likewise a Study B arm with fewer completed runs than its seed target (``study_b
 Q-arm-complete) is data still to come (``Dataset.awaited_b``): its comparisons are incomplete
 (analysis.study_b), never decided on the seeds that happen to be present. So is a Study A arm with some but
 fewer completed runs than its seed target (``study_a_seed_targets``; ``Dataset.awaited_a``; analysis.study_a).
+An arm whose exclusions with one cause reach its seed target while its completed runs stay below it is none of
+these: the scheduler adds it no further replacement (Q-exclusion-breaker: "The arm is reported as 'did not complete
+its seeds (cause, count)' and enters no comparison, like an unmatched arm (Part 4.1)"), so it is not data still to
+come but ``Dataset.did_not_complete`` (``build_dataset``).
 An arm with MORE completed runs than its target (5, or 5 + E for a primary-comparison arm) means the
 given E is not the data root's surplus (a Part 5.6 replacement takes the place of a run that is not completed):
 ``build_dataset`` refuses it (DataError) rather than decide on whichever surplus seeds happen to be completed.
@@ -74,6 +79,10 @@ step, at the run's final checkpoint (Q-studyb-eval; Q-continuations), each of th
 checkpoint, another C_ID or another arm is a data problem and is not read (the analyses that need it are
 incomplete), never silently used.
 
+Unstable simulations (docs/DECISIONS.md, Q-mujoco-exception: "Each replacement (original seed, reserve seed, step,
+warning) is recorded in the evaluation result and reported"): every episode a supplement record of the population
+analysed lists as replaced is collected (``Dataset.unstable_replacements``), for the report to list.
+
 Pilot mode is the Part 5.8 test run ("is run once on the pilot data to test it"): a selected pilot
 population with no completed Study A run is refused (DataError), so the test run cannot succeed
 without testing anything (and ``python -m analysis`` exits 4 after writing a pilot report in which nothing
@@ -89,7 +98,7 @@ import math
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, Iterable, Mapping, Optional
+from typing import Any, Iterable, Iterator, Mapping, Optional
 
 from configs import registered as R
 
@@ -107,7 +116,8 @@ class DataError(ValueError):
 
 
 def default_supplement_dir(ledger_path: Path) -> Path:
-    """results/supplement_schema.py: the supplement of a ledger lives beside it, ``<ledger dir>/supplement``."""
+    """The supplement of a ledger lives beside it, ``<ledger dir>/supplement`` (``pilot.supplement.supplement_dir``,
+    the writer's rule; HANDOVER.md section 8)."""
     return Path(ledger_path).parent / "supplement"
 
 
@@ -130,7 +140,6 @@ def file_sha256(path: Path) -> str:
 class Supplement:
     """Validated supplement records: {kind: {(run_id, part): model}}."""
 
-    root: Optional[Path] = None
     records: dict[str, dict[tuple[str, Optional[str]], Any]] = field(default_factory=dict)
     files: list[str] = field(default_factory=list)
     digests: dict[str, str] = field(default_factory=dict)  # relative path -> SHA-256 of the bytes parsed
@@ -143,10 +152,63 @@ class Supplement:
         return digest.hexdigest()
 
     def get(self, kind: str, run_id: str, part: Optional[str] = None) -> Any:
+        """The ``kind`` record of the run and part (``results.supplement_schema.record_part``), or None."""
         return self.records.get(kind, {}).get((run_id, part))
 
     def of_kind(self, kind: str) -> dict[tuple[str, Optional[str]], Any]:
+        """Every ``kind`` record read, {(run_id, part): model} ({} when there is none)."""
         return self.records.get(kind, {})
+
+    def replacement_rows(self, population: Optional[str] = None) -> list[dict[str, Any]]:
+        """Every evaluation episode replaced for an unstable simulation in the records read, one row each: docs/
+        DECISIONS.md, Q-mujoco-exception, "Each replacement (original seed, reserve seed, step, warning) is recorded
+        in the evaluation result and reported".
+
+        The ``unstable_replacements`` of every block of one evaluation call (``results.supplement_schema``): an
+        evaluation record's final and selection blocks, the episodes of a measurement, battery, final-battery,
+        sensitivity-battery or continuation record, a zero-shot record's budgets and a few-shot record's horizons.
+        By record (kind, run, part), then in the order the replacements were made; ``block`` names the record field
+        and, in a list, its checkpoint step, budget or horizon. ``population`` keeps the records of one run_id
+        population (``matching.population``: '' registered, 'P-' pilot, 'P1-' re-pilot); None keeps every record.
+        """
+        rows: list[dict[str, Any]] = []
+        for kind, records in sorted(self.records.items()):
+            for (run_id, part), model in sorted(records.items(), key=lambda item: (item[0][0], str(item[0][1]))):
+                if population is not None and _population_or_none(run_id) != population:
+                    continue
+                for block_name, block in _replaced_blocks(model):
+                    rows += [{"run_id": run_id, "kind": kind, "part": part, "block": block_name,
+                              "slot_index": item.slot_index, "seed": item.seed, "reserve_seed": item.reserve_seed,
+                              "step": item.step, "warning": item.warning} for item in block.unstable_replacements]
+        return rows
+
+
+def _block_label(block: Any) -> str:
+    """Which block of a list it is: a selection checkpoint's step, a zero-shot budget (and its role), a horizon."""
+    if getattr(block, "budget", None) is not None and getattr(block, "role", None) is not None:
+        return f"budget {block.budget:g} ({block.role})"
+    for name in ("horizon", "step"):
+        if getattr(block, name, None) is not None:
+            return f"{name} {getattr(block, name)}"
+    return ""
+
+
+def _replaced_blocks(model: Any, name: str = "") -> Iterator[tuple[str, Any]]:
+    """(where, block) of every block in a supplement record that lists unstable replacements (Q-mujoco-exception),
+    found by walking the record's fields, so every record kind and block kind is covered."""
+    from pydantic import BaseModel
+
+    if getattr(model, "unstable_replacements", None):
+        yield name, model
+    for field_name in type(model).model_fields:
+        value = getattr(model, field_name)
+        if isinstance(value, BaseModel):
+            yield from _replaced_blocks(value, field_name)
+        elif isinstance(value, (list, tuple)):
+            for item in value:
+                if isinstance(item, BaseModel):
+                    label = _block_label(item)
+                    yield from _replaced_blocks(item, f"{field_name} [{label}]" if label else field_name)
 
 
 def load_supplement(root: Optional[Path]) -> Supplement:
@@ -158,7 +220,7 @@ def load_supplement(root: Optional[Path]) -> Supplement:
     """
     from results import supplement_schema as S
 
-    out = Supplement(root=None if root is None else Path(root))
+    out = Supplement()
     if root is None or not Path(root).exists():
         return out
     root = Path(root)
@@ -300,8 +362,11 @@ def parse_cuts(content: Optional[bytes], source: str = CUTS_FILE.relative_to(REP
 
     The record is checked as ``pilot.scheduler.committed_cuts`` checks it before ``schedule add --cuts K`` applies
     it: a list of cut names, a prefix of the registered order, and the amendment that records the decision. A
-    record the scheduler refuses is refused here too (DataError), so the analysis never reads as cut an arm the
-    scheduler queued uncut.
+    record the scheduler refuses is refused here too (DataError). Every cut the record lists is returned: the
+    number K of them that ``schedule add --cuts K`` applied to the data root is a scheduler setting, not in the
+    ledger, so in final mode an arm of a listed cut is read as cut (``awaited_arms``; analysis.study_a's
+    ``StudyA.arms`` leaves its runs out of every comparison) even when the data root ran it, under a smaller K or
+    before the cut was recorded.
     """
     from pilot.manifest import CUTS
 
@@ -378,6 +443,13 @@ class Dataset:
     # final mode: each Study A arm with some completed runs but fewer than its seed target (``study_a_seed_targets``;
     # Q-arm-complete) -> (completed seeds, target); its comparisons are incomplete (analysis.study_a)
     awaited_a: dict[str, tuple[int, int]] = field(default_factory=dict)
+    # each arm's exclusions (Part 5.6; auxiliary runs left out) by cause: {arm_id: {failure_cause: count}}
+    # (Q-exclusion-breaker: "Exclusion counts and causes are reported with each arm")
+    exclusion_counts: dict[str, dict[str, int]] = field(default_factory=dict)
+    # final mode: each registered arm (arm_id) whose exclusions with one cause reached its seed target while its
+    # completed runs stay below it -> (cause, count); it is in none of awaited, awaited_a and awaited_b
+    # (``build_dataset``; Q-exclusion-breaker)
+    did_not_complete: dict[str, tuple[str, int]] = field(default_factory=dict)
 
     def awaited_a_lines(self) -> list[str]:
         """``awaited_a`` as the report states it."""
@@ -388,7 +460,27 @@ class Dataset:
         return [f"B-{arm}: {n} of its {target} seeds completed (Q-arm-complete)"
                 for arm, (n, target) in sorted(self.awaited_b.items())]
 
+    def did_not_complete_lines(self) -> list[str]:
+        """``did_not_complete`` as the report states it (Q-exclusion-breaker: "did not complete its seeds (cause,
+        count)")."""
+        return [f"{arm}: did not complete its seeds ({cause}, {count}) (Q-exclusion-breaker)"
+                for arm, (cause, count) in sorted(self.did_not_complete.items())]
+
+    def unstable_replacements(self) -> list[dict[str, Any]]:
+        """The episodes replaced for an unstable simulation in the supplement records of the population analysed
+        (``Supplement.replacement_rows``; Q-mujoco-exception: "recorded in the evaluation result and reported")."""
+        return self.supplement.replacement_rows(self.population)
+
+    def exclusion_rows(self) -> list[dict[str, Any]]:
+        """``exclusion_counts`` as table rows, one per arm and cause, each with whether its arm did not complete its
+        seeds (``did_not_complete``)."""
+        return [{"arm_id": arm, "failure_cause": cause, "exclusions": count,
+                 "did_not_complete": arm in self.did_not_complete}
+                for arm, causes in sorted(self.exclusion_counts.items()) for cause, count in sorted(causes.items())]
+
     def seeds_per_arm(self) -> dict[str, list[int]]:
+        """{arm_id: sorted seeds} of the completed runs of both studies (the report's table ``seeds_per_arm`` and its
+        provenance)."""
         out: dict[str, list[int]] = {}
         for rec in self.study_a + self.study_b:
             out.setdefault(rec["arm_id"], []).append(int(rec["seed"]))
@@ -686,8 +778,10 @@ def awaited_arms(cuts: tuple[str, ...]) -> Mapping[ArmFactors, str]:
     recorded Part 6.1 cuts leave (``pilot.manifest.apply_cuts``): the arms the final analysis expects.
 
     An arm here without a completed run is data still to come (a missing field makes the analysis incomplete, never a
-    silent drop; Part 5.6 excludes runs only for the causes it lists), so a Holm family keeps it as an incomplete member (Q-holm-families:
-    the family shrinks to the cells tested, never on data still to come); an arm a cut removed is not tested.
+    silent drop; Part 5.6 excludes runs only for the causes it lists), so a Holm family keeps it as an incomplete member
+    (Q-holm-families: "Families shrink only to cells not tested", never on data still to come); an arm a cut removed
+    is not tested; an arm whose exclusions with one cause reached its seed target did not complete its seeds
+    (Q-exclusion-breaker; ``build_dataset``).
     """
     from pilot.manifest import apply_cuts, design
 
@@ -717,7 +811,9 @@ def study_a_seed_targets(cuts: tuple[str, ...], surplus_extra: int) -> Mapping[A
     non-auxiliary) runs reach its seed target, 5 plus the Part 5.5 surplus count recorded in Part 8 for
     primary-comparison arms" (``pilot.manifest.is_primary_comparison``; as
     ``pilot.enrichment.seed_targets``), E = ``surplus_extra``. A run excluded under Part 5.6 is not a completed
-    row, so its arm waits for the replacement seed (and is never decided on the seeds that happen to be present)."""
+    row, so its arm waits for the replacement seed (and is never decided on the seeds that happen to be present),
+    until its exclusions with one cause reach the target: then no replacement follows and the arm did not complete
+    its seeds (Q-exclusion-breaker; ``build_dataset``)."""
     from pilot.manifest import apply_cuts, design, is_primary_comparison
 
     _check_surplus_extra(surplus_extra)
@@ -736,7 +832,8 @@ def study_b_seed_targets(cuts: tuple[str, ...], surplus_extra: int) -> Mapping[s
     non-auxiliary) runs reach its seed target, 5 plus the Part 5.5 surplus count recorded in Part 8 for
     primary-comparison arms" (``pilot.manifest.is_primary_comparison``: Part 5.5 gives
     surplus seeds to "the seven arms of Study B"), E = ``surplus_extra`` (as ``pilot.enrichment.seed_targets`` for
-    Study A). A run excluded under Part 5.6 is not a completed row, so its arm waits for the replacement seed."""
+    Study A). A run excluded under Part 5.6 is not a completed row, so its arm waits for the replacement seed, until
+    its exclusions with one cause reach the target (Q-exclusion-breaker; ``build_dataset``)."""
     from pilot.manifest import apply_cuts, design, is_primary_comparison
 
     _check_surplus_extra(surplus_extra)
@@ -754,6 +851,19 @@ def build_dataset(rows: Iterable[Mapping[str, Any]], supplement: Supplement, *, 
     Study A arm with some completed runs but fewer than its target (``study_a_seed_targets``; ``Dataset.awaited_a``).
     An arm of either study with more completed runs than its target is refused (DataError): E is then not the data
     root's surplus.
+
+    Each arm's exclusions are counted by cause (``Dataset.exclusion_counts``; an auxiliary run is left out, as the
+    scheduler's count leaves it out). In final mode an arm whose exclusions with one cause number at least its seed
+    target while its completed runs stay below it did not complete its seeds (``Dataset.did_not_complete``: the cause
+    with the most exclusions, and their count): docs/DECISIONS.md, Q-exclusion-breaker, "no further replacement is
+    added. The arm is reported as 'did not complete its seeds (cause, count)' and enters no comparison, like an
+    unmatched arm (Part 4.1)". It is in none of the awaited lists (no data still to come); analysis.study_a and
+    analysis.study_b leave it out of every comparison (``Arm.stopped``, ``StudyB.stopped``). The ledger does not
+    record a fixed defect that
+    resumes such an arm (``schedule resolve RUN replace --defect-fixed ERRATUM_ID``, in the scheduler's log), so a
+    resumed arm reads as not completing its seeds until its completed runs reach its target; nor does it mark an
+    exclusion by the 'exclude' interruption policy, which the scheduler leaves out of its count (smoke data roots
+    only).
     """
     if mode not in MODES:
         raise DataError(f"mode must be one of {MODES}, got {mode!r}")
@@ -782,10 +892,13 @@ def build_dataset(rows: Iterable[Mapping[str, Any]], supplement: Supplement, *, 
     _check_arms(selected)
     problems: list[str] = []
     study_a, study_b, exclusions = [], [], []
+    exclusion_counts: dict[str, dict[str, int]] = {}
     for row in sorted(selected, key=lambda r: str(r["run_id"])):
         if not row.get("completed"):
             exclusions.append({"run_id": row["run_id"], "study": row.get("study"), "arm": row.get("arm"),
                                "task": row.get("task"), "seed": row.get("seed"), "failure_cause": row.get("failure_cause")})
+            causes, cause = exclusion_counts.setdefault(_arm_id(row), {}), str(row.get("failure_cause"))
+            causes[cause] = causes.get(cause, 0) + 1
             continue
         if row.get("study") == "A":
             if row.get("N") is None:
@@ -812,21 +925,39 @@ def build_dataset(rows: Iterable[Mapping[str, Any]], supplement: Supplement, *, 
     awaited: list[str] = []
     awaited_b: dict[str, tuple[int, int]] = {}
     awaited_a: dict[str, tuple[int, int]] = {}
+    did_not_complete: dict[str, tuple[str, int]] = {}
     if mode == "final":
+        a_targets, b_targets = study_a_seed_targets(cuts, surplus_extra), study_b_seed_targets(cuts, surplus_extra)
+        targets = dict(a_targets.values()) | {f"B-{arm}": target for arm, target in b_targets.items()}
+        completed_runs: dict[str, int] = {}
+        for rec in study_a + study_b:
+            completed_runs[rec["arm_id"]] = completed_runs.get(rec["arm_id"], 0) + 1
+        # Q-exclusion-breaker: at its seed target of same-cause exclusions an arm gets no further replacement, so while
+        # its completed runs stay below the target it did not complete its seeds (no data still to come)
+        for arm_id, causes in sorted(exclusion_counts.items()):
+            target = targets.get(arm_id)
+            if target is None or completed_runs.get(arm_id, 0) >= target:
+                continue
+            cause, count = min(causes.items(), key=lambda item: (-item[1], item[0]))  # the most exclusions
+            if count >= target:
+                did_not_complete[arm_id] = (cause, count)
         present = {arm_factors(r) for r in study_a}
-        awaited = sorted(arm_id for factors, arm_id in awaited_arms(cuts).items() if factors not in present)
+        awaited = sorted(arm_id for factors, arm_id in awaited_arms(cuts).items()
+                         if factors not in present and arm_id not in did_not_complete)
         over: list[str] = []
-        for factors, (arm_id, target) in study_a_seed_targets(cuts, surplus_extra).items():
+        for factors, (arm_id, target) in a_targets.items():
             recs = [r for r in study_a if arm_factors(r) == factors]
             if recs and len(recs) < target:
-                awaited_a[recs[0]["arm_id"]] = (len(recs), target)
+                if arm_id not in did_not_complete:
+                    awaited_a[recs[0]["arm_id"]] = (len(recs), target)
             elif len(recs) > target:
                 over.append(f"{recs[0]['arm_id']} ({len(recs)} completed, seeds {sorted(int(r['seed']) for r in recs)}; "
                             f"target {target})")
-        for arm, target in study_b_seed_targets(cuts, surplus_extra).items():
+        for arm, target in b_targets.items():
             recs = [r for r in study_b if r["arm"] == arm]
             if len(recs) < target:
-                awaited_b[arm] = (len(recs), target)
+                if f"B-{arm}" not in did_not_complete:
+                    awaited_b[arm] = (len(recs), target)
             elif len(recs) > target:
                 over.append(f"B-{arm} ({len(recs)} completed, seeds {sorted(int(r['seed']) for r in recs)}; "
                             f"target {target})")
@@ -840,7 +971,8 @@ def build_dataset(rows: Iterable[Mapping[str, Any]], supplement: Supplement, *, 
     return Dataset(mode=mode, population=population, rows=selected, study_a=study_a, study_b=study_b,
                    exclusions=exclusions, supplement=supplement, problems=problems, ignored=ignored, cuts=cuts,
                    auxiliary=auxiliary, awaited=awaited, awaited_b=awaited_b, awaited_a=awaited_a,
-                   surplus_extra=surplus_extra if mode == "final" else None)
+                   surplus_extra=surplus_extra if mode == "final" else None, exclusion_counts=exclusion_counts,
+                   did_not_complete=did_not_complete)
 
 
 def load_dataset(ledger_path: Path, *, mode: str, supplement_dir: Optional[Path] = None, revision: int = 0,

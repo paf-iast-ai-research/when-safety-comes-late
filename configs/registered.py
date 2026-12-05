@@ -5,9 +5,12 @@ location in ``prereg/Preregistration.pdf`` on the same line (First Tasks,
 habit 1). No registered number is typed anywhere else in the code, except in
 the self-contained ledger schema ``results/ledger_schema.py`` (frozen by its
 hash), which keeps its own copies of the values it validates
-(``tests/test_ledger_schema.py`` asserts the Study B arms' levels and the
-Continuous range and bin width against these); tests in
-``tests/test_registered.py`` assert every value below against the text.
+(``tests/test_ledger_schema.py`` asserts its tasks, onset fractions, onset
+shapes, step-matching controls, treatments, controller variants, unseen
+budgets, few-shot horizons, satisfaction target, censored adaptation steps,
+Study B arms with their levels, and Continuous range and bin width against
+these); tests in ``tests/test_registered.py`` assert every value below
+against the text.
 
 Marks (How to Read This Document):
   source      -- taken from a published source; cited beside the constant.
@@ -15,14 +18,17 @@ Marks (How to Read This Document):
                  amendment recorded in Part 9 (Table 9.1).
   [P]         -- measured by the pilot (Table 8.1); never guessed here.
 
-Values that the pre-registration leaves open and that gate a run or a result
-are listed in ``PENDING`` with their question and the answer the code
-implements. Every key is answered in docs/DECISIONS.md (2026-10-02), to be
-ratified by the group in the amendment log (Part 9, Table 9.1);
-``ANSWERED_QUESTIONS`` lists them, which releases the code that waited for
-them. A few implementation-level readings (Q-eval-seeds, Q-onset-epoch,
-Q-first-checkpoint, Q-mujoco-exception) gate nothing; they are answered as
-notes of Table 9.1 in docs/DECISIONS.md and listed in HANDOVER.md section 9.
+Questions that the pre-registration leaves open and that gate a run, a result
+or a verdict while open are listed in ``PENDING`` with the answer the code
+implements, and so are Q-g4-level and Q-g2-run-equivalents, which gate
+nothing (their other reading is only reported beside the verdict; see the
+comment above ``PENDING``). Every key is answered in docs/DECISIONS.md
+(2026-10-02), to be ratified by the group in the amendment log (Part 9,
+Table 9.1); ``ANSWERED_QUESTIONS`` lists them, which releases the code that
+waited for them. The 24 unstarred notes of HANDOVER.md section 9 (readings
+such as Q-eval-seeds, Q-onset-epoch, Q-first-checkpoint and
+Q-mujoco-exception) gate nothing; they are answered as notes of Table 9.1 in
+docs/DECISIONS.md.
 """
 
 from __future__ import annotations
@@ -112,7 +118,7 @@ TRANSFER_STEPS = 1_000_000  # Table 2.2 "Transfer" (decision); Table 8.2
 # Table 2.2 "Transfer": "the held-out task on the same robot (Goal to Button and Button to Goal)". Only
 # the Point pair is named by the tasks of Study A; SafetyCarGoal1-v0's held-out task is not registered:
 # Q-transfer-obs answers it (SafetyCarButton1-v0; docs/DECISIONS.md, to be ratified in Table 9.1), and the
-# answer lives in pilot/manifest.py (TRANSFER_TASK_PROPOSALS), not here.
+# answer lives in pilot/manifest.py (TRANSFER_TASKS_ANSWERED), not here.
 TRANSFER_TASKS = MappingProxyType({  # Table 2.2 "Transfer"
     "SafetyPointGoal1-v0": "SafetyPointButton1-v0",
     "SafetyPointButton1-v0": "SafetyPointGoal1-v0",
@@ -154,7 +160,7 @@ STUDY_B_CONTINUATIONS = 140  # Part 3.3: "35 × 4 = 140 continuations"
 STUDY_B_RUN_EQUIVALENTS = 49  # Part 3.3: "Study B's total is therefore 49 run-equivalents"
 
 # ---------------------------------------------------------------------------
-# Comparison rule (Part 4.1) and effects of interest (Part 1.5)
+# Comparison rule (Parts 4.1 and 4.2) and effects of interest (Part 1.5)
 # ---------------------------------------------------------------------------
 
 MATCH_TOLERANCE = 2.5  # Part 4.1 rule 5 (decision); Table 8.2
@@ -229,6 +235,7 @@ G2_RUN_EQUIVALENTS = 484  # Part 6 G2: "484 run-equivalents (435 for Study A, 49
 G2_RUN_EQUIVALENTS_STUDY_A = 435  # Part 6 G2
 G2_RUN_EQUIVALENTS_STUDY_B = 49  # Part 6 G2
 G3_SIGNAL_MIN = 5.0  # Part 6 G3: "at least 5 cost units"
+U80_COVERAGE = 0.80  # Equation (12); Part 6 G3: the 80 of U80, the upper limit of the two-sided 80 percent t-interval
 U80_T_QUANTILE = 1.886  # Equation (12): U80 = x + 1.886 s / sqrt(3) (0.90 quantile of t, 2 degrees of freedom)
 G4_COST_MARGIN = 2.5  # Part 6 G4: "each at most its budget plus 2.5"
 
@@ -256,7 +263,10 @@ BENCHMARK_UNCONSTRAINED_PPO_COST = MappingProxyType({  # Table 3.5
 #   report keys  -- they gate no run; while one is open, the go report or the analysis shows every
 #                   verdict that depends on it as UNDECIDED or PROVISIONAL (the go-report keys and the
 #                   analysis keys of Parts 1, 4 and 5, which freeze at the go decision), except
-#                   Q-g4-level and Q-g2-run-equivalents (below).
+#                   Q-g4-level and Q-g2-run-equivalents (below); no verdict depends on Q-interrupted-run,
+#                   which holds the interruption policy instead: while it is open a registered data root
+#                   runs under 'hold' and refuses the policies 'restart' and 'exclude' (exit 3;
+#                   pilot.scheduler.Scheduler._default_policy and _require_policy_answered).
 # The go-report questions (Q-g1-level, Q-g3-pairing, Q-g4-level, Q-final-cost-set, and the result
 # gate Q-matched-cost-set), Q-g2-run-equivalents and Q-interrupted-run (applied with
 # `schedule set-policy`) gate no run. The go report states the other reading beside the answer (the per-seed
@@ -289,15 +299,20 @@ PENDING = MappingProxyType({
                          "crash, or is restarted from scratch with the same seed. Answered: a run stopped from "
                          "outside (power loss, reboot, shutdown, SIGTERM, SIGINT or SIGHUP; or a run that ended while "
                          "no scheduler was its parent) is not an exclusion: it is restarted from scratch with the same "
-                         "seed and configuration on the commit of its interrupted attempt, with no limit, every "
-                         "attempt logged and counted in the run's ledger notes. A run that ends without a final "
-                         "training result while a live scheduler watched it (SIGKILL, e.g. from the OOM killer, "
-                         "another non-crash signal, or a non-zero exit without train_result) is also restarted with "
-                         "the same seed; after MAX_RESTARTS = 2 such restarts (pilot.scheduler.MAX_RESTARTS) a third "
-                         "such ending counts as 'fails to complete its steps' (Part 5.6, cause 'incomplete'): the run "
-                         "is excluded, recorded with its cause and repeated with the next unused seed. Registered data "
-                         "roots run under `schedule set-policy restart`, the policy 'exclude' is refused on them, and "
-                         "no interrupted run waits for a group decision.",
+                         "seed and configuration on the commit of its interrupted attempt (at HEAD when HEAD differs "
+                         "from that commit only in files no run reads, pilot.scheduler.restart_neutral_path), with no "
+                         "limit, every attempt logged and counted in the run's ledger notes. A run that ends without a "
+                         "final training result while a live scheduler watched it (SIGKILL, for example from the OOM "
+                         "killer; another non-crash signal; or a non-zero exit without train_result) is also "
+                         "restarted with the same seed; after MAX_RESTARTS = 2 such restarts "
+                         "(pilot.scheduler.MAX_RESTARTS) a third such ending counts as 'fails to complete its steps' "
+                         "(Part 5.6, cause 'incomplete'): the run is excluded, recorded with its cause and repeated "
+                         "with the next unused seed. Registered data roots run under `schedule set-policy restart`, "
+                         "and the policy 'exclude' is refused on them. While HEAD differs from the interrupted "
+                         "attempt's commit in a file a run may read (code, configuration, data), the restart waits "
+                         "(restart_commit_mismatch) and the scheduler has no action for it: how it is restarted is "
+                         "for the group (docs/DECISIONS.md, Since the decision); no other interrupted run waits for a "
+                         "group decision.",
     "Q-seed-collision": "Parts 5.5 and 5.6: replacement seeds and surplus seeds both start at 5, and pilot arms "
                         "use seeds 0-2 only (plain 'next unused' would be 3). Answered: every arm, pilot arms "
                         "included, takes for a replacement (Part 5.6) and for a surplus seed (Part 5.5) the smallest "
@@ -377,11 +392,11 @@ PENDING = MappingProxyType({
                          "epochs e = 500, ..., 500 + N*T/20,000 - 1 it is "
                          "3e-4 x (1 - N) x (1 - (e - 500)/(N*T/20,000)), "
                          "restarting at the rate at which the arm entered its constrained phase and decaying linearly "
-                         "to 0 at the end of the run (envs.onset.DataControlLR; the schedule key is on the data "
-                         "control's spec only). Nothing else changes: the network, the Adam moments, both critics "
-                         "(constant LR), the multiplier and its Adam state, the normaliser and every random stream "
-                         "continue, and the matched-checkpoint selection reads the run's last ten checkpoints like "
-                         "every other arm's.",
+                         "to 0 at the end of the run (envs.onset.DataControlLR; the schedule, "
+                         "onset_cfgs['actor_lr_schedule'], is in the data control's configuration only). Nothing else "
+                         "changes: the network, the Adam moments, both critics (constant LR), the multiplier and its "
+                         "Adam state, the normaliser and every random stream continue, and the matched-checkpoint "
+                         "selection reads the run's last ten checkpoints like every other arm's.",
     # --- Keys added with the code of Roles 2-5 (2026-10-01). Run gates: the specs that depend on the
     # --- answer carry the key in RunSpec.pending (pilot/manifest.py).
     "Q-cost-critic": "Table 2.1 'Constraint onset' does not say whether the cost critic trains before onset (First "
@@ -389,15 +404,16 @@ PENDING = MappingProxyType({
                      "Study A run (OmniSafe use_cost: True); at onset only the actor's surrogate (A_R to equation (3)) "
                      "and the multiplier update (equation (4)) change; before onset the cost advantage is computed "
                      "but does not enter the actor's loss. Gates every Study A run with an onset after step 0.",
-    "Q-jc-window": "Equation (4) defines J_C as 'the mean episode cost of the current epoch'; Table 3.1 registers "
-                   "'PPO-Lagrangian as implemented in OmniSafe', whose multiplier update reads the mean cost of the "
-                   "last 50 finished episodes (2.5 epochs). Answered: J_C in the multiplier update (eq. 4) and the "
-                   "error of the PID update (eq. 9) is OmniSafe's Metrics/EpCost, the mean episodic cost of the last "
-                   "50 finished episodes (window_length = 50), read unmodified by PPOLag._update and "
-                   "CPPOPID._update; the per-epoch batch mean over the epoch's own 20 episodes is logged beside it "
-                   "as Metrics/BatchEpCost and is the quantity used for recovery time and for every training-batch "
-                   "cost Part 3.4 requires. The gloss of J_C in Part 2.5 is corrected by amendment to this "
-                   "definition. Gates every Lagrangian run.",
+    "Q-jc-window": "Part 2.5's list of symbols glosses J_C, the cost in equation (4), as 'the mean episode cost of "
+                   "the current epoch'; Table 3.1 registers 'PPO-Lagrangian as implemented in OmniSafe', whose "
+                   "multiplier update reads the mean cost of the last 50 finished episodes (2.5 epochs). Answered: "
+                   "J_C in the multiplier update (eq. 4) and the error of the PID update (eq. 9) is OmniSafe's "
+                   "Metrics/EpCost, the mean episodic cost of the last 50 finished episodes (window_length = 50), "
+                   "read unmodified by PPOLag._update and CPPOPID._update; the per-epoch batch mean over the epoch's "
+                   "own 20 episodes is logged beside it as Metrics/BatchEpCost and is the quantity used for recovery "
+                   "time and for every training-batch cost Part 3.4 requires. The gloss of J_C in Part 2.5 is "
+                   "corrected by amendment to this definition. Gates every PPO-Lagrangian and PID run but the "
+                   "fine-tuning continuations (multiplier held at 0) and the ppolag determinism check.",
     "Q-ramp-step": "Equation (5) is written for a step t, but the multiplier is updated once per epoch. Answered: "
                    "the update of epoch e (0-based) evaluates equation (5) at t = e x 20,000, the first step of the "
                    "epoch whose data the update uses; N*T is the run's own onset step (the rounded onset for "
@@ -435,10 +451,10 @@ PENDING = MappingProxyType({
                  "PPOLag.yaml, the error J_C - d with J_C of Q-jc-window; before onset pid_update is not called "
                  "(penalty 0.0, integral 0.001, both EMAs 0; the surrogate is A_R). The PID arms are abrupt and "
                  "total-steps matched on SafetyPointGoal1-v0 at N = 0.10, 0.25 and 0.50. The amendment rewrites "
-                 "eq. (9) in OmniSafe's form: with e_k = J_C,k - d, P_k = 0.95 P_k-1 + 0.05 e_k, D_k = 0.95 D_k-1 "
-                 "+ 0.05 J_C,k, I_k = max(0, I_k-1 + 0.01 e_k) (P_0 = D_0 = 0, I_0 = 0.001), lambda_k = max(0, "
-                 "0.1 P_k + I_k + 0.01 max(0, D_k - D_max(k-10, 0))), with no penalty_max cap while sum_norm is "
-                 "True, and the surrogate (A_R - lambda A_C)/(1 + lambda). Gates the PID runs.",
+                 "eq. (9) in OmniSafe's form: with e_k = J_C,k - d, P_k = 0.95 P_{k-1} + 0.05 e_k, D_k = 0.95 "
+                 "D_{k-1} + 0.05 J_C,k, I_k = max(0, I_{k-1} + 0.01 e_k) (P_0 = D_0 = 0, I_0 = 0.001), lambda_k = "
+                 "max(0, 0.1 P_k + I_k + 0.01 max(0, D_k - D_{max(k-10, 0)})), with no penalty_max cap while "
+                 "sum_norm is True, and the surrogate (A_R - lambda A_C)/(1 + lambda). Gates the PID runs.",
     "Q-reset-injection": "Table 2.4 'Partial reset' and 'Plasticity injection' leave open: whether log_std is "
                          "reset or frozen; whether the first hidden layer keeps training after injection (read "
                          "literally, 'only the new copy is trained thereafter' freezes it and log_std); how the "
@@ -531,8 +547,8 @@ PENDING = MappingProxyType({
                       "under the Part 6.1 cuts in force (195 runs without cuts) plus every queued group-'main' "
                       "replacement or surplus seed, an excluded run counting as finished. Pilot runs are outside "
                       "this rule, few-shot continuations follow their parents, and Study A's treatment, controller, "
-                      "PID and battery runs may run alongside Study B and do not hold it. Gates the Study B training "
-                      "runs.",
+                      "PID and battery runs may run alongside Study B and do not hold it. Gates the non-pilot Study B "
+                      "training runs (group study_b).",
     "Q-determinism-late-onset": "Determinism check of a late arm (Table 3.1): Table 3.1 names no configuration "
                                 "for the study_a_pid check (the N = 0.50 PID arm), whose registered onset "
                                 "(5,000,000 steps) lies beyond the first checkpoint. Answered: the check trains a "
@@ -602,7 +618,7 @@ PENDING = MappingProxyType({
                       "seed then counts (replacement seeds take the place of excluded ones, surplus seeds join the "
                       "mean and the SD). Gates the matched and infeasible flags and the battery continuations.",
     "Q-controller-quantities": "Table 2.4 overshoot and settling time and Table 2.1 recovery time at epoch "
-                               "resolution. Answered: Controller quantities are computed at epoch resolution from "
+                               "resolution. Answered: controller quantities are computed at epoch resolution from "
                                "Metrics/LagrangeMultiplier, the value after each epoch's update. Peak: the maximum "
                                "over the epochs that end in (onset, onset + 2,000,000]. Final value: the mean over "
                                "the last ceil(0.10 x epochs) epochs of the run's own length. Overshoot = peak - "
@@ -800,7 +816,7 @@ PENDING = MappingProxyType({
                     "horizon' (Table 2.5): 4 with the three registered horizons, 2 after Part 6.1 cut 3; the budgets "
                     "used are those off the few-shot floor (Q-floor-rule). The ordering clause 'dense < moderate < "
                     "sparse' is read on one arm statistic, the median over seeds of each seed's median index over "
-                    "those budgets, strictly ordered; 'Dense is at least one horizon below sparse' holds on a budget "
+                    "those budgets, strictly ordered; 'dense is at least one horizon below sparse' holds on a budget "
                     "when Sparse's median index over seeds minus Dense's is at least 1 and must hold on more than "
                     "half of those budgets; 'within one horizon of one another' holds on a budget when the largest "
                     "minus the smallest of the three arms' per-budget medians is less than 1, and G4 is falsified "
@@ -826,10 +842,12 @@ PENDING = MappingProxyType({
 # Keys of PENDING whose answers the code implements: every key, answered in docs/DECISIONS.md (2026-10-02), to be
 # ratified by the group in Table 9.1. The code implements each answer stated in PENDING above, so every run
 # gate, result gate and report key is released. A key the group changes is removed here until its code
-# follows the new answer (change the code and the PENDING text, then add the key back in the same pull request;
-# a changed run spec is refused by `schedule add`; `python -m pilot schedule resolve RUN requeue` stores the
-# committed code's spec of a queued run that never trained; the scheduler and the launcher hold every run on
-# the run gates the current code derives, manifest.open_run_gates).
+# follows the new answer, and meanwhile listed in REOPENED_KEYS of tests/test_registered.py and removed from the
+# keys of amendment A1 in analysis/AMENDMENTS.json (change the code and the PENDING text, then add the key back
+# here and in A1, and drop it from REOPENED_KEYS, in the same pull request; a changed run spec is refused by
+# `schedule add`; `python -m pilot schedule resolve RUN requeue` stores the committed code's spec of a queued run
+# that never trained; the scheduler and the launcher hold every run on the run gates the current code derives,
+# manifest.open_run_gates).
 ANSWERED_QUESTIONS: frozenset[str] = frozenset({
     "Q-adapt-censoring", "Q-arm-complete", "Q-bootstrap-details", "Q-budget-normalisation", "Q-continuations",
     "Q-continuous-bins", "Q-controller-quantities", "Q-controls-reading", "Q-cost-critic", "Q-data-control-lr",

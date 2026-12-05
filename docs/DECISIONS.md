@@ -2,7 +2,8 @@
 
 ## What this file is
 
-This file answers every open question that the code of this repository had left to the group:
+This file answers every open question that the code of this repository had left to the group (three cases that it still
+leaves to the group are named after the list):
 
 - the 54 keys of `PENDING` in `configs/registered.py`, marked *starred* below (while open, each held runs or results,
   or left verdicts undecided or provisional, except Q-g4-level and Q-g2-run-equivalents, whose other reading is only
@@ -10,6 +11,15 @@ This file answers every open question that the code of this repository had left 
 - the 24 unstarred notes of HANDOVER.md §9, marked *note* (readings the code documented without holding anything);
 - three extra items: the ledger-schema amendment (X-ledger-schema-amendment), and what can and cannot be decided
   about the machine-hour allocation (X-allocation) and the registration record (X-registration).
+
+Three cases stay with the group. An excluded few-shot or battery continuation, a case found later, is not decided
+here: it follows its parent's seed and checkpoint, so it is never replaced, and the group decides it by an amendment
+(Table 9.1; `pilot/scheduler.py`, HANDOVER.md task 32). The rerun of the completed runs that a defect fix which is
+not bit-for-bit neutral affects is decided (Q-exclusion-breaker), but the scheduler has no action for it (it never
+re-runs a completed run), so the group carries it out before any affected result is used (HANDOVER.md task 32). A
+restarted run whose interrupted attempt ran on a commit whose code a run imports, configuration or data HEAD has
+since changed waits (restart_commit_mismatch); the scheduler has no action for it, and how it is restarted is for
+the group (Q-interrupted-run, Since the decision; HANDOVER.md task 32).
 
 The answers were decided on 2026-10-02, before any pilot or registered run, so every result that rests on them stays
 confirmatory (Part 8.2). Each section below is a draft row, or group of rows, for the amendment log (Part 9,
@@ -39,17 +49,19 @@ of Ji et al. (2024) must be copied by the group (Q-appendix-a).
 
 ## Status
 
-The code implements every answer, and `ANSWERED_QUESTIONS` in `configs/registered.py` lists all 54 starred keys, so
-no run, result or verdict waits on a question any more. The answers are nevertheless not amendments until the group
-ratifies them:
+The code implements every answer (the rerun of Q-exclusion-breaker aside, a step for the group: above), and
+`ANSWERED_QUESTIONS` in `configs/registered.py` lists all 54 starred keys, so no run, result or verdict waits on a
+question any more. The answers are nevertheless not amendments until the group ratifies them:
 
 1. At one meeting the group reads this file, approves or changes each row, and enters the rows in Table 9.1 with the
    hash of the commit that records them (guidance at the end of this file).
 2. Role 4 completes the analysis amendment `A1` already entered in `analysis/AMENDMENTS.json` (all 54 keys, `data_seen`
    false): it enters the hash of the commit that records the ratification (null, "not yet recorded", until then) and
    the approval, and removes a key the group changes until its code follows.
-3. The code is merged only after that meeting. If the group changes an answer, the code that implements it changes in
-   the same pull request (HANDOVER.md task 11).
+3. The code was merged into `main` before that meeting (pull request #3, merge commit `4b30cde`, 2026-10-02); the
+   answers it implements stay unratified until the meeting. If the group changes an answer, its key is reopened until
+   the code that implements the new answer and its `PENDING` text follow in a later pull request (the steps are in
+   `configs/registered.py`, above `ANSWERED_QUESTIONS`; HANDOVER.md task 11).
 
 ## What stays with people
 
@@ -58,7 +70,14 @@ ratifies them:
   run and recorded; the search is a person's work.
 - The machine-hour allocation: one number that only the group can give (X-allocation).
 - The registration tag and Table 9.0 (values at the end of this file; X-registration).
+- The PPO-Lagrangian reward on SafetyPointGoal1-v0 from the benchmark table of Ji et al. (2024), in the latest arXiv
+  version that Part 3.5's Lagrangian values come from: an Appendix A item that could not be read from the sandbox.
+  The group copies it from the paper, commits it and records it in Table 9.1 with its path, SHA-256 and source, like
+  the other Appendix A items, before the first pilot run (Q-appendix-a).
 - The runs on the workstation, one command each in the runbook `scripts/workstation.py` (HANDOVER.md §4 and §7).
+- The three cases named at the top: an amendment for an excluded few-shot or battery continuation, should one occur,
+  the rerun of the completed runs that a defect fix which is not bit-for-bit neutral affects (Q-exclusion-breaker),
+  and how a restart held by restart_commit_mismatch is carried out (Q-interrupted-run, Since the decision).
 
 ## Confidence
 
@@ -84,9 +103,10 @@ value itself is a fixed design choice, made before data and the same for every a
 
 ## Decisions that change an earlier proposal
 
-24 of the 81 answers change what was proposed before (decision ADOPT_MODIFIED), and the code was changed to match.
-X-allocation could not be decided by analysis. Every other answer adopts the earlier proposal; for Q-surplus-arm-set
-it does so after a dispute.
+24 of the 81 answers change what was proposed before (decision ADOPT_MODIFIED), and the code was changed to match,
+except for X-registration, whose change is a rule for people: the scheduler does not check it, and the runbook checks
+only what it can see at HEAD (its `registration-record` step). X-allocation could not be decided by analysis. Every
+other answer adopts the earlier proposal; for Q-surplus-arm-set it does so after a dispute.
 
 | Key | What changed | Why |
 |---|---|---|
@@ -95,7 +115,7 @@ it does so after a dispute.
 | Q-continuations | Under cut 3 a shortened few-shot continuation keeps the 1,000,000-step schedule and stops at 200,000 steps (was: its own 200,000-step schedule). | Its reading must equal the full continuation's first horizon (Part 6.1, cut 3). |
 | Q-controller-quantities | Settling time is defined also when the final multiplier is 0. | The registered definition is defined there (the band around 0 is {0}). |
 | Q-mujoco-exception | An unstable episode is replaced from a reserve seed sequence, at most 5 per evaluation call (was: the evaluation fails and the group decides). | Keeps the registered 100 episodes; no choice after data. |
-| Q-search-before-pilot | A "partial" outcome's narrowing amendment must be committed before the pilot's Study B runs; determinism checks are not Study B runs. | Table C.1: "recorded before the first run". |
+| Q-search-before-pilot | A "partial" outcome's narrowing amendment must be ratified and committed before the pilot's Study B runs; determinism checks are not Study B runs. | Table C.1: "recorded before the first run". |
 | Q-search-depth | The result order is fixed with the depth (relevance; "Relevance" in arXiv); citation lists are screened in full with their length recorded. | A 50-deep cut means something only on a ranked list. |
 | Q-search-citations | Both lists of every work citing Yao et al. are screened, not only those of works read in full; duplicates still count; a Google Scholar fallback. | "Every paper that cites it" (Table C.1). |
 | Q-interrupted-run | Outages are restarted without limit; a third ending of process origin is an exclusion ('incomplete') with a replacement; SIGHUP counts as an outage; `exclude` is refused (was: held for the group after 2 restarts). | No decision about one run after data exist (Part 5.6). |
@@ -264,7 +284,7 @@ clipped step back into Adam's moments (not in the text); reading "current value"
 (circular).
 
 **Implemented in.** No code change: `envs.onset.rate_limit` and `RateLimitedLagrange.update_lagrange_multiplier`
-(logs `Onset/MultiplierProposed`).
+(records the pre-clip value, which `OnsetMixin._update` logs as `Onset/MultiplierProposed`).
 
 ### Q-pid-eq9 (starred)
 
@@ -595,7 +615,7 @@ re-learning); a random initialisation of the new columns (perturbs the parent di
 statistics from the target task's batch (an extra data source); another held-out task for CarGoal1.
 
 **Implemented in.** No code change: `envs.continuations.transfer_map`, `TransferMap`, `_map_first_layer`,
-`_map_normaliser` and `map_state_for_transfer`; `pilot.manifest.TRANSFER_TASK_PROPOSALS` and `transfer_task`.
+`_map_normaliser` and `map_state_for_transfer`; `pilot.manifest.TRANSFER_TASKS_ANSWERED` and `transfer_task`.
 
 ### Q-hazard (starred)
 
@@ -737,8 +757,10 @@ arm's later seeds.
 **Rejected.** Matching on seeds 0 to 4 and adding surplus seeds afterwards; flagging an arm as soon as five seeds
 complete; waiting for every arm of the task (delay without protection).
 
-**Implemented in.** No code change: `pilot.enrichment.seed_targets` and `arm_readiness`;
-`analysis.matching.match_arms`; `analysis.data.study_a_seed_targets`.
+**Implemented in.** `pilot.enrichment.seed_targets` and `arm_readiness`, with the data root's stored surplus seeds
+(`_check_surplus`: `--surplus-extra` must equal them, and `enrich match` and `enrich sensitivity-battery` refuse a
+data root without a scheduler state, `NO_SCHEDULER_STATE`); `analysis.matching.match_arms`;
+`analysis.data.study_a_seed_targets`.
 
 ### Q-controller-quantities (starred)
 
@@ -816,8 +838,10 @@ are disjoint by construction and below 2^32, as Safety-Gymnasium requires.
 **Rejected.** Seeds derived from each run's seed (loses the pairing across arms); small bases such as 100 + i (risk
 of collision with training seeds).
 
-**Implemented in.** No code change: `envs.evaluation.selection_seeds`, `measurement_seeds`, `hazard_layout_seeds`
-and `hazard_episode_seeds`; `pilot.contracts.check_canonical_seeds`.
+**Implemented in.** `envs.evaluation.selection_seeds`, `measurement_seeds`, `hazard_layout_seeds` and
+`hazard_episode_seeds`; `pilot.contracts.check_canonical_seeds` and `check_canonical_seed_sets` (the selection and
+measurement sets of every completed run, `pilot.ledger_writer`; the hazard episode and layout seeds of a battery
+result, checked together with its other sets, `pilot.enrichment.BatteryResult.seed_sets`).
 
 ### Q-mujoco-exception (note)
 
@@ -855,7 +879,14 @@ returned; dropping it (99 episodes); imputing a maximum cost.
 
 **Implemented in.** `envs.evaluation.reserve_seeds`, `unstable_replacements`, `EvalEnv._check_stable` and
 `run_episode`, `Replacement`, `MujocoInstabilityError`; `pilot.contracts.RESERVE_SEED_OFFSET` and
-`MAX_UNSTABLE_EPISODES`.
+`MAX_UNSTABLE_EPISODES`; reported by `analysis.data.Supplement.replacement_rows` / `Dataset.unstable_replacements`
+and `analysis.report` (section 'Episodes replaced for an unstable simulation (Q-mujoco-exception)', table
+`unstable_replacements`, `analysis.json` key `unstable_replacements`); for go condition G4's two inputs, which are
+not supplement records (the g4-measure output and the unconstrained pilot run's sidecar,
+`pilot.ledger_writer._sidecar_evaluation`), by `pilot.go_decision.report` (G4's values
+`moderate_unstable_replacements` and `unconstrained_unstable_replacements`; `python -m pilot go`); in the enrichment
+commands a held evaluation holds only its own run or continuation, the others are written and the command then fails
+naming it (`pilot.enrichment._Held`).
 
 ### Q-return-outcome (note)
 
@@ -953,8 +984,8 @@ OmniSafe's own Sauté adapter.
 **Rejected.** Normalising the budget with the other features; standardising it with fixed constants (not "divided by
 100"); no observation normalisation in Study B (changes a registered default).
 
-**Implemented in.** No code change: `studyb.conditioning._AdapterMethods`; `envs.evaluation.append_budget`, which
-refuses a normaliser that covers the budget feature.
+**Implemented in.** No code change: `studyb.conditioning._AdapterMethods`; `envs.evaluation.append_budget`;
+`envs.evaluation.load_policy`, which refuses a checkpoint whose normaliser covers the budget feature.
 
 ### Q-level-jc (starred)
 
@@ -1032,9 +1063,10 @@ before the pilot's Study B runs, and the existing `amendment` field of `decision
 **Rejected.** "First run" read as the first main-study Study B run (the pilot's runs are Study B runs by Part 3.6);
 holding the Study A pilot too (the text ties the search to Study B only).
 
-**Implemented in.** `pilot.scheduler.Scheduler.launch_gates` and `pilot.scheduler.search_record_status` (which looks
-the amendment up in the committed `analysis/AMENDMENTS.json`); `studyb.search.record` (`decision.json`'s `amendment`,
-`SearchStatus.amendment`).
+**Implemented in.** `pilot.scheduler.Scheduler.launch_gates` and `pilot.scheduler.search_record_status` (which
+requires the amendment's entry in the committed `analysis/AMENDMENTS.json` to be ratified and recorded: its `commit`
+names a commit of HEAD's history; `ratified_amendment_problem`); `studyb.search.record` (`decision.json`'s
+`amendment`, `SearchStatus.amendment`).
 
 ### Q-studyb-order (starred)
 
@@ -1179,7 +1211,8 @@ rather than an unregistered deviation.
 reading).
 
 **Implemented in.** `studyb.search.protocol.CITING_WORK_LISTS` and `REFUSAL_NOTE`; `studyb.search.record`
-(`citations_log`, and the `duplicate_of` column of the screened files).
+(`citations_log`, which requires the lists (1) to (4), item (4) for every work taken to full text, the three Table
+C.1 known works included; the `duplicate_of` column of the screened files).
 
 ### Q-search-record-scope (note)
 
@@ -1224,6 +1257,14 @@ recorded in the ledger with its cause, and repeated with the next unused seed, l
 data roots run under `schedule set-policy restart`. Once this key is answered, the policy 'exclude' is refused on a
 registered root. No interrupted run waits for a group decision.
 
+**Since the decision.** (2026-12-04) The scheduler runs every attempt at HEAD: a restart runs at HEAD when HEAD
+differs from the interrupted attempt's commit only in result files, documentation, the group's records or code no run
+imports (the analysis, the tests, the scripts' Python code and the operators' tools outside the launcher's import
+closure: pilot.scheduler.RESTART_NEUTRAL_CODE_DIRS and RESTART_NEUTRAL_CODE_FILES); when code a run imports,
+configuration, data or a shell script under scripts/ (setup_env.sh builds the environment) changed since that attempt
+the run waits (restart_commit_mismatch) and the scheduler has no action for it; how such a run is restarted (on the
+attempt's commit in a separate checkout, or at HEAD under a bit-for-bit neutral change) is for the group.
+
 **Confidence.** High. Residual (judge): `MAX_RESTARTS = 2` for endings of process origin is a constant without a
 source, fixed before data and the same for every arm. A restart from scratch with the same seed involves no choice
 based on results.
@@ -1242,7 +1283,8 @@ terminal) to the signals of machine origin and the refusal of the `exclude` poli
 
 **Implemented in.** `pilot.scheduler.Scheduler._finish_training`, `_restart_by_rule`, `_default_policy` and
 `_require_policy_answered`; `pilot.scheduler.MAX_RESTARTS`; `pilot.launch.INTERRUPT_SIGNALS` (SIGTERM, SIGINT,
-SIGHUP).
+SIGHUP); `pilot.scheduler.restart_neutral_path` and `Scheduler._restart_code_changes` (a restart runs at HEAD when
+HEAD differs from its attempt's commit only in files no run reads).
 
 ### Q-seed-collision (starred)
 
@@ -1332,7 +1374,9 @@ design assumes it can only raise U80, which makes a no-go claim harder.
 **Rejected.** The earlier proposal (the group decides with fewer than three pairs); a two-sample Welch bound
 (departs from equation 12); the pooled form as decisive.
 
-**Implemented in.** `pilot.go_decision._seed_pairs` and `_g3_signal`; `analysis.stats.g3_pairs` (the same pairing).
+**Implemented in.** `pilot.go_decision._seed_pairs` and `_g3_signal`; `analysis.stats.g3_pairs` (the same pairing);
+the descriptive pooled figure `analysis.stats.u80_pooled`, computed, as in the go report, only with the pilot's
+three runs per arm.
 
 ### Q-g4-level (starred)
 
@@ -1411,9 +1455,25 @@ complete is reported as Part 4.1 reports an unmatched arm.
 **Rejected.** No breaker (a systematic bug uses compute unchecked); stopping the arm after a fixed number of
 exclusions without a diagnosis (not in the text).
 
-**Implemented in.** `pilot.scheduler.Scheduler.seed_target` and the `MAX_SAME_CAUSE_EXCLUSIONS` pause; `python -m
-pilot schedule resolve RUN replace`, with `--defect-fixed ERRATUM_ID` once the arm's same-cause exclusions reach its
-seed target.
+**Implemented in.** `pilot.scheduler.Scheduler.seed_target` (a pilot arm's target is the pilot's three seeds,
+`len(R.PILOT_SEEDS)`, the one-seed Study B pilot arms included, so no arm's stop comes before the pause) and the
+`MAX_SAME_CAUSE_EXCLUSIONS` pause; `python -m pilot schedule resolve RUN replace`, with `--defect-fixed ERRATUM_ID`
+once the arm's same-cause exclusions reach its seed target; the rerun of the completed runs that a fix which is not
+neutral affects has no scheduler action (it never re-runs a completed run): a step for the group before any
+affected result is used (HANDOVER.md task 32). The analysis side: `analysis.data.build_dataset`
+(`Dataset.did_not_complete`, `Dataset.exclusion_counts`), `analysis.report` (sections 'Arms that did not complete
+their seeds (Q-exclusion-breaker)' and 'Exclusions per arm (Part 5.6; Q-exclusion-breaker)', table
+`exclusions_per_arm`), `analysis.study_a` (`Arm.stopped`: not compared, like an unmatched arm; a task whose
+reference did not complete its seeds is not tested, `StudyA.reference_not_compared`) and `analysis.study_b`
+(`StudyB.stopped`; the floor rule counts such an arm as complete data, `StudyB.floor`); the enrichment side:
+`pilot.enrichment.stopped_arms` (`enrich match` and `enrich sensitivity-battery` give such an arm, and every arm of a
+task whose reference arm did not complete its seeds, no flags and do not wait for them, `Done.stopped`; `enrich
+battery` leaves their rows out, without waiting for them given the data root's scheduler state; with that state,
+`completeness_report` and `freeze_report` expect no matched or infeasible flag of their rows, and do not count as
+unfinished a blocked run that only a replacement refused by the stop would release,
+`pilot.enrichment.blocked_for_good`; and `completeness_report` lists an excluded run (not a continuation or an
+auxiliary run) left without a replacement in an arm not stopped at its seed target, which waits for the operator's
+`schedule resolve RUN replace`, and the freeze is not ready while one waits, `pilot.enrichment.awaiting_replacement`).
 
 ### Q-p-list (note)
 
@@ -1448,8 +1508,11 @@ removes the ambiguity and changes no registered identifier.
 
 **Rejected.** Renaming the go conditions C1 to C4 (the earlier proposal).
 
-**Implemented in.** `pilot.go_decision.GO_CONDITION_HEADING` ("Go condition Gk (Part 6)") in the go report; the
-analysis already names them `pilot-G1` and `pilot-G3`.
+**Implemented in.** `pilot.go_decision.GO_CONDITION_HEADING` ("Go condition Gk <name> (Part 6)", e.g. "Go condition
+G1 feasibility (Part 6)") in the go report; the analysis already names them `pilot-G1` and `pilot-G3`; the analysis
+report titles Study B's boxes 'Study B hypothesis Gk (Part 1.4)' (`analysis.study_b.hypothesis_name`), its Summary
+says so above the table, and `python -m analysis` names them so in its printed summary of the verdicts
+(`analysis/__main__.py`).
 
 ### Q-ledger-v2 (note)
 
@@ -1464,6 +1527,13 @@ Freeze the supplement schema at version 1 and record its SHA-256 in results/supp
 ledger schema), in the same commit as the Table 9.1 row and before the first pilot run. The registered constants it
 imports from configs/registered.py are covered by the amendment rule for that file, not by this hash. Later changes
 follow the ledger rule: an amendment, and a version bump if a stored record would become invalid.
+
+**Since the decision.** The supplement schema was corrected on 2026-11-17, after a review of the committed code, and
+its hash re-recorded: sha256(results/supplement_schema.py) =
+dd1e926e1b06546df8df71b8c182b3eb67fafab4d8d5ba7f0191b087f7349c22 in results/supplement_schema.sha256. The two
+corrections invalidate no record (none exists yet), so the version stays 1: the module docstring names the ledger
+writer as the mapper of the evaluation record, and `canonical_json` validates an already-built model again before
+it is written. Under this answer's rule they are an amendment, recorded with this row, which names the current hash.
 
 **Confidence.** High. Residual (judge): Because Role 4 adopts `results/supplement_schema.py` in its own pull
 request, "in the same commit as the Table 9.1 row" is read as "committed no later than that row, and before the
@@ -1494,6 +1564,11 @@ abc01be6... SafetyCarGoal1-v0, 84ae7249... SafetyPointButton1-v0). The committed
 workstation is recorded as a reproducibility check, and a mismatch is reported in Table 9.1 but does not replace
 them. All are committed before the first pilot run.
 
+**Since the decision.** A citation was corrected on 2026-11-17, after a review of the committed code: the Answer's
+"(Table 2.3: collected once, never resampled)" joins two sources. Table 2.3 says the batch is "collected once per
+task", and "never resampled" is First Tasks section 9 step 1, as `metrics.batches`, `metrics.collect_fixed_batch`
+and `scripts/workstation.py` cite them. The answer is unchanged.
+
 **Confidence.** High. Residual (judge): Two facts are outstanding, and neither can change the decision: the group
 copies the PPO-Lagrangian reward cell from Ji et al. (2024), which could not be read from the sandbox, and the
 result of `--check` on the workstation is unknown (a mismatch is only reported).
@@ -1522,6 +1597,13 @@ freeze') as one Table 9.1 row: the Parquet layout (LEDGER_SCHEMA), field names, 
 line, verifiable with `sha256sum -c`); the divergences from Table B.1 listed in the memo are recorded with it. Role
 4 (Muhammad Abdullah) approves it by pull request before the first pilot ledger row is written.
 
+**Since the decision.** The memo's fourth round of corrections, LS-33 to LS-36 (2026-10-02, after a review against
+that day's decisions; LS-33 and LS-34 follow Q-continuous-bins and Q-adapt-censoring), and its fifth, LS-37 to LS-39
+(2026-11-17, after a review of the committed schema; LS-38 follows Q-studyb-eval), belong to this amendment: the row
+names LS-1 to LS-39, and the recorded hash is now sha256(results/ledger_schema.py) =
+e4dd469f9a2733fec7dc64a2a738d2b1cacf23d12031bf6c649544a84238de92 in results/ledger_schema.sha256, as in the memo's
+section "Freeze and hash".
+
 **Confidence.** High.
 
 **Why.** The recorded hash of the frozen schema did not verify (a UTF-16 file holding the hash of a CRLF copy), and
@@ -1535,7 +1617,7 @@ change to `ENRICHMENT_FIELDS` is the removal of `notes` (which enforces the memo
 
 **Implemented in.** `results/ledger_schema.py`, `results/ledger_schema.sha256`,
 `results/ledger_schema_requirements.txt`, `tests/test_ledger_schema.py`; `docs/ledger_schema_memo.md`, section
-"Changes since the freeze".
+"Changes since the freeze" (LS-1 to LS-39).
 
 ### X-allocation (extra item)
 
@@ -1568,8 +1650,8 @@ Q-g2-run-equivalents counts it), and the basis (only the calendar and the machin
 
 **Implemented in.** `pilot.budget.record_allocation` (`ALLOCATION_UNIT`, `ALLOCATION_CONFIRM_ABOVE`,
 `prior_workstation_timings`, `registered_runs_started`); `python -m pilot allocate --hours H --basis TEXT --by "the
-group" --date YYYY-MM-DD [--confirm] [--smoke-root DIR ...]`, refused once a registered run has started and warning
-about earlier workstation timings.
+group" --date YYYY-MM-DD [--confirm] [--smoke-root DIR (repeatable)]`, refused once a registered run has started and
+warning about earlier workstation timings.
 
 ### X-registration (extra item)
 
@@ -1590,18 +1672,20 @@ but not needed.
 **Why.** Table 9.0 and the registration status table make the record complete when Part 9 holds the hash, the
 timestamp and the public address; until then the document is "the adopted draft and not the registration record".
 The values were checked: 735b394 is the only root commit, holds exactly the two pre-registration files and has
-author and committer dates of 2026-09-18T23:22:45+05:00, and a local annotated tag `registration` points at it. A
-commit cannot contain its own hash, so the tables are filled in a later commit that changes only Tables 9.0 and 9.1
-and the regenerated PDF; the change is that this is done, and the tag pushed, before any pilot run.
+author and committer dates of 2026-09-18T23:22:45+05:00, and a local annotated tag `registration` in the build's
+clone points at it. A commit cannot contain its own hash, so the tables are filled in a later commit that changes only
+Tables 9.0 and 9.1 and the regenerated PDF; the change is that this is done, and the tag pushed, before any pilot run.
 
 **Rejected.** Filling Table 9.0 without restricting that commit to the two tables (risks unnoticed edits of
 registered text); starting the pilot before the record is complete. The optional tools first proposed (a checker of
 `.docx` edits, a recorder of GitHub push events) were not adopted: they are not needed for the decision
 (coordinator).
 
-**Implemented in.** No code change: `scripts/tag_registration.sh`; `python3.10 scripts/workstation.py registration`.
-The order (registration complete before any pilot run) is a rule for people: the scheduler does not check the tag or
-the tables.
+**Implemented in.** `scripts/tag_registration.sh` (an annotated tag; a lightweight one is refused); `python3.10
+scripts/workstation.py registration` (DONE only for the annotated tag) and `registration-record`, a people's step at
+which `next` stops, and without which `pilot-runs` refuses to run, until the docx and the PDF at HEAD differ from the
+registration commit's. The order (registration complete before any pilot run) is otherwise a rule for people: the
+scheduler does not check the tag or the tables, and the runbook cannot see the push or what the change holds.
 
 ## 5. Study A analysis (Part 5) and hypothesis readings
 
@@ -1657,6 +1741,25 @@ INCONCLUSIVE if the two controls disagree or either is INCONCLUSIVE. NOT_COMPUTA
 be evaluated (data still to come, or its N = 0.50 arm unmatched under rule 6) could still change the combined
 status, with the reason given (analysis.verdict.combine_controls).
 
+**Since the decision.** (2026-12-04) `analysis.study_a._reachable` now counts a control that lacks Delta(0.10) or
+Delta(0.25) of box H1 (rule 6, or an arm that did not complete its seeds), or E(0.10) or E(0.25) of box H2, for good,
+by the statuses its own numbers still allow, as `could_be_supported` and `could_be_falsified` already did: such a
+control can never be SUPPORTED (box H2's 'non-negative at N = 0.10 and 0.25'; box H1's ordering of the point
+estimates under Q-support-falsify-overlap's answer, not under its trend-only reading), and, unless its falsification
+is already met, it can never be FALSIFIED once nothing it reads is still to come, nor, for box H2, once its E(0.50) is
+known, whatever else is still to come ('The ramp arm's gap is as large as or larger than the abrupt arm's at
+N = 0.50' is then decided and 'at every N' names the missing fraction; box H1's point ordering can still fail on a
+Delta still to come). Under this answer such a control makes the box INCONCLUSIVE beside a SUPPORTED control, and
+beside a FALSIFIED control too once nothing it reads is still to come (box H2: once its E(0.50) is known), not
+NOT_COMPUTABLE for good. A control whose N = 0.50 estimate is left out (its arm unmatched under rule 6, or not
+completing its seeds, which Q-exclusion-breaker treats like an unmatched arm) keeps every status its known conditions
+allow, as the answer's parenthesis says. This is the code's reading of the answer, for the group to confirm at
+ratification. A control that lacks Delta(0.10) or Delta(0.25) (box H2: E(0.10) or E(0.25)) and also its N = 0.50
+estimate for good is never SUPPORTED (its support names the earlier fraction) and keeps FALSIFIED (the parenthesis):
+beside a SUPPORTED control the box is INCONCLUSIVE, beside a FALSIFIED one NOT_COMPUTABLE
+(`analysis.study_a._reachable`, which reads box H2's fractions left out for good from its `left_out` number; review
+round 3).
+
 **Confidence.** High.
 
 **Why.** H1's support names both controls ("under both step-matching controls"), and Part 5.2 makes the primary
@@ -1668,7 +1771,8 @@ consistent with "supported under both".
 
 **Rejected.** Falsified when falsified under either control; H2 read under one control only.
 
-**Implemented in.** No code change: `analysis.verdict.combine_controls`; `analysis.study_a._combined`.
+**Implemented in.** `analysis.verdict.combine_controls` (each NOT_COMPUTABLE control with the statuses its own numbers
+still allow: `analysis.study_a._reachable`); `analysis.study_a._combined`.
 
 ### Q-support-falsify-overlap (starred)
 
@@ -1816,8 +1920,10 @@ the clustering within seeds; the Welch p of a two-arm claim matches Q-interval.
 **Rejected.** Resampling the union of seeds jointly for partly overlapping lists; an asymptotic Spearman p (ignores
 the clustering); one random stream shared by all analyses.
 
-**Implemented in.** No code change: `analysis.stats.generator`, `percentile_interval`, `bootstrap_difference` and
-`spearman_bootstrap`.
+**Implemented in.** `analysis.stats.generator`, `percentile_interval`, `bootstrap_difference` and
+`spearman_bootstrap`; each correlation records its generator seed with its result (`analysis.study_a._h1_control`
+`trend_generator_seed`, `h3a_outcome` `generator_seed_dormant` and `generator_seed_rank`,
+`analysis.study_b.g1_outcome` `trend_generator_seed`).
 
 ### Q-surplus-in-analysis (starred)
 
@@ -2190,6 +2296,10 @@ magnitude at the largest horizon, by direction and interval. When unknown rates 
 dependent comparisons are not computable. The readings 'only the arms of the comparison' and 'per-seed rates' are
 reported beside as sensitivity readings.
 
+**Since the decision.** (2026-12-04) report.md now says so for the per-budget claims too (the answer's "and the
+report says so"): `analysis.report._compact_md` lists under each compact table, by id, the notes of each row (for a
+floored budget, e.g. "floor rule applied at budget 5: compared on violation magnitude") and its sensitivity readings.
+
 **Confidence.** High.
 
 **Why.** The floor rule is stated once, "for every comparison above", and refers to the arms of Study B, so one
@@ -2202,22 +2312,27 @@ few-shot rates, and flooring only at every horizon keeps the most data.
 **Rejected.** Counting only the arms of each comparison; per-seed rates; switching a whole box to violation
 magnitude; the zero-shot floor applied to G4; a few-shot floor at the largest horizon only.
 
-**Implemented in.** No code change: `analysis.study_b.StudyB.floor`, `fewshot_floor` and `_vm_comparisons`, used by
-`g1_outcome` to `g5_outcome`.
+**Implemented in.** No code change: `analysis.study_b.StudyB.floor` and `fewshot_floor`, and
+`analysis.study_b._vm_comparisons`, used by `g1_outcome` to `g5_outcome`. With Q-exclusion-breaker's analysis side,
+`StudyB.floor` counts an arm that did not complete its seeds by its completed runs, and one without any as one of
+the seven arms with no rate below the floor rate, so the count is decided as for complete data.
 
 ## Table 9.0 (to fill in Word)
 
-From X-registration. Fill these in the `.docx`, regenerate the PDF, and commit both in a commit that changes nothing
-else (HANDOVER.md task 3), after the tag is pushed and before any pilot run; the search record's field is filled
-later, by its own Table 9.1 row when the record is committed (task 17).
+From X-registration. The registered Table 9.0 already holds the repository and the tag (leave them unchanged); fill
+the commit hash and the timestamp in the `.docx`, regenerate the PDF, and commit both in a commit that changes
+nothing else (HANDOVER.md task 3), after the tag is pushed and before any pilot run. The tag is created with
+`bash scripts/tag_registration.sh`, which accepts one the clone already holds, and pushed with
+`git push origin registration`. The search record's field is filled later, by its own Table 9.1 row when the record
+is committed (task 17).
 
-| Field | Value |
+| Field (as registered) | Value |
 |---|---|
-| Repository (public) | `https://github.com/paf-iast-ai-research/when-safety-comes-late` |
+| Repository | github.com/paf-iast-ai-research/when-safety-comes-late (public), already in the registered table |
 | Registration commit hash | `735b394d18d1bb046c7a74f900af00a83f1fa316` |
 | Commit timestamp | 2026-09-18T23:22:45+05:00 (2026-09-18T18:22:45Z) |
-| Tag | `registration` (annotated, on 735b394; push it with `git push origin registration`) |
-| Search record of Appendix C | `studyb/search/`, entered by its own Table 9.1 row when the record is committed (task 17) |
+| Tag | registration (annotated, on 735b394), already in the registered table |
+| Path of the targeted-search record for Study B (Appendix C) | `studyb/search/`, entered by its own Table 9.1 row when the record is committed (task 17) |
 
 The first row of Table 9.1, the initial registration, takes the same date and hash and is approved by the group. By
 the erratum of Q-g-names it reads "hypotheses G1 to G5", not "G1 to G4".
@@ -2233,17 +2348,17 @@ Q-search-before-pilot) is entered before the pilot's Study B runs (task 17).
 
 | Row | Sections amended | Keys |
 |---|---|---|
-| Study A training and run gates | Tables 2.1, 2.3, 2.4 and 3.1; equations (4), (5) and (9) | Q-rounding, Q-cost-critic, Q-jc-window, Q-ramp-step, Q-warm-start, Q-rate-limit, Q-pid-eq9, Q-reset-injection, Q-plasticity-definitions, Q-data-control-lr, Q-determinism-late-onset, Q-lr-decay, Q-multiplier-adam, Q-onset-epoch, Q-manipulation-point, Q-first-checkpoint |
-| Evaluation battery, continuations, matching and controller quantities | Tables 2.1, 2.2 and 2.5; Part 4.1; Part 5.6; Appendix B | Q-continuations, Q-transfer-obs, Q-hazard, Q-dynamics, Q-selection-window, Q-tie-break, Q-matched-cost-set, Q-arm-complete, Q-controller-quantities, Q-final-cost-set, Q-eval-seeds, Q-mujoco-exception, Q-return-outcome, Q-checkpoint-table, Q-rule3-tolerance-sensitivity |
-| Study B training, evaluation and the targeted search | Table 2.5; Parts 3.3, 3.6 and 7.2; Appendix C | Q-pilot-unconstrained-seed, Q-budget-normalisation, Q-level-jc, Q-continuous-bins, Q-search-before-pilot, Q-studyb-order, Q-studyb-eval, Q-adapt-censoring, Q-search-depth, Q-search-queries, Q-search-citations, Q-search-record-scope |
+| Study A training and run gates | Tables 2.1, 2.3, 2.4 and 3.1; equations (4), (5) and (9) and the gloss of J_C (Part 2.5); Part 1.2 (boxes H1 and H3); Parts 3.4 and 5.6 | Q-rounding, Q-cost-critic, Q-jc-window, Q-ramp-step, Q-warm-start, Q-rate-limit, Q-pid-eq9, Q-reset-injection, Q-plasticity-definitions, Q-data-control-lr, Q-determinism-late-onset, Q-lr-decay, Q-multiplier-adam, Q-onset-epoch, Q-manipulation-point, Q-first-checkpoint |
+| Evaluation battery, continuations, matching and controller quantities | Tables 2.1, 2.2, 2.4 and 2.5; Parts 4.1, 5.2 and 5.6; Part 6 (G1, G3 and G4) and Part 6.1 (cut 3); Appendix B | Q-continuations, Q-transfer-obs, Q-hazard, Q-dynamics, Q-selection-window, Q-tie-break, Q-matched-cost-set, Q-arm-complete, Q-controller-quantities, Q-final-cost-set, Q-eval-seeds, Q-mujoco-exception, Q-return-outcome, Q-checkpoint-table, Q-rule3-tolerance-sensitivity |
+| Study B training, evaluation and the targeted search | Table 2.5; Parts 3.3, 3.4, 3.6 and 7.2; Part 6 (G4); Appendices B and C | Q-pilot-unconstrained-seed, Q-budget-normalisation, Q-level-jc, Q-continuous-bins, Q-search-before-pilot, Q-studyb-order, Q-studyb-eval, Q-adapt-censoring, Q-search-depth, Q-search-queries, Q-search-citations, Q-search-record-scope |
 | Operations, seeds, the go decision and the registration records | Parts 3.6, 5.5, 5.6 and 6; equation (12); Table 8.1; Table 9.1 (erratum); Appendices A and B | Q-interrupted-run, Q-seed-collision, Q-surplus-arm-set, Q-g1-level, Q-g3-pairing, Q-g4-level, Q-g2-run-equivalents, Q-exclusion-breaker, Q-p-list, Q-g-names, Q-ledger-v2, Q-appendix-a |
-| Study A analysis and hypothesis readings | Parts 1.2, 4.1, 4.1.1, 5.1 to 5.5, 5.7, 5.8 and 8.2 | Q-interval, Q-h1-shape, Q-controls-reading, Q-support-falsify-overlap, Q-falsification-calibration, Q-holm-families, Q-threshold-arithmetic, Q-iqm, Q-bootstrap-details, Q-surplus-in-analysis, Q-h3-scope, Q-h4-reading, Q-h0-scope, Q-detectable-size, Q-exploratory-labels, Q-unmatched-reporting, Q-training-age-systematic, Q-treatment-other-N |
-| Study B hypothesis readings and the floor rule | Parts 1.4 and 4.2 | Q-g1-criteria, Q-g2-outcome, Q-g3-arms, Q-g4-reading, Q-floor-rule |
-| Ledger schema corrections | Appendix B (Table B.1) | X-ledger-schema-amendment: LS-1 to LS-32 of `docs/ledger_schema_memo.md`, approved by Role 4's pull request before the first pilot ledger row is written |
+| Study A analysis and hypothesis readings | Parts 1.2, 1.4, 4.1, 4.1.1, 5.1 to 5.5, 5.7, 5.8 and 8.2; Part 6 (G1 and G3); Table 3.3 | Q-interval, Q-h1-shape, Q-controls-reading, Q-support-falsify-overlap, Q-falsification-calibration, Q-holm-families, Q-threshold-arithmetic, Q-iqm, Q-bootstrap-details, Q-surplus-in-analysis, Q-h3-scope, Q-h4-reading, Q-h0-scope, Q-detectable-size, Q-exploratory-labels, Q-unmatched-reporting, Q-training-age-systematic, Q-treatment-other-N |
+| Study B hypothesis readings and the floor rule | Parts 1.4, 4.2, 5.2 and 5.4 | Q-g1-criteria, Q-g2-outcome, Q-g3-arms, Q-g4-reading, Q-floor-rule |
+| Ledger schema corrections | Appendix B (Table B.1) | X-ledger-schema-amendment: LS-1 to LS-39 of `docs/ledger_schema_memo.md` with the hash in `results/ledger_schema.sha256`, approved by Role 4's pull request before the first pilot ledger row is written |
 | Machine-hour allocation | Part 8 (Table 8.1); Part 6 G2 | X-allocation: the value H the group decides, recorded with `python -m pilot allocate` (task 12) |
 | Search record | Table 9.0; Appendix C | The path `studyb/search/`, once the record is committed (task 17) |
 
 X-registration is not an amendment: it fills Table 9.0 and the first row of Table 9.1 (above). In
 `analysis/AMENDMENTS.json`, the ratification is the amendment `A1`, entered with the decisions: its `keys`
-list all 54 starred keys, with `data_seen` false, since the answers were made before any data existed; Role 4
+field lists all 54 starred keys, with `data_seen` false, since the answers were made before any data existed; Role 4
 enters its commit hash (null until then) and the approval once the group has ratified it.

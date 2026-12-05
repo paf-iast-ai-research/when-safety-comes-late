@@ -92,22 +92,30 @@ def test_the_known_works_are_table_c1s_and_the_depth_and_order_are_marked_answer
 def test_source_slugs_name_the_screened_files() -> None:
     assert [protocol.source_slug(s) for s in protocol.SOURCES] == ["google_scholar", "semantic_scholar", "arxiv", "openreview"]
     assert record.screened_file("Google Scholar", "Q1-base") == "screened/google_scholar__Q1-base.csv"
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="has no file-name form"):
         protocol.source_slug("--")
 
 
 def test_the_committed_templates_have_the_checked_headers_and_the_check_runs_on_them() -> None:
-    """The repository's record (templates until the search is run) has the columns check_record reads."""
+    """The repository's record (templates until the search is run) has the columns check_record reads: a template
+    has every column in the documented order; a filled file may order them otherwise and leave out an optional one."""
     root = record.RECORD_ROOT
     assert root == REPO / "studyb" / "search" == REPO / search.RECORD_PATH
     from pilot import scheduler
 
     assert scheduler.SEARCH_RECORD_DIR == search.RECORD_PATH  # the launch gate's directory is this record's
-    for name, columns in ((record.SEARCH_LOG_CSV, record.SEARCH_LOG_COLUMNS + record.OPTIONAL_COLUMNS),
-                          (record.CITATIONS_LOG_CSV, record.CITATIONS_LOG_COLUMNS + record.OPTIONAL_COLUMNS),
-                          (record.SEARCH_RECORD_CSV, record.SEARCH_RECORD_COLUMNS)):
-        with open(root / name, newline="", encoding="utf-8") as fh:
-            assert tuple(next(csv.reader(fh))) == columns, name
+    # pilot.scheduler.search_record_status holds an 'included' outcome, and a 'partial' one until its amendment is
+    # ratified; it releases a complete record of any other outcome, so its two names must be the protocol's
+    assert (scheduler.SEARCH_NARROWING_OUTCOME, scheduler.SEARCH_WITHDRAWING_OUTCOME) == protocol.OUTCOMES[1:]
+    for name, required, optional in ((record.SEARCH_LOG_CSV, record.SEARCH_LOG_COLUMNS, record.OPTIONAL_COLUMNS),
+                                     (record.CITATIONS_LOG_CSV, record.CITATIONS_LOG_COLUMNS, record.OPTIONAL_COLUMNS),
+                                     (record.SEARCH_RECORD_CSV, record.SEARCH_RECORD_COLUMNS, ())):
+        with open(root / name, newline="", encoding="utf-8-sig") as fh:  # read as check_record reads it
+            header, *rows = csv.reader(fh)
+        if not rows:  # the template: every column, the optional ones included, in the documented order
+            assert tuple(header) == required + optional, name
+        header = [h.strip() for h in header]  # check_record's rule: any order, an optional column may be left out
+        assert set(required) <= set(header) <= set(required + optional) and len(set(header)) == len(header), name
     with open(root / record.SCREENED_DIR / "README.md", encoding="utf-8") as fh:
         readme = fh.read()
     assert "`" + ",".join(record.SCREENED_COLUMNS) + "`" in readme  # the columns the screened files need
@@ -186,9 +194,13 @@ def _citing_list(n: int, slug: str) -> str:
     return f"citing{n}-{slug}"
 
 
+KNOWN_LISTS = {"known1-references": "Fixture citation 1", "known2-references": "Fixture citation 2"}  # Sootla, Wang
+
+
 def _complete_record(root: Path, *, inclusion: str = "no", outcome: str = "none", amendment: str | None = None) -> Path:
     """A synthetic record that satisfies every check: 80 searches, the citation lists (Yao et al.'s, the
-    three of each of the two works citing it, a full-text hit's references), one full-text hit."""
+    three of each of the two works citing it, a full-text hit's references, the references of the two
+    other known works: ``KNOWN_LISTS``), one full-text hit."""
     (root / "screened").mkdir(parents=True)
     (root / record.SEARCH_LOG_MD).write_text(
         f"# Fixture log\n\nScreening depth: {protocol.SCREENING_DEPTH}\n{ORDER_LINE}\nDepth fixed on: {DEPTH_DAY}\n"
@@ -217,6 +229,8 @@ def _complete_record(root: Path, *, inclusion: str = "no", outcome: str = "none"
         "hit-references": (protocol.REFERENCES, HIT, None),
         **{_citing_list(n, slug): (kind, work, None) for n, work in enumerate(CITING, start=1)
            for slug, kind in zip(CITING_SLUGS, protocol.CITING_WORK_LISTS)},
+        # item (4): the Table C.1 known works included (their record rows below; Yao et al.'s is the first list)
+        **{list_id: (protocol.REFERENCES, work, None) for list_id, work in KNOWN_LISTS.items()},
     }
     lists = {i: (k, w, items or [(f"Fixture list item {i} {n}", "exclude") for n in (1, 2)])
              for i, (k, w, items) in lists.items()}
@@ -341,6 +355,16 @@ def _both(*mutations):
     return lambda root: [m(root) for m in mutations]
 
 
+def _column_twice(name: str, column: str):
+    """A mutation: the header of the CSV file ``name`` (no quoted line breaks) names ``column`` a second time, and
+    every row gets a field for it, so only the repeated name is wrong."""
+    def mutate(root: Path) -> None:
+        header, *rows = (root / name).read_text(encoding="utf-8").splitlines()
+        (root / name).write_text("\n".join([f"{header},{column}", *(f"{row},fixture" for row in rows)]) + "\n",
+                                 encoding="utf-8")
+    return mutate
+
+
 FIRST_FILE = record.screened_file(protocol.SOURCES[0], "Q1-base")  # holds the full-text hit and a duplicate
 OTHER_FILE = record.screened_file(protocol.SOURCES[3], "Q4-spacing")  # three excluded results, no duplicate_of column
 MUTATIONS = {  # name -> (mutation of a complete record, words of the problem it causes)
@@ -364,6 +388,8 @@ MUTATIONS = {  # name -> (mutation of a complete record, words of the problem it
                                                 "the reason is missing"),
     "a screened result without its URL or DOI": (_change(OTHER_FILE, 2, url_or_doi=""),
                                                  "screened/openreview__Q4-spacing.csv line 4: url_or_doi is missing"),
+    "a screened result without its citation": (_change(OTHER_FILE, 0, citation=""),
+                                               "screened/openreview__Q4-spacing.csv line 2: the citation is missing"),
     # Q-search-citations: a duplicate names its first screened occurrence, a result that is not a duplicate
     "a duplicate without duplicate_of": (_change(FIRST_FILE, 1, duplicate_of=""),
                                          "a duplicate names the citation of its first screened occurrence in duplicate_of"),
@@ -387,10 +413,21 @@ MUTATIONS = {  # name -> (mutation of a complete record, words of the problem it
         "screening depth is not fixed"),
     "searched before the depth was fixed": (_change(record.SEARCH_LOG_CSV, 5, date="2029-12-31"),
                                             "before the screening depth was fixed"),
+    # int() refuses text of more than 4,300 digits: such a number is a problem of the record, never an exception
+    "a depth of 5,000 digits": (_log_md("Screening depth: 50", "Screening depth: " + "5" * 5000),
+                                "screening depth is not fixed"),
+    "a result count of 5,000 digits": (_change(record.SEARCH_LOG_CSV, 4, results_reported="5" * 5000),
+                                       "results_reported and results_screened must be whole numbers"),
+    "a list length of 5,000 digits": (_change(record.CITATIONS_LOG_CSV, 2, items_reported="5" * 5000),
+                                      "items_reported and items_screened must be whole numbers"),
     "a search not logged": (lambda r: _edit_csv(r / record.SEARCH_LOG_CSV, lambda rows: rows[:-1]),
                             "searches not logged: 1 of 80"),
     "a search logged twice": (lambda r: _edit_csv(r / record.SEARCH_LOG_CSV, lambda rows: rows + rows[-1:]), "logged twice"),
     "a query string changed": (_change(record.SEARCH_LOG_CSV, 3, query_string="safe RL"), "is not the protocol's"),
+    "a source not of the protocol": (_change(record.SEARCH_LOG_CSV, 6, source="Scopus"),
+                                     "source 'Scopus' is not one of"),
+    "a query_id not of the protocol": (_change(record.SEARCH_LOG_CSV, 6, query_id="Q9-base"),
+                                       "query_id 'Q9-base' is not a query variant of the protocol"),
     "no searcher": (_change(record.SEARCH_LOG_CSV, 2, searcher=""), "searcher's name is missing"),
     "a bad date": (_change(record.SEARCH_LOG_CSV, 2, date="2 Jan 2030"), "is not YYYY-MM-DD"),
     "screened fewer than the depth allows": (_change(record.SEARCH_LOG_CSV, 0, results_screened=20),
@@ -405,9 +442,9 @@ MUTATIONS = {  # name -> (mutation of a complete record, words of the problem it
                                              "works taken to full text with no row: 1"),
     "a record row that is no hit": (_change(FIRST_FILE, 0, stage1_decision="exclude"),
                                     "neither a known work nor a full_text decision"),
-    "a known work at full text without its reference list": (  # its row is the record's, its list is not logged
-        _change(record.screened_file(protocol.SOURCES[1], "Q2-base"), 0, citation="Fixture citation 1",
-                stage1_decision="full_text"), "full-text works whose reference list is not logged: 1"),
+    "a known work without its reference list": (  # Q-search-citations (4): the Table C.1 known works included
+        _without(record.CITATIONS_LOG_CSV, "list_id", "known1-references"),
+        "full-text works whose reference list is not logged: 1 (Q-search-citations): Fixture citation 1"),
     "a full-text hit of a citation list without its reference list": (
         _change(record.citation_screened_file("yao-references"), 1, citation=HIT + " 2", stage1_decision="full_text"),
         "full-text works whose reference list is not logged: 1"),
@@ -418,6 +455,12 @@ MUTATIONS = {  # name -> (mutation of a complete record, words of the problem it
                                          "export_file 'exports/missing.ris' is not in the record"),
     "an export file outside the record": (_change(record.CITATIONS_LOG_CSV, 0, export_file="../outside.ris"),
                                           "must be a relative path inside the record"),
+    # an absolute path, even to the record's own export, and a Windows path are refused, not looked for
+    "an export file given by an absolute path": (lambda r: _change(record.SEARCH_LOG_CSV, 0,
+                                                                    export_file=str(r / EXPORT))(r),
+                                                 "must be a relative path inside the record"),
+    "an export file given with backslashes": (_change(record.SEARCH_LOG_CSV, 0, export_file=EXPORT.replace("/", "\\")),
+                                              "must be a relative path inside the record"),
     "a NUL byte in a screened file": (lambda r: (r / record.screened_file(protocol.SOURCES[2], "Q3-base")).write_bytes(
         (r / record.screened_file(protocol.SOURCES[2], "Q3-base")).read_bytes().replace(b"fixture", b"fix\x00ture", 1)),
         "screened/arxiv__Q3-base.csv is not a readable CSV file"),
@@ -427,16 +470,39 @@ MUTATIONS = {  # name -> (mutation of a complete record, words of the problem it
                                   "decision.json cannot be read (IsADirectoryError"),
     "a record field empty": (_change(record.SEARCH_RECORD_CSV, 3, what_it_evaluates=""), "what_it_evaluates not filled"),
     "a known work missing": (_change(record.SEARCH_RECORD_CSV, 1, known_work=""), "Sootla et al. (2022) must appear once"),
+    "a known work entered twice": (lambda r: _edit_csv(r / record.SEARCH_RECORD_CSV,
+                                                       lambda rows: rows + [{**rows[1], "citation": "Fixture again"}]),
+                                   "Sootla et al. (2022) must appear once with its classification (Table C.1 'Already "
+                                   "known'; First Tasks, Role 5 step 3), found 2"),
+    "a record row entered twice": (lambda r: _edit_csv(r / record.SEARCH_RECORD_CSV, lambda rows: rows + rows[-1:]),
+                                   f"search_record.csv line 6: the citation {HIT!r} appears twice"),
     "an unknown known work": (_change(record.SEARCH_RECORD_CSV, 2, known_work="Wang et al. (2023)"), "is not one of"),
     "a bad classification": (_change(record.SEARCH_RECORD_CSV, 3, meets_inclusion="maybe"), "meets_inclusion 'maybe'"),
+    "a record date not a date": (_change(record.SEARCH_RECORD_CSV, 3, date="soon"),
+                                 "search_record.csv line 5: date 'soon' is not YYYY-MM-DD"),
+    "a record date not in the calendar": (_change(record.SEARCH_RECORD_CSV, 3, date="2030-02-30"),
+                                          "search_record.csv line 5: date '2030-02-30' is not YYYY-MM-DD"),
     "a seed list missing": (_without(record.CITATIONS_LOG_CSV, "list_id", "yao-cited-by-ss"),
                             "cited_by:Semantic Scholar list of Yao et al. (2023) is not logged"),
     "a hit's references missing": (_without(record.CITATIONS_LOG_CSV, "list_id", "hit-references"),
                                    "full-text works whose reference list is not logged: 1"),
     "a bad list kind": (_change(record.CITATIONS_LOG_CSV, 3, kind="cited_by:arXiv"), "kind 'cited_by:arXiv'"),
+    # a list_id names the list's screened file (screened/citations__<list_id>.csv)
+    "a list_id not in the file-name form": (_change(record.CITATIONS_LOG_CSV, 3, list_id="Hit references"),
+                                            "list_id 'Hit references' must be unique and made of lower-case letters"),
+    "a list_id used twice": (_change(record.CITATIONS_LOG_CSV, 3, list_id="yao-cited-by-ss"),
+                             "list_id 'yao-cited-by-ss' must be unique"),
+    "a list without its work": (_change(record.CITATIONS_LOG_CSV, 3, of_work=""),
+                                "of_work (whose list it is) is missing"),
     "a record column missing": (lambda r: (r / record.SEARCH_RECORD_CSV).write_text("citation,known_work\n", encoding="utf-8"),
                                 "must hold the columns"),
+    "a record column twice": (_column_twice(record.SEARCH_RECORD_CSV, "reason"), "search_record.csv: the header"),
     "decision missing": (lambda r: (r / record.DECISION_JSON).unlink(), "decision.json is missing"),
+    "decision not JSON": (lambda r: (r / record.DECISION_JSON).write_text("{not json", encoding="utf-8"),
+                          "decision.json is not JSON"),
+    # json.loads raises RecursionError, not ValueError, past its nesting limit: a problem, never an exception
+    "decision nested deeper than the parser reads": (lambda r: (r / record.DECISION_JSON).write_text(
+        "[" * 100_000 + "]" * 100_000, encoding="utf-8"), "decision.json is not JSON"),
     "decision not the record's": (_decision(outcome="partial", amendment="x", date=DAY, searcher=SEARCHER),
                                   "the record gives 'none'"),
     "decision before the last search": (_decision(outcome="none", amendment=None, date=DEPTH_DAY, searcher=SEARCHER),
@@ -449,6 +515,12 @@ MUTATIONS = {  # name -> (mutation of a complete record, words of the problem it
                                           "amendment must be null, not 'A7'"),
     "an amendment that is no text": (_decision(outcome="none", amendment=7, date=DAY, searcher=SEARCHER),
                                      "amendment must be text or null"),
+    "an outcome not of the protocol": (_decision(outcome="maybe", amendment=None, date=DAY, searcher=SEARCHER),
+                                       "outcome 'maybe' is not one of ('none', 'partial', 'included')"),
+    "a decision date not a date": (_decision(outcome="none", amendment=None, date="soon", searcher=SEARCHER),
+                                   "decision.json: date 'soon' is not YYYY-MM-DD"),
+    "a decision without its searcher": (_decision(outcome="none", amendment=None, date=DAY, searcher=" "),
+                                        "decision.json: the searcher's name is missing"),
 }
 
 
@@ -462,6 +534,24 @@ def test_each_missing_or_inconsistent_item_makes_the_record_incomplete(tmp_path,
     assert any(needle in p for p in status.problems), status.problems
 
 
+def test_a_citation_list_may_be_screened_before_the_depth_is_fixed(tmp_path) -> None:
+    """Q-search-depth fixes the depth and the order before the first query; a citation list has no depth limit and is
+    no query, so one screened the day before the depth was fixed leaves the record complete (a search that day does
+    not: the mutation "searched before the depth was fixed")."""
+    root = _complete_record(tmp_path / "search")
+    _change(record.CITATIONS_LOG_CSV, 0, date="2029-12-31")(root)  # Yao et al.'s references, before 2030-01-01
+    assert search.check_record(root) == search.SearchStatus(complete=True, outcome="none", problems=[])
+
+
+def test_a_search_may_be_run_on_the_day_the_depth_is_fixed(tmp_path) -> None:
+    """The depth's date is no later than any search's date, checked to the day (the log records days): a search
+    dated the day the depth was fixed leaves the record complete (one the day before does not: the mutation
+    "searched before the depth was fixed")."""
+    root = _complete_record(tmp_path / "search")
+    _change(record.SEARCH_LOG_CSV, 5, date=DEPTH_DAY)(root)
+    assert search.check_record(root) == search.SearchStatus(complete=True, outcome="none", problems=[])
+
+
 def test_an_included_work_falls_under_no_exclusion_clause(tmp_path) -> None:
     root = _complete_record(tmp_path / "s", inclusion="yes", outcome="included")
     _change(record.SEARCH_RECORD_CSV, 3, exclusion_criterion="seen_budgets_only")(root)
@@ -473,20 +563,26 @@ def test_an_included_work_falls_under_no_exclusion_clause(tmp_path) -> None:
     assert search.check_record(root) == search.SearchStatus(complete=True, outcome="partial", problems=[], amendment="A2")
 
 
-def test_a_known_work_at_full_text_needs_its_reference_list_and_the_seed_has_it(tmp_path) -> None:
-    """Q-search-citations (README step 4): the reference list of every work taken to full text, a Table
-    C.1 known work included; Yao et al.'s is the seed's references list, already required."""
-    root = _complete_record(tmp_path / "s")
+def test_every_known_work_needs_its_reference_list_and_the_seeds_is_item_1(tmp_path) -> None:
+    """Q-search-citations, item (4): "the reference list of every other work taken to full text, the Table C.1 known
+    works included" (README step 4). Sootla et al.'s and Wang et al.'s are owed whether or not a search took them to
+    full text, and each is reported once; Yao et al.'s is the seed's references list, item (1), never asked twice."""
+    item_4 = "full-text works whose reference list is not logged"
     second = record.screened_file(protocol.SOURCES[1], "Q2-base")
+    for list_id, citation in KNOWN_LISTS.items():
+        root = _complete_record(tmp_path / list_id)
+        _without(record.CITATIONS_LOG_CSV, "list_id", list_id)(root)
+        [problem] = [p for p in search.check_record(root).problems if item_4 in p]
+        assert problem.endswith(f"{item_4}: 1 (Q-search-citations): {citation}")
+        _change(second, 0, citation=citation, stage1_decision="full_text")(root)  # a search took it to full text too
+        assert [p for p in search.check_record(root).problems if item_4 in p] == [problem]
+    root = _complete_record(tmp_path / "seed")
     _change(second, 0, citation="Fixture citation of the seed", stage1_decision="full_text")(root)  # Yao et al.'s row
-    assert search.check_record(root).complete
-    _change(second, 1, citation="Fixture citation 2", stage1_decision="full_text")(root)  # Wang et al.'s row
-    status = search.check_record(root)
-    assert not status.complete and any("Fixture citation 2" in p and "reference list" in p for p in status.problems)
-    _edit_csv(root / record.CITATIONS_LOG_CSV, lambda rows: rows + [
-        {**rows[0], "list_id": "wang-references", "kind": protocol.REFERENCES, "of_work": "Fixture citation 2"}])
-    _screened(root / record.citation_screened_file("wang-references"), [("Fixture list item", "exclude")] * 2)
     assert search.check_record(root) == search.SearchStatus(complete=True, outcome="none", problems=[])
+    _without(record.CITATIONS_LOG_CSV, "list_id", "yao-references")(root)
+    problems = search.check_record(root).problems
+    assert any("the references list of Yao et al. (2023) is not logged" in p for p in problems)
+    assert not any(item_4 in p for p in problems)
 
 
 def test_every_work_citing_the_seed_needs_its_three_citation_lists(tmp_path) -> None:
@@ -546,6 +642,10 @@ def test_google_scholar_refusing_a_citing_works_list_is_noted_in_its_semantic_sc
     assert not search.check_record(root).complete
     _edit_csv(log, noted(_citing_list(1, "cited-by-ss")))
     assert search.check_record(root) == search.SearchStatus(complete=True, outcome="none", problems=[])
+    complete = log.read_text(encoding="utf-8")  # the refusal excuses that work's Google Scholar list, no other:
+    _without(record.CITATIONS_LOG_CSV, "list_id", _citing_list(1, "references"))(root)
+    assert any(f"{CITING[0]} (references)" in p for p in search.check_record(root).problems)
+    log.write_text(complete, encoding="utf-8")
     _without(record.CITATIONS_LOG_CSV, "list_id", _citing_list(1, "cited-by-ss"))(root)  # its Semantic Scholar list is owed
     assert any(f"{CITING[0]} (cited_by:Google Scholar, cited_by:Semantic Scholar)" in p
                for p in search.check_record(root).problems)

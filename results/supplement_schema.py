@@ -25,9 +25,10 @@ which is kept outside this repository.
 One record per (kind, run_id, part). The writer is ``pilot.supplement.write`` (Role 1), which
 validates with ``validate_record`` before writing; the reader is ``analysis.data`` (Role 4). The
 producers are the harnesses and computations of Roles 2, 3 and 5 (``envs.evaluation``,
-``studyb.evaluation``, ``metrics``), mapped into these models by the enrichment commands. A record
-carries no timestamp, so re-writing it reproduces the same bytes (``canonical_json``); where it
-was produced is recorded by ``code_commit``.
+``studyb.evaluation``, ``metrics``), mapped into these models by the ledger writer (the evaluation
+record) and by the enrichment commands (the other kinds). A record carries no timestamp, so
+re-writing it reproduces the same bytes (``canonical_json``); where it was produced is recorded by
+``code_commit``.
 
 Kinds:
   evaluation           contract 1 (evaluate_run): the final checkpoint and the ten selection checkpoints
@@ -876,7 +877,7 @@ def record_part(kind: str, record: Mapping[str, Any] | BaseModel) -> Optional[st
 
 def canonical_json(kind: str, record: Mapping[str, Any] | BaseModel) -> str:
     """The record as canonical JSON text (validated, sorted keys, no NaN), so rewrites are byte-identical."""
-    # an already-built model of this kind is used as it is (as in record_part); any other record is validated
-    model = record if isinstance(kind, str) and isinstance(record, KIND_MODELS.get(kind, ())) \
-        else validate_record(kind, record)
+    # an already-built model is validated again too (validate_record dumps it): the models have no
+    # validate_assignment, so a model changed after construction is checked before it is written
+    model = validate_record(kind, record)
     return json.dumps(model.model_dump(mode="json"), sort_keys=True, indent=1, allow_nan=False, ensure_ascii=True) + "\n"

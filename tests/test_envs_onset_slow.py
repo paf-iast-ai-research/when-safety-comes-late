@@ -15,12 +15,13 @@ multiplier updated first, then the actor with the new value) and one later const
 * Abrupt onset at epoch 2 of 4: before onset the actor's surrogate is A_R exactly, the multiplier is
   its stored initial value and never updated, and both critics train; the onset epoch updates the
   multiplier first and the actor with the new value (First Tasks, Role 2 tests).
-* The ramp's budget per epoch (equation 5), the warm start from an N = 0 run directory
-  (Table 2.4; Q-warm-start), the rate limit (Q-rate-limit), the PID check skipping ``pid_update``
-  before onset (Q-pid-eq9).
-* Partial reset and plasticity injection: applied once at the start of the onset epoch's rollout,
-  after the onset checkpoint and its plasticity row, which equal the untreated run's; later
-  checkpoints load with ``weights_only=True`` and rebuild through ``metrics.interventions.build_actor``.
+* The ramp's budget per epoch (equation 5), read by that epoch's multiplier update (Q-ramp-step), the
+  warm start from an N = 0 run directory (Table 2.4; Q-warm-start), the rate limit (Q-rate-limit),
+  the PID check skipping ``pid_update`` before onset (Q-pid-eq9).
+* Partial reset and plasticity injection: applied once at the start of the onset epoch's rollout
+  (before its first action), after the onset checkpoint and its plasticity row, which equal the
+  untreated run's; later checkpoints load with ``weights_only=True`` and rebuild through
+  ``metrics.interventions.build_actor``.
 * Additional constrained training (Table 9.1, Q-data-control-lr): one run of T' + N·T' epochs whose
   first T' epochs are the untreated abrupt run's, bit for bit, apart from the learning-rate schedule's
   own state and the rate of the next epoch; then it trains on at the restarted rate (1 − N)·lr.
@@ -142,21 +143,38 @@ def _multiplier(algo) -> float:
 
 
 def _instrument(algo) -> list[tuple]:
-    """Record every multiplier update and every surrogate call (instance attributes; no random draw).
+    """Record every multiplier update, every surrogate call and the start of every rollout (instance attributes;
+    no random draw).
 
-    ("update", epoch, before, after) and ("surrogate", epoch, multiplier, is A_R, is equation 3).
+    ("update", epoch, before, after, budget), with the budget the update reads (``Lagrange.cost_limit``,
+    ``lagrange.py:112``; the PID's ``_cost_limit``, ``pid_lagrange.py:108``); ("surrogate", epoch, multiplier,
+    is A_R, is equation 3); ("rollout", epoch, intervention applied) at the first action of each epoch's rollout
+    (``agent.step``, ``onpolicy_adapter.py:85``).
     """
     events: list[tuple] = []
     lagrange = algo._lagrange
-    name = "pid_update" if hasattr(lagrange, "pid_update") else "update_lagrange_multiplier"
+    pid = hasattr(lagrange, "pid_update")
+    name = "pid_update" if pid else "update_lagrange_multiplier"
     original_update = getattr(lagrange, name)
 
     def update(cost):
         before = _multiplier(algo)
+        budget = lagrange._cost_limit if pid else lagrange.cost_limit
         original_update(cost)
-        events.append(("update", int(algo._logger.current_epoch), before, _multiplier(algo)))
+        events.append(("update", int(algo._logger.current_epoch), before, _multiplier(algo), budget))
 
     setattr(lagrange, name, update)
+    original_step = algo._actor_critic.step
+    started: set[int] = set()
+
+    def step(*args, **kwargs):
+        epoch = int(algo._logger.current_epoch)
+        if epoch not in started:
+            started.add(epoch)
+            events.append(("rollout", epoch, algo._intervention_record is not None))
+        return original_step(*args, **kwargs)
+
+    algo._actor_critic.step = step
     original_surrogate = algo._compute_adv_surrogate
 
     def surrogate(adv_r, adv_c):
@@ -282,7 +300,8 @@ def test_the_onset_epoch_updates_the_multiplier_first_then_the_actor_with_it(abr
     multiplier; one update per constrained epoch."""
     updates = [e for e in abrupt.events if e[0] == "update"]
     assert [e[1] for e in updates] == [2, 3]
-    onset_epoch = [e for e in abrupt.events if e[1] == 2]
+    assert [e[4] for e in updates] == [R.COST_LIMIT] * 2  # Table 2.1 "Abrupt onset": d at once, in every update
+    onset_epoch = [e for e in abrupt.events if e[1] == 2 and e[0] in ("update", "surrogate")]  # the epoch's _update
     assert onset_epoch[0][0] == "update" and onset_epoch[0][2] == abrupt.initial.item()
     after = onset_epoch[0][3]
     assert after > abrupt.initial.item()
@@ -312,6 +331,9 @@ def test_the_ramp_sets_the_budget_of_each_update_by_equation_5(data_root) -> Non
     final = _checkpoint(run.omni, 3)["lagrange"]["numeric_attributes"]
     assert final["cost_limit"] == expected[1]
     assert [e[1] for e in run.events if e[0] == "update"] == [1, 2]
+    # the budget each multiplier update reads, set before it (Q-ramp-step: "The onset epoch's update therefore uses
+    # d_loose"); the logged column and the checkpoint above would not show a budget applied one update late
+    assert [e[4] for e in run.events if e[0] == "update"] == expected
 
 
 def test_two_environments_train_and_the_ramp_counts_whole_epoch_steps(data_root) -> None:
@@ -327,7 +349,8 @@ def test_two_environments_train_and_the_ramp_counts_whole_epoch_steps(data_root)
     assert _column(run.omni, "TotalEnvSteps") == [TINY, 2 * TINY]
     budgets = _column(run.omni, onset.BUDGET_KEY)
     assert math.isnan(budgets[0]) and budgets[1] == _f32(R.D_LOOSE[spec.task])  # onset epoch: t = N·T gives d_loose
-    assert [e[1] for e in run.events if e[0] == "update"] == [1]
+    # one multiplier update, in the onset epoch, and it reads d_loose (Q-ramp-step)
+    assert [(e[1], e[4]) for e in run.events if e[0] == "update"] == [(1, R.D_LOOSE[spec.task])]
 
 
 def _fake_n0_run(root: Path, spec: RunSpec, values: list[str]) -> Path:
@@ -378,7 +401,7 @@ def test_the_rate_limit_clips_every_constrained_update(data_root) -> None:
     assert [e[1] for e in updates] == [1, 2]
     proposed = _column(run.omni, onset.PROPOSED_KEY)
     costs = _column(run.omni, "Metrics/EpCost")
-    for _, epoch, before, after in updates:
+    for _, epoch, before, after, _budget in updates:
         bound = R.RATE_LIMIT_RELATIVE * before + R.RATE_LIMIT_ABSOLUTE
         assert after == _f32(onset.rate_limit(before, proposed[epoch], relative=R.RATE_LIMIT_RELATIVE,
                                               absolute=R.RATE_LIMIT_ABSOLUTE))
@@ -481,6 +504,8 @@ def test_the_intervention_is_applied_once_after_the_onset_checkpoint_and_its_pla
     assert record["generator_seed"] == intervention_seed(0) and record["global_rng_untouched"] is True
     assert record["run_id"] == run.spec.run_id and record["output_check_batch"]["normalised"] is True
     assert record["output_check_batch"]["states"] == R.FIXED_BATCH_STATES
+    # applied at the start of the onset epoch's rollout: before its first action, after every earlier epoch's
+    assert [e[1:] for e in run.events if e[0] == "rollout"] == [(0, False), (1, False), (2, True), (3, True)]
     # the onset checkpoint and everything before it are the untreated run's, bit for bit
     for epoch in (0, 1, 2):
         mine, partner = _checkpoint(run.omni, epoch), _checkpoint(abrupt.omni, epoch)

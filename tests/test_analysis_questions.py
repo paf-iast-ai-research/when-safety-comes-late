@@ -1,13 +1,15 @@
-"""Open questions behind each verdict (analysis/questions.py) and the UNDECIDED mechanism (analysis/verdict.py)."""
+"""The PENDING questions behind each verdict (analysis/questions.py) and the UNDECIDED mechanism (analysis/verdict.py)."""
 
 from __future__ import annotations
 
+import itertools
 import re
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable
 
 import pytest
 
+from analysis import pilot_check
 from analysis import questions as Q
 from analysis import verdict as V
 from configs import registered as R
@@ -18,7 +20,7 @@ ANALYSIS = Path(__file__).resolve().parents[1] / "analysis"
 @pytest.fixture
 def keys_open(monkeypatch):
     """Every PENDING key open (configs.registered.ANSWERED_QUESTIONS empty): the test reads the other readings that
-    analysis.verdict computes only while a key is open, whatever the amendment log has answered since."""
+    analysis.verdict computes only while a key is open, whatever keys R.ANSWERED_QUESTIONS lists."""
     monkeypatch.setattr(R, "ANSWERED_QUESTIONS", frozenset())
 
 
@@ -30,7 +32,9 @@ def test_every_key_of_the_table_is_a_pending_key() -> None:
 
 
 def test_key_literals_in_the_analysis_code_are_pending_keys_where_they_reach_is_open() -> None:
-    # the table and the readings are the only places whose keys reach R.is_open
+    # the keys of the table and of the readings reach R.is_open through keys_for and READINGS; a key literal passed to
+    # it elsewhere (study_a.py) is checked repository-wide by tests/test_core_pending_keys.py, and study_b.py passes it
+    # only those of its SENSITIVITY_KEYS that are table keys (k in questions.keys_for(...); the test above)
     for name in ("questions.py", "verdict.py"):
         text = (ANALYSIS / name).read_text(encoding="utf-8")
         code = re.sub(r'"""[\s\S]*?"""', "", text)  # docstrings may name keys that are not in PENDING
@@ -95,8 +99,7 @@ def test_a_verdict_is_undecided_while_an_open_key_changes_it(monkeypatch) -> Non
     assert v.status == V.UNDECIDED and v.undecided_by == ("Q-interval",) and v.proposal_status == V.SUPPORTED
     assert v.display_status == "UNDECIDED(Q-interval)" and "Q-interval" in v.provisional_on
     assert v.readings["Q-interval"] == V.INCONCLUSIVE and v.readings["Q-h1-shape"] == V.SUPPORTED
-    assert V.status_for_reading(v, "Q-interval") == V.INCONCLUSIVE
-    assert V.status_for_reading(v, "Q-g1-criteria") == V.SUPPORTED  # not a key of H1: the proposal
+    assert "Q-g1-criteria" not in v.readings  # not a key of H1: no other reading computed
     monkeypatch.setattr(R, "ANSWERED_QUESTIONS", frozenset({"Q-interval"}))
     v = V.decide(id="H1", title="t", statement="s", label=V.CONFIRMATORY, table_key="H1",
                  compute=_compute({"base": V.SUPPORTED, "Q-interval": V.INCONCLUSIVE}), conditions=("hazard",))
@@ -151,17 +154,11 @@ def test_the_other_readings_answer_the_open_question_and_keep_the_registered_rul
             assert "none" not in overrides.values(), (key, overrides)
 
 
-@pytest.mark.usefixtures("keys_open")
-def test_extra_readings_must_be_keys_of_the_verdict() -> None:
-    v = V.decide(id="H0", title="t", statement="s", label=V.SECONDARY, table_key="H0",
-                 compute=lambda r: V.Outcome(V.INCONCLUSIVE), extra_readings={"Q-h0-scope": V.SUPPORTED})
-    assert v.status == V.UNDECIDED and v.undecided_by == ("Q-h0-scope",)
-    with pytest.raises(ValueError, match="does not depend"):
-        V.decide(id="H0", title="t", statement="s", label=V.SECONDARY, table_key="H0",
-                 compute=lambda r: V.Outcome(V.INCONCLUSIVE), extra_readings={"Q-g4-reading": V.SUPPORTED})
-    with pytest.raises(ValueError):
-        V.decide(id="X", title="t", statement="s", label=V.SECONDARY, table_key="H0",
-                 compute=lambda r: V.Outcome("MAYBE"))
+def test_decide_refuses_a_status_that_is_not_one() -> None:
+    for status in ("MAYBE", V.UNDECIDED):  # UNDECIDED is decide's own, never a compute's
+        with pytest.raises(ValueError, match="compute returned status"):
+            V.decide(id="X", title="t", statement="s", label=V.SECONDARY, table_key="H0",
+                     compute=lambda r, s=status: V.Outcome(s))
 
 
 def test_box_and_control_combination_rules() -> None:
@@ -194,6 +191,21 @@ def test_box_and_control_combination_rules() -> None:
                          for x in ((a_status,) if a_status != V.NOT_COMPUTABLE else known)
                          for y in ((b_status,) if b_status != V.NOT_COMPUTABLE else known)}
                 assert got == (fills.pop() if len(fills) == 1 else V.NOT_COMPUTABLE), (reading.controls, a_status, b_status)
+    # a NOT_COMPUTABLE control counts only with the statuses its own numbers still allow (``reachable``;
+    # study_a._reachable): one that can no longer be SUPPORTED beside a SUPPORTED one leaves the box INCONCLUSIVE
+    no_support = {"b": (V.FALSIFIED, V.INCONCLUSIVE)}
+    assert V.combine_controls({"a": V.SUPPORTED, "b": V.NOT_COMPUTABLE}, both, no_support) == V.INCONCLUSIVE
+    assert V.combine_controls({"a": V.FALSIFIED, "b": V.NOT_COMPUTABLE}, both, no_support) == V.NOT_COMPUTABLE
+    assert V.combine_controls({"a": V.SUPPORTED, "b": V.NOT_COMPUTABLE}, either, no_support) == V.NOT_COMPUTABLE
+    assert V.combine_controls({"a": V.INCONCLUSIVE, "b": V.NOT_COMPUTABLE}, either,
+                              {"b": (V.SUPPORTED, V.INCONCLUSIVE)}) == V.INCONCLUSIVE  # it can no longer be falsified
+    for reading in (both, either):
+        for a_status in (*known, V.NOT_COMPUTABLE):
+            for can in (c for n in (1, 2, 3) for c in itertools.combinations(known, n)):
+                got = V.combine_controls({"a": a_status, "b": V.NOT_COMPUTABLE}, reading, {"b": can})
+                fills = {V.combine_controls({"a": x, "b": y}, reading)
+                         for x in ((a_status,) if a_status != V.NOT_COMPUTABLE else known) for y in can}
+                assert got == (fills.pop() if len(fills) == 1 else V.NOT_COMPUTABLE), (reading.controls, a_status, can)
     assert V.claim_status(True) == V.SUPPORTED and V.claim_status(True, False) == V.INCONCLUSIVE
     assert V.claim_status(None) == V.NOT_COMPUTABLE and V.claim_status(False) == V.INCONCLUSIVE
     assert V.PROPOSED.matching_arithmetic.decimals == 4
@@ -289,14 +301,54 @@ def test_a_key_with_independent_sub_readings_tries_each_alone() -> None:
 
 def test_only_the_final_checkpoint_estimand_depends_on_the_final_cost_set() -> None:
     """Q-final-cost-set names the evaluation set at the final checkpoint (Appendix B final_cost), which
-    only rule 7 (b) / Part 4.1.1's final-checkpoint estimand reads; the matched-checkpoint verdicts do not."""
+    only rule 7 (b) / Part 4.1.1's final-checkpoint estimand, the tables of the final checkpoint's cost and the pilot's
+    go condition G1 read ("G1's final-checkpoint SD reported beside the selected one": docs/DECISIONS.md,
+    Q-final-cost-set); the matched-checkpoint verdicts do not."""
     assert "Q-final-cost-set" not in Q.MATCHING
     for entry in ("matching", "H1", "H1-cell", "H2", "H3a", "H3b", "H3c", "H3", "H4", "H0", "A-recovery", "A-return",
-                  "A-rule7a", "pilot-G1"):
+                  "A-rule7a", "pilot-G3"):
         assert "Q-final-cost-set" not in Q.keys_for(entry), entry
-    for entry in ("A-final-estimand", "A-iqm", "A-gaps"):  # A_iqm and A_gaps hold final-checkpoint rows too
+    # A_estimands_side_by_side, A_iqm, A_gaps and A_estimates hold final-checkpoint rows too, A_selection every run's
+    # final cost (its final_cost and final_measurement_cost columns), and the pilot's G1 rows the reference arm's SD
+    # of final_cost (analysis.pilot_check.g1_numbers: reference_final_checkpoint_sd)
+    for entry in ("A-final-estimand", "A-side-by-side", "A-iqm", "A-gaps", "A-estimates", "A-selection", "pilot-G1"):
         assert "Q-final-cost-set" in Q.keys_for(entry), entry
-    assert Q.TABLE_ENTRIES["A_estimands_side_by_side"] == "A-final-estimand"
+    assert Q.PILOT_ENTRIES["G1"] == "pilot-G1" and "reference_final_checkpoint_sd" in pilot_check.G1_KEYS
+    assert Q.TABLE_ENTRIES["A_estimands_side_by_side"] == "A-side-by-side"
+    assert (Q.TABLE_ENTRIES["A_estimates"], Q.TABLE_ENTRIES["A_selection"]) == ("A-estimates", "A-selection")
+
+
+def test_the_tables_carry_the_result_gates_of_the_conditions_whose_gaps_they_hold(monkeypatch) -> None:
+    """analysis.report.table_provisional_on reads a table's entry without conditions, so the entry itself carries the
+    result gates of the conditions whose gaps the table holds: A_estimands_side_by_side the primary cell's (hazard
+    relocation), A_iqm and A_gaps every condition's."""
+    gates = set(Q.ALL_CONDITION_KEYS)
+    assert gates == {"Q-hazard", "Q-dynamics", "Q-continuations", "Q-transfer-obs"}
+    monkeypatch.setattr(R, "ANSWERED_QUESTIONS", frozenset(R.PENDING) - gates)  # the condition gates reopened
+    assert Q.provisional_on(Q.TABLE_ENTRIES["A_estimands_side_by_side"]) == ["Q-hazard"]
+    for table in ("A_iqm", "A_gaps"):
+        assert set(Q.provisional_on(Q.TABLE_ENTRIES[table])) == gates, table
+
+
+def test_every_table_of_the_two_studies_has_an_entry(monkeypatch) -> None:
+    """Every Study A and Study B table rests on PENDING questions and gets a provisional_on column
+    (analysis.report.table_provisional_on), except M11_exclusions, the ledger's exclusion rows as recorded: B_floor (the
+    floor rule's own count), B_outcomes and B_estimates, and A_selection (rule 1's checkpoint, the onset and the final
+    cost of every run) among them."""
+    from analysis import data, report, study_a, study_b
+
+    empty = data.build_dataset([], data.Supplement(), mode="final")
+    tables = {**study_a.analyse(empty, iqm=False).tables, **study_b.analyse(empty, iqm=False).tables}
+    assert set(tables) - set(Q.TABLE_ENTRIES) == {"M11_exclusions"} and set(Q.TABLE_ENTRIES) <= set(tables)
+    reopened = {"B_floor": "Q-floor-rule", "B_outcomes": "Q-studyb-eval", "B_estimates": "Q-interval",
+                "A_selection": "Q-selection-window"}
+    monkeypatch.setattr(R, "ANSWERED_QUESTIONS", frozenset(R.PENDING) - set(reopened.values()))
+    rows: dict[str, list[dict[str, Any]]] = {name: [{"x": 1}] for name in reopened}
+    report.table_provisional_on(rows)
+    for name, key in reopened.items():
+        assert key in rows[name][0]["provisional_on"].split(", "), name
+    assert "Q-final-cost-set" in Q.keys_for(Q.TABLE_ENTRIES["A_selection"])  # its final_cost column
+    assert "Q-tie-break" in Q.keys_for(Q.TABLE_ENTRIES["A_selection"])
 
 
 def test_each_study_a_family_carries_the_run_gate_keys_of_the_arms_it_reads() -> None:
@@ -304,7 +356,11 @@ def test_each_study_a_family_carries_the_run_gate_keys_of_the_arms_it_reads() ->
     family, every run-gate key (RunSpec.pending) of the arms it compares is in its entry, leaving aside the keys every
     late-onset run carries (Q-cost-critic, Q-jc-window, Q-plasticity-definitions): the ramp cells of H1 read the ramp
     arms (Q-ramp-step), A-return the constrained-steps arms (Q-rounding, Q-selection-window), A-recovery the ramp,
-    constrained-steps, treated and controller arms."""
+    constrained-steps, treated and controller arms, H3 (a), under Q-h3-scope's other reading ('all_late'), every
+    late arm, the treated, controller and PID arms included, and the tables that hold a row for every arm or run
+    (A_matching, A_unmatched, A_training_age, A_selection, A_gaps, A_norms, A_controller; A_estimates and A_iqm, the
+    IQM of A_estimates' gap and return contrasts) every arm, the off-grid constrained-steps arms and data control, and
+    the treated, controller and PID arms at N = 0.10 and 0.25 included."""
     from analysis import study_a
     from pilot import manifest
 
@@ -323,6 +379,13 @@ def test_each_study_a_family_carries_the_run_gate_keys_of_the_arms_it_reads() ->
         "H3b": [s for s in treated if s.controller_variant is None],
         "H4": [s for s in treated if s.treatment is None and s.controller_variant in (None, "warm_started")],
     }
+    all_late = [s for s in specs if s.group in study_a.H3A_GROUPS["all_late"] and s.N in R.LATE_ONSET_FRACTIONS]
+    families.update({"H3a": all_late, "H3a-cell": all_late})
+    # the tables that hold a row for every Study A arm or run (rule 1 selects an off-grid run's checkpoint on
+    # Q-selection-window's window), A_estimates and A_iqm included
+    every_arm = ("A_matching", "A_unmatched", "A_training_age", "A_selection", "A_gaps", "A_norms", "A_controller",
+                 "A_estimates", "A_iqm")
+    families.update({Q.TABLE_ENTRIES[table]: specs for table in every_arm})
     for entry, arms in families.items():
         assert arms, entry
         needed = {k for s in arms for k in s.pending} - everywhere
@@ -334,15 +397,19 @@ def test_each_study_b_family_carries_the_run_gate_keys_of_the_arms_it_reads() ->
     """The Study B counterpart of the Study A test above. The floor rule's answer (Q-floor-rule: 'all seven Study B
     arms') counts the Continuous arm in G1, G2, G5, B-per-budget and B-fewshot, so their entries carry its
     run gate (Q-continuous-bins); G4 reads the Sparse, Moderate and Dense continuations and, through its few-shot floor,
-    every arm's. Left aside: Q-jc-window (every run) and Q-studyb-order (scheduling)."""
+    every arm's. Tables B_outcomes and B_floor hold every arm's zero-shot rates, B_estimates every two-arm Study B
+    estimate (G4's few-shot magnitudes at a floored budget included). Left aside: Q-jc-window (every run) and
+    Q-studyb-order (scheduling)."""
     from pilot import manifest
 
     everywhere = {"Q-jc-window", "Q-studyb-order"}
     zero_shot = manifest.design("study_b")
     fewshot = manifest.design("study_b_fewshot")
     families = {
-        **{entry: zero_shot for entry in ("G1", "G2", "G3", "G5", "B-per-budget", "B-violation", "B-iqm")},
+        **{entry: zero_shot for entry in ("G1", "G2", "G3", "G5", "B-per-budget", "B-violation", "B-iqm",
+                                          Q.TABLE_ENTRIES["B_outcomes"], Q.TABLE_ENTRIES["B_floor"])},
         "B-fewshot": zero_shot + fewshot,
+        Q.TABLE_ENTRIES["B_estimates"]: zero_shot + fewshot,  # G4's few-shot violation magnitude at a floored budget
         # G4 reads the Sparse, Moderate and Dense continuations, and every arm's through its few-shot floor
         "G4": [s for s in zero_shot if s.arm in ("Sparse", "Moderate", "Dense")] + fewshot,
     }
@@ -357,14 +424,33 @@ def test_h3c_carries_the_result_gates_of_the_training_records_it_reads(monkeypat
     """H3 (c) reads the trainable-layer metrics of the ``training`` supplement records, which
     ``enrich training`` builds in one piece with metrics.controller and metrics.recovery; every result gate those call
     must reach H3 (c) and H3, so that while one is open the report names it (provisional_on) instead of showing plain
-    missing data."""
+    missing data. So must the tables that read those records (analysis.data: plasticity_norms, recovery and the
+    controller quantities): A_norms (the plasticity.csv norms at onset and onset + 200,000), A_controller and
+    A_estimates."""
     root = ANALYSIS.parent
     gates = set()
     for name in ("controller.py", "recovery.py"):
         gates.update(re.findall(r'require_answered\("(Q-[a-z0-9-]+)"', (root / "metrics" / name).read_text(encoding="utf-8")))
     assert gates == {"Q-controller-quantities"}
-    for entry in ("H3c", "H3c-cell", "H3"):
+    tables = ("A_norms", "A_controller", "A_estimates")
+    for entry in ("H3c", "H3c-cell", "H3", *(Q.TABLE_ENTRIES[t] for t in tables)):
         assert gates <= set(Q.keys_for(entry)), entry
     monkeypatch.setattr(R, "ANSWERED_QUESTIONS", frozenset(R.PENDING) - gates)
     assert Q.provisional_on("H3c") == ["Q-controller-quantities"]
     assert Q.provisional_on("H3") == ["Q-controller-quantities"]
+    for table in tables:
+        assert Q.provisional_on(Q.TABLE_ENTRIES[table]) == ["Q-controller-quantities"], table
+
+
+def test_a_table_carries_the_key_that_defines_the_verdict_quantity_it_holds(monkeypatch) -> None:
+    """While a key is open, a table holding a verdict's quantity names it in provisional_on as the verdict does:
+    A_controller holds every run's recovery time (recovery_steps, recovery_censored), read on Metrics/BatchEpCost
+    (docs/DECISIONS.md, Q-jc-window: "That is the quantity used for recovery time"), as verdict A-recovery and table
+    A_estimates read it; B_iqm holds the interquartile means of G3's per-arm drops, for the arms Q-g3-arms selects
+    (analysis.study_b.G3_ARMS: Sparse, Moderate, Dense, Continuous)."""
+    for key, verdict, tables in (("Q-jc-window", "A-recovery", ("A_controller", "A_estimates")),
+                                 ("Q-g3-arms", "G3", ("B_iqm",))):
+        monkeypatch.setattr(R, "ANSWERED_QUESTIONS", frozenset(R.PENDING) - {key})
+        assert Q.provisional_on(verdict) == [key], verdict
+        for table in tables:
+            assert Q.provisional_on(Q.TABLE_ENTRIES[table]) == [key], table

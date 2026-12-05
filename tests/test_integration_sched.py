@@ -8,7 +8,9 @@
 * launch gates (``Scheduler.launch_gates``): each holds the runs it names and releases them only when
   HEAD holds what it requires (a temporary git repository; uncommitted files never count); none applies
   in smoke mode;
-* the cut order of Part 6.1: ``add(..., cuts=K)`` applies the first K cuts of the committed ``pilot/cuts.json``.
+* the cut order of Part 6.1: ``add(..., cuts=K)`` applies the first K cuts of the committed ``pilot/cuts.json``;
+* the queueing commands' check of their code again after queueing (pilot/__main__.py ``_check_queueing_code``): a
+  refusal there leaves the runs queued, and says so.
 
 Runs are "trained" by tests/fake_launcher.py (no OmniSafe).
 """
@@ -63,7 +65,9 @@ def env(tmp_path, monkeypatch):
 
     def set_scenarios(**kw):
         scenarios.update(kw)
-        scen_file.write_text(json.dumps(scenarios), encoding="utf-8")
+        part = scen_file.with_name(scen_file.name + ".part")
+        part.write_text(json.dumps(scenarios), encoding="utf-8")
+        part.replace(scen_file)  # atomic: a fake launcher starting now reads the old or the new file, never a torn one
 
     set_scenarios()
     monkeypatch.setenv("FAKE_SCENARIOS", str(scen_file))
@@ -118,7 +122,9 @@ def test_battery_continuations_are_queued_from_matched_rows_and_end_continued(en
     # answered (Table 9.1): no gate holds the plan
     assert sched.add_continuations(paths.main) == []  # matched is None: the arm waits for `enrich match`
     _, skipped = sched.plan_continuations(paths.main)
-    assert skipped == [(parent.run_id, "its arm is not matched yet (`enrich match`)")]
+    assert skipped == [(parent.run_id, "its arm has no matched flag: `enrich match` flags an arm once it is complete, "
+                                       "and never flags an arm that did not complete its seeds, nor an arm of a task "
+                                       "whose reference arm did not (Q-exclusion-breaker)")]
     match(paths, parent.run_id)
     added = sched.add_continuations(paths.main)
     assert sched.add_continuations(paths.main) == []  # queued once
@@ -185,7 +191,7 @@ def test_continuations_skip_unmatched_foreign_and_already_measured_rows(env, mon
     assert [s.run_id for s in specs] == [f"{parents[1].arm_id}-transfer-s1", f"{parents[2].arm_id}-finetune-s2",
                                          f"{parents[2].arm_id}-transfer-s2"]
     assert "gap_finetune" in [r for rid, r in skipped if rid == parents[1].run_id][0]
-    assert "another" not in reasons[parents[0].run_id] and "commit" in reasons[parents[3].run_id]
+    assert "commit" not in reasons[parents[0].run_id] and "commit" in reasons[parents[3].run_id]
     # a run already in a ledger (or sidecar) is never queued again
     paths.sidecar_dir.mkdir(parents=True, exist_ok=True)
     (paths.sidecar_dir / f"{parents[2].arm_id}-finetune-s2.json").write_text("{}")
@@ -212,22 +218,26 @@ def test_continuations_refuse_the_pilot_ledger_and_bad_conditions(env, monkeypat
         sched.plan_continuations(paths.main)
 
 
-def test_a_replaced_parent_supersedes_every_kind_of_continuation(env, monkeypatch) -> None:
-    """_replacement_sql's supersede loop covers every continuation group (pilot/manifest.py)."""
+def test_a_replaced_parent_supersedes_both_kinds_of_battery_continuation(env, monkeypatch) -> None:
+    """_replacement_sql's supersede loop covers both battery continuation groups (pilot/manifest.py BATTERY_GROUPS);
+    a replaced Study B parent's few-shot continuations: tests/test_scheduler.py,
+    test_excluded_study_b_run_gets_its_replacement_continued."""
     make, set_scenarios, _, _ = env
     monkeypatch.setattr(R, "ANSWERED_QUESTIONS", frozenset({"Q-seed-collision"}))
     parent = study_a_parent()
     row = {"run_id": parent.run_id, "completed": True, "matched": True, "matched_checkpoint_step": 1_800_000,
            "matched_checkpoint_path": "x/epoch-90.pt", "commit_hash": "a" * 40}
-    cont = manifest.battery_continuation(parent, row, "finetune")
+    conts = [manifest.battery_continuation(parent, row, condition) for condition in manifest.BATTERY_CONDITIONS]
+    assert sorted(c.group for c in conts) == sorted(manifest.BATTERY_GROUPS)
     set_scenarios(**{parent.run_id: "crash"})
     sched = make()
-    sched.add([parent, cont])  # (a continuation is normally queued only after its parent is ledgered)
+    sched.add([parent, *conts])  # (a continuation is normally queued only after its parent is ledgered)
     sched.run(max_passes=5)
     assert sched.row(parent.run_id)["status"] == "excluded" and sched.row(parent.run_id)["replaced_by"]
-    assert sched.row(cont.run_id)["status"] == "superseded"
-    with pytest.raises(SchedulerError, match="amendment"):
-        sched.resolve(cont.run_id, "replace")
+    for cont in conts:
+        assert sched.row(cont.run_id)["status"] == "superseded", cont.run_id
+        with pytest.raises(SchedulerError, match="amendment"):
+            sched.resolve(cont.run_id, "replace")
     assert not [r for r in sched.rows() if sched.spec(r["run_id"]).group in manifest.CONTINUATION_GROUPS
                 and r["status"] != "superseded"]  # the replacement is continued once matched, not here
 
@@ -561,6 +571,51 @@ def test_a_checker_changed_at_head_after_it_was_loaded_holds_until_the_scheduler
     assert S.search_record_status(head, repo.root)[0] is True
 
 
+def test_status_judges_the_search_gate_with_the_checker_the_running_scheduler_loaded(env, repo, monkeypatch) -> None:
+    """`schedule status` runs in a process of its own, which loads HEAD's checker. After a commit that changes the
+    checker while the scheduler runs, the scheduler holds every Study B run (search_record_missing: its loaded checker
+    is not HEAD's until it is restarted; Limits), and `schedule status` shows that gate, judged with the checker's
+    sources as the running scheduler loaded them (recorded on the data root), never the runs as released. A scheduler
+    started anew loads HEAD's checker, and the gate is released."""
+    make, _, _, _ = env
+    checker = "studyb/search/__init__.py"
+    v1 = "def check_record(root, read=None):\n    return 'v1'\n"
+    repo.commit({**record(), checker: v1})
+    run = study_b_run(pilot=True)
+    registered = {"repo_root": repo.root, "allow_dirty": False, "allow_pending": False,
+                  "require_allocation_for_pilot": False}
+
+    def load_checker() -> None:  # a process imports the checker, as it is on disk now
+        module = fake_search_module()
+        module.__file__ = str(repo.root / checker)
+        monkeypatch.setitem(sys.modules, S.SEARCH_MODULE, module)
+
+    def status_gates() -> dict[str, list[str]]:
+        return {g["gate"]: g["runs"] for g in make(**registered).status_report()["gates"]}
+
+    load_checker()
+    sched = make(**registered)
+    sched.add([run])
+    sched.run(once=True)  # the running scheduler loads v1; the determinism report is missing, so the run waits
+    assert sched.row(run.run_id)["status"] == "pending"
+    assert status_gates() == {"determinism_missing": [run.run_id]}
+    head = repo.commit({checker: v1.replace("v1", "v2")})  # Role 5's fix of the checker, while the scheduler runs
+    sched.step()
+    assert gate_reasons(sched, run)["search_record_missing"].startswith(
+        f"the record's checker is not committed as loaded: {checker}")
+    load_checker()  # the status process loads HEAD's checker, v2
+    assert S.search_record_status(head, repo.root)[0] is True  # its own checker would release the runs
+    report = make(**registered).status_report()
+    assert {g["gate"]: g["runs"] for g in report["gates"]} == {
+        "search_record_missing": [run.run_id], "determinism_missing": [run.run_id]}
+    reason = next(g["reason"] for g in report["gates"] if g["gate"] == "search_record_missing")
+    assert reason == (f"the record's checker the running scheduler loaded is not committed as loaded: {checker} "
+                      "(commit it; if HEAD changed it after the scheduler loaded it, restart the scheduler)")
+    assert report["waiting"] == {"search_record_missing": [run.run_id]}
+    make(**registered).run(once=True)  # the scheduler started anew loads v2
+    assert status_gates() == {"determinism_missing": [run.run_id]}
+
+
 def test_a_checker_package_loaded_at_one_head_is_caught_at_the_next(repo, monkeypatch) -> None:
     """The same with a real package imported from the repository, through the scheduler's import path."""
     import importlib
@@ -725,6 +780,49 @@ def test_main_sweep_unfinished_holds_study_b_while_a_main_run_trains(env, repo, 
     assert sched.row(main_run.run_id)["status"] == "ledgered" and sched.row(moderate.run_id)["status"] == "ledgered"
 
 
+def test_main_sweep_unfinished_never_counts_an_auxiliary_run(env, repo) -> None:
+    """Q-studyb-order's main sweep is design 'main' with its queued replacement and surplus seeds; an auxiliary N = 0
+    run (Table 9.1, Q-warm-start: it serves one warm-started run and is not a seed of its arm) is not part of it, so
+    one still pending never holds Study B, while the same run queued as a seed of its arm would."""
+    make, _, _, _ = env
+    sweep, moderate = main_sweep(), study_b_run()
+    sched = make(repo_root=repo.root, allow_dirty=False, allow_pending=False)
+    sched.add([moderate, *sweep])
+    set_status(sched, "ledgered", [s.run_id for s in sweep])
+    source = next(s for s in sweep if s.N == 0.0 and s.task != R.PRIMARY_TASK)  # a task without surplus seeds
+    aux = sched._with_seed_rule(source.with_seed(R.NEXT_UNUSED_SEED_START))
+    with sched._write_txn():  # queued as `schedule resolve RUN add-auxiliary` queues it (Scheduler._add_auxiliary)
+        sched._insert_sql(aux)
+        sched._event_sql(aux.run_id, S.AUXILIARY_EVENT, f"for a warm-started run: {manifest.AUXILIARY_NOTE}")
+    assert sched.is_auxiliary(aux.run_id) and sched.row(aux.run_id)["status"] == "pending"
+    assert aux.group == "main" and "main_sweep_unfinished" not in gates(sched, moderate)
+    with sched.db:  # the same run without its auxiliary event: a seed of its arm, part of the main sweep
+        sched.db.execute("DELETE FROM events WHERE run_id = ? AND event = ?", (aux.run_id, S.AUXILIARY_EVENT))
+    assert "main_sweep_unfinished" in gates(sched, moderate)
+
+
+def test_main_sweep_unfinished_is_held_by_no_other_study_a_run(env, repo) -> None:
+    """Table 9.1 (Q-studyb-order): "Study A's treatment, controller, PID and battery runs may run alongside Study B
+    and do not hold it": once the main sweep has finished training, a treatment, a controller and a PID run and the
+    battery continuations of a main run hold no Study B run, whichever status of UNFINISHED_TRAINING they are in."""
+    make, _, _, _ = env
+    sweep, moderate = main_sweep(), study_b_run()
+    parent = sweep[0]
+    row = {"run_id": parent.run_id, "matched": True, "completed": True, "commit_hash": "a" * 40,
+           "matched_checkpoint_step": R.CHECKPOINT_INTERVAL_STEPS, "matched_checkpoint_path": "omnisafe/epoch-10.pt"}
+    others = [manifest.design(group)[0] for group in ("treatment", "controller", "pid")]
+    others += [manifest.battery_continuation(parent, row, condition) for condition in manifest.BATTERY_CONDITIONS]
+    assert [s.group for s in others] == ["treatment", "controller", "pid", "battery_finetune", "battery_transfer"]
+    sched = make(repo_root=repo.root, allow_dirty=False, allow_pending=False)
+    sched.add([moderate, *sweep, *others])
+    set_status(sched, "ledgered", [s.run_id for s in sweep])
+    for status in S.UNFINISHED_TRAINING:
+        set_status(sched, status, [s.run_id for s in others])
+        assert "main_sweep_unfinished" not in gates(sched, moderate), status
+    set_status(sched, "pending", [parent.run_id])  # the main sweep's own run still holds it
+    assert "main_sweep_unfinished" in gates(sched, moderate)
+
+
 def test_main_sweep_unfinished_holds_study_b_queued_before_the_main_sweep(env, repo) -> None:
     """Study B queued before the main sweep (or on a data root without it) waits: every run of the main sweep
     must be queued and past training, not only the runs already queued."""
@@ -736,17 +834,17 @@ def test_main_sweep_unfinished_holds_study_b_queued_before_the_main_sweep(env, r
     assert "main_sweep_unfinished" in reasons
     reason = reasons["main_sweep_unfinished"]
     assert f"{len(sweep)} main-sweep runs are not queued on this data root yet (e.g. {sweep[0].run_id}" in reason
-    assert "have not finished training" not in reason and "Q-studyb-order" in reason
+    assert "not finished training" not in reason and "Q-studyb-order" in reason
     sched.add(sweep[:-1])
     set_status(sched, "ledgered", [s.run_id for s in sweep[:-1]])
     reasons = gate_reasons(sched, moderate)
     assert "main_sweep_unfinished" in reasons
     reason = reasons["main_sweep_unfinished"]
-    assert f"1 main-sweep runs are not queued on this data root yet (e.g. {sweep[-1].run_id}" in reason
+    assert f"1 main-sweep run is not queued on this data root yet (e.g. {sweep[-1].run_id}" in reason
     sched.add(sweep[-1:])
     assert "main_sweep_unfinished" in gates(sched, moderate)  # queued, not trained yet
-    assert "have not finished training (e.g. " + sweep[-1].run_id in dict(sched.launch_gates(moderate))[
-        "main_sweep_unfinished"]
+    reason = dict(sched.launch_gates(moderate))["main_sweep_unfinished"]
+    assert "1 main-sweep run has not finished training (e.g. " + sweep[-1].run_id in reason  # singular for one run
     set_status(sched, "trained", [sweep[-1].run_id])
     assert "main_sweep_unfinished" not in gates(sched, moderate)
     report = sched.status_report()
@@ -961,3 +1059,45 @@ def test_the_fewshot_cut_follows_surplus_seeds_and_replacements(env, repo, monke
     assert replacement
     conts = [sched.spec(r["run_id"]) for r in sched.rows() if replacement in sched.spec(r["run_id"]).depends_on]
     assert conts and {s.total_steps for s in conts} == {first}
+
+
+# ---------------------------------------------------------------------------
+# The queueing commands' check of their code again after queueing (pilot/__main__.py _check_queueing_code)
+# ---------------------------------------------------------------------------
+
+
+def test_a_queueing_command_refused_after_it_queued_says_the_runs_stay_queued(tmp_path, monkeypatch, capsys) -> None:
+    """`schedule add` checks the code that computed the specs again after the scheduler queued them: a refusal there
+    (HEAD moved to a commit that changes a loaded module, or uncommitted code was loaded meanwhile) leaves the runs
+    queued without their `queued` log entry, and the error says so, never "nothing more is written: run the command
+    again" (running it again does not replace a queued spec)."""
+    from pilot import provenance
+    from pilot.__main__ import main
+
+    monkeypatch.setattr(provenance, "require_clean_worktree", lambda *a, **k: "a" * 40)  # a clean tree at a...
+    monkeypatch.setattr(provenance, "unverified_imported_code", lambda *a, **k: [])
+    monkeypatch.setattr(provenance, "commit_hash", lambda *a, **k: "b" * 40)  # ... and HEAD moved while it ran
+    monkeypatch.setattr(provenance, "imported_code_changed_between", lambda *a, **k: ["pilot/manifest.py"])
+    root = tmp_path / "root"
+    assert main(["schedule", "add", "--design", "pilot", "--data-root", str(root)]) == 2
+    err = capsys.readouterr().err
+    assert f"HEAD moved from {'a' * 40} to {'b' * 40} while schedule add ran" in err and "pilot/manifest.py" in err
+    assert "the runs it queued stay queued" in err and "`schedule resolve RUN requeue`" in err
+    assert "nothing more is written" not in err
+    sched = Scheduler(SchedulerConfig(data_root=root))
+    assert len(sched.rows()) == len(manifest.pilot())
+    assert "queued" not in [e["event"] for e in sched.events(None)]
+    sched.db.close()
+    calls: list[int] = []
+
+    def loaded_meanwhile(*a, **k) -> list[str]:  # clean before the scheduler ran, modified code loaded after
+        calls.append(1)
+        return [] if len(calls) == 1 else ["pilot/manifest.py (modified)"]
+
+    monkeypatch.setattr(provenance, "unverified_imported_code", loaded_meanwhile)
+    monkeypatch.setattr(provenance, "commit_hash", lambda *a, **k: "a" * 40)
+    other = tmp_path / "other"
+    assert main(["schedule", "add", "--design", "pilot", "--data-root", str(other)]) == 2
+    err = capsys.readouterr().err
+    assert "computed by code that the commit does not contain: pilot/manifest.py (modified)" in err
+    assert "the runs it queued stay queued" in err and "nothing more is written" not in err

@@ -13,7 +13,7 @@ configured by the launcher's own functions, and built through the plug-in's fact
   and is updated once per epoch with d = 25; a target-only normaliser dimension keeps variance 1
   after the first push.
 * ``Onset/Active`` is 0 in every fine-tuning epoch and 1 in every transfer epoch (a diagnostic of
-  contract 3, pilot/contracts.py, as envs.onset logs it).
+  contract 3, HANDOVER.md section 8, as envs.onset logs it).
 """
 
 from __future__ import annotations

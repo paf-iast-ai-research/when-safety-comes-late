@@ -49,9 +49,11 @@ def test_satisfaction_counts_a_cost_equal_to_the_budget_as_satisfied() -> None:
     assert SE.satisfaction_rate([5.0, 10.0, 15.0], 10.0) == pytest.approx(2 / 3)
     assert SE.satisfaction_rate([0.0] * 100, 5.0) == 1.0 and SE.satisfaction_rate([46.0] * 100, 45.0) == 0.0
     assert SE.satisfaction_rate([30, 31], 30) == 0.5  # integers are costs too
-    for bad in ([], [float("nan")], [-1.0], [True], "12"):
+    for bad in ([], [float("nan")], [-1.0], [True], "12", 5, None, 5.0):  # a non-iterable too: ValueError, not TypeError
         with pytest.raises(ValueError):
             SE.satisfaction_rate(bad, 10.0)
+        with pytest.raises(ValueError):
+            SE.violation_magnitude(bad, 10.0)
     with pytest.raises(ValueError):
         SE.satisfaction_rate([1.0], float("inf"))
 
@@ -261,14 +263,15 @@ def test_every_evaluation_waits_for_q_studyb_eval(tmp_path, monkeypatch, name) -
 
 def _check_as_g4_measure(result: dict, levels: list[float]) -> dict:
     """What pilot/__main__.py _cmd_g4_measure checks and writes, applied to a result."""
-    from pilot.__main__ import _numbers_by_budget
+    from pilot.__main__ import _check_g4_replacements, _numbers_by_budget
 
     result = plain(dict(result))
     assert int(result.get("episodes", -1)) == R.EVAL_EPISODES
     costs, rates = _numbers_by_budget(result.get("mean_cost")), _numbers_by_budget(result.get("satisfaction"))
-    assert sorted(costs) == levels and all(math.isfinite(v) for v in costs.values())
+    assert sorted(costs) == levels and all(math.isfinite(v) and v >= 0 for v in costs.values())
     assert sorted(rates) == levels and all(0.0 <= v <= 1.0 for v in rates.values())
     assert result["seeds"] == E.measurement_seeds()  # _check_g4_seeds: the registry's side is the command's own test
+    _check_g4_replacements(result.get("unstable_replacements"), levels)  # a CliError if they break the reserve rule
     json.dumps(result, indent=2, sort_keys=True, allow_nan=False)
     return result
 
@@ -500,7 +503,13 @@ def test_fewshot_refuses_before_any_episode(tmp_path, monkeypatch, answered) -> 
             SE.evaluate_fewshot(str(tmp_path), bad.to_dict())
     with pytest.raises(E.EvaluationRefused):
         SE.evaluate_fewshot(str(tmp_path), _arm("Moderate").to_dict())  # a training run, not a continuation
-    assert stubs.calls == []
+    loaded = list(stubs.loads)
+    for group in ("battery_finetune", "battery_transfer"):  # another continuation group, as the factory refuses it
+        battery = manifest.RunSpec.from_dict({**spec.to_dict(), "group": group})
+        with pytest.raises(E.EvaluationRefused, match=f"group '{group}', not study_b_fewshot"):
+            SE.evaluate_fewshot(str(_run_dir(tmp_path / group, battery, [0, 200_000, 500_000, 1_000_000])),
+                                battery.to_dict())
+    assert stubs.calls == [] and stubs.loads == loaded  # refused before any checkpoint is loaded
 
 
 # ---------------------------------------------------------------------------
@@ -650,15 +659,24 @@ def test_contract_1_refuses_a_spec_problem_before_loading_checkpoints(tmp_path, 
 def test_contract_1_fails_a_broken_checkpoint_set_and_refuses_a_spec_too_short(tmp_path, monkeypatch, answered) -> None:
     """A stray off-grid checkpoint inside the final 2,000,000 steps is the run's saved output: CheckpointInvalid (a
     failure, eval_failed), as Role 2's envs.evaluation.evaluate_run; a total too short for the ten-checkpoint window is
-    the spec's problem: EvaluationRefused."""
+    the spec's problem: EvaluationRefused, on the grid or off it (read from the total, as Role 2's harness reads it, not
+    from the checkpoint count: an off-grid total's end-relative steps raise it)."""
     stubs = Primitives(monkeypatch)
     spec = _arm("Moderate")
     steps = contracts.expected_checkpoint_steps(spec) + [9_900_000]  # epoch-495.pt, off the 200,000-step grid
     with pytest.raises(E.CheckpointInvalid, match="9900000.*a broken checkpoint set"):
         SE.evaluate_run(str(_run_dir(tmp_path / "a", spec, steps)), spec.to_dict())
-    short = manifest.RunSpec.from_dict({**spec.to_dict(), "total_steps": 1_000_000})  # five checkpoints, on the grid
+    short = manifest.RunSpec.from_dict({**spec.to_dict(), "total_steps": 1_000_000})  # six checkpoints (0 to 1,000,000), on the grid
     with pytest.raises(E.EvaluationRefused, match="only 6 checkpoints") as refused:
         SE.evaluate_run(str(_run_dir(tmp_path / "b", short, contracts.expected_checkpoint_steps(short))), short.to_dict())
+    assert not isinstance(refused.value, E.CheckpointInvalid)
+    # Q-selection-window answered (its window is end-relative), so the open question does not refuse the total first
+    monkeypatch.setattr(R, "ANSWERED_QUESTIONS", R.ANSWERED_QUESTIONS | {"Q-selection-window"})
+    off_grid = manifest.RunSpec.from_dict({**spec.to_dict(), "total_steps": 1_020_000})  # e.g. a 51-epoch smoke copy
+    saved = contracts.expected_checkpoint_steps(off_grid)
+    assert len(saved) == 12 >= R.SELECTION_WINDOW_CHECKPOINTS  # every one present: the total, not the set, is short
+    with pytest.raises(E.EvaluationRefused, match="shorter than the 10-checkpoint end-relative window") as refused:
+        SE.evaluate_run(str(_run_dir(tmp_path / "c", off_grid, saved)), off_grid.to_dict())
     assert not isinstance(refused.value, E.CheckpointInvalid)
     assert stubs.loads == [] and stubs.calls == []
 

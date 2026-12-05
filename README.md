@@ -24,33 +24,38 @@ Sciences and Technology, Haripur, Pakistan.
 ## State of the code (read this first)
 
 * **The code was written by the pilot owner's build.** `main` holds the registration (`735b394`),
-  Role 4's frozen ledger schema (PR #1) and the 2026-09-28 version of the pilot owner's part (PR #2:
+  Role 4's frozen ledger schema (PR #1), the 2026-09-28 version of the pilot owner's part (PR #2:
   pinned environment, registered constants, run pipeline, scheduler, ledger writer and go/no-go
-  tools). Everything written since, every other role's code included, is in the pilot owner's
-  working tree only, not committed; HANDOVER.md ("How this repository reaches you") says how to
-  bring it onto branches cut from `main`. Each owner reviews and adopts their folder through their
-  own pull request; the role READMEs say what each folder holds and what its owner must still do.
+  tools) and, since PR #3 (merge commit `4b30cde`, 2026-10-02), every role's code as the build wrote
+  it, merged before the ratification meeting. Each owner still reviews and adopts their folder
+  through their own pull request against `main` before it is used for a registered run (HANDOVER.md
+  task 4a); the role READMEs say what each folder holds and what its owner must still do.
+  HANDOVER.md ("How this repository reaches you") says what this tree changes on `main`.
 * **The open pre-registration questions are answered** in [`docs/DECISIONS.md`](docs/DECISIONS.md)
   (2026-10-02, before any data; the reasoning in `docs/DECISIONS_EVIDENCE.md`): the 54 `PENDING`
   keys of `configs/registered.py`, the notes of HANDOVER.md section 9 and the ledger-schema
   amendment. The code implements every answer and `ANSWERED_QUESTIONS` lists all 54 keys. The
   answers were prepared by AI agents at the pilot owner's request; they become amendments only when
-  the group ratifies them at one meeting (HANDOVER.md tasks 10 and 11), and the code is merged after
-  that meeting.
+  the group ratifies them at one meeting (HANDOVER.md tasks 10 and 11), and no registered run starts
+  before that meeting.
 * **The targeted search of Appendix C has not been run.** It is Hamza Nisar's to do by hand
   (`studyb/search/README.md`); no Study B run, the pilot's two included, starts before its record is
   complete and committed.
 * **The fixed batches** in `metrics/fixed_batch/` were generated in the build sandbox. They are
   re-checked on the workstation with `python -m metrics.collect_fixed_batch --all --check` before the
   pilot; by the answer to Q-appendix-a they stand, and a mismatch is reported in Table 9.1.
-* **Review record of the build:** 3 final adversarial review passes over 21 rounds; 112 findings
-  handled (each verified, then fixed). The last round still found 2 major findings (fixed), so another
-  review before the pilot is advised.
-* **Tests:** `pytest -q` (the fast suite) in the build's trial environment (2026-10-01), on an
-  earlier tree of 1,756 tests, ended `1705 passed, 51 deselected, 28 warnings in 527.92s (0:08:47)`
-  (the duration varies between runs; an earlier run took 0:12:31); the 51 deselected were the slow
-  tests (`pytest -q -m slow`). The tree has grown since (over 2,400 tests on 2026-10-02, more of
-  them slow), so both suites have still to be run on the final tree and on the workstation.
+* **Review record of the build:** before the decisions of 2026-10-02, 3 final adversarial review
+  passes over 21 rounds handled 112 findings (each verified, then fixed). In November 2026, one
+  line-by-line review round of every file and one fix round (the cap the pilot owner set), a
+  conformance audit of all 81 decided items and one integration pass fixed 399 confirmed findings
+  (11 major), and a targeted review of the changed code and the high-stakes modules (2026-11-19)
+  fixed 18 more (2 major). A convergence review in December 2026, five rounds until one found no
+  major or minor finding, fixed 226 more (16 major) and added property-based tests of the
+  analysis's interim states and of the scheduler (HANDOVER.md section 12).
+* **Tests:** on this tree (2026-12-04, the build's pinned environment, 3,002 tests), `pytest -q`
+  (the fast suite) ended `2874 passed, 128 deselected, 28 warnings in 621.19s (0:10:21)`, and
+  `pytest -q -m slow` ended `128 passed, 2874 deselected in 2106.16s (0:35:06)`. Both are to be run
+  again on the workstation (HANDOVER.md section 6; the slow suite after the allocation, task 12).
 
 ## Structure
 
@@ -94,7 +99,7 @@ bash scripts/setup_env.sh                 # pilot owner, first time on the works
 bash scripts/setup_env.sh --locked        # everyone else: install exactly the committed lock
 source .venv/bin/activate
 pytest -q                                 # the fast suite
-pytest -q -m slow                         # slow tests: tiny training runs, full-resample analysis, batch check
+pytest -q -m slow                         # slow tests: tiny training runs, full-resample analysis, batch check; on the workstation only after the allocation (HANDOVER.md task 12)
 python -m pilot design pilot -v           # the 8 pilot runs, their steps and onsets
 python -m pilot budget                    # registered 484 against corrected run-equivalents
 python -m studyb.search check             # the Appendix C record: incomplete until the search is done

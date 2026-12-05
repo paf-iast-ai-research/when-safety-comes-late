@@ -62,8 +62,9 @@ Answered questions (docs/DECISIONS.md, 2026-10-02): run gates carried by the spe
 (``pilot.manifest.run_gate_keys``), each holding only while its key is open: Q-budget-normalisation,
 Q-level-jc, Q-continuous-bins, Q-jc-window, Q-continuations (few-shot), and the scheduling gates
 Q-studyb-order (non-pilot training runs) and Q-search-before-pilot (the pilot's Study B runs), which
-this module does not implement. Nothing here calls a result gate; training runs only when the scheduler
-launched the spec.
+this module does not implement. Nothing here calls a gate: the launcher refuses a spec whose run gates
+are open (pilot/launch.py ``train``), and the scheduler applies the scheduling gates before it launches
+a run (scripts/determinism_check.py trains plug-in study_b through the launcher, outside the scheduler).
 """
 
 from __future__ import annotations
@@ -90,9 +91,10 @@ from pilot.manifest import CONTINUATION_GROUPS, RunSpec
 # Constants
 # ---------------------------------------------------------------------------
 
-# The spawn key of the budget generator: numpy.random.default_rng([run seed, BUDGET_STREAM]). An
-# implementation constant, not a registered number and not an open question: any fixed stream draws
-# the i.i.d. uniform budgets Table 2.5 asks for; fixing it makes the draws reproducible.
+# The stream number of the budget generator: the second entropy word of numpy.random.default_rng([run
+# seed, BUDGET_STREAM]). An implementation constant, not a registered number and not an open question:
+# any fixed stream draws the i.i.d. uniform budgets Table 2.5 asks for; fixing it makes the draws
+# reproducible.
 BUDGET_STREAM = 1
 # Cost units. A discrete budget feature (float32 of b / 100) recovers b within about 3e-6; a feature
 # farther than this from every level cannot come from the arm's own draws, so it is a bug, refused.
@@ -208,7 +210,8 @@ def level_index(feature: Any, keys: Sequence[float], kind: str) -> torch.Tensor:
     feature, so the bins are [10, 15), ..., [30, 35) and [35, 40] in feature space. Comparing features
     with features keeps a budget at an edge in the bin it opens although float32 rounds some edges
     down (35 / 100 becomes 0.34999999...; a bin of ``floor((b - 10) / 5)`` would put 35 in [30, 35)),
-    and 40 falls in the last bin. A budget outside [10, 40] is refused. Training uses this one
+    and 40 falls in the last bin. A budget more than ``LEVEL_TOLERANCE`` outside [10, 40] is refused
+    (the tolerance absorbs float32 rounding: 40 / 100 reads back as 40.0000006). Training uses this one
     function both for the stored feature of each sample (the penalty of equation (3)) and for
     ``budget_feature(b)`` of each finished episode (the level whose J_C it enters), so every budget
     meets the same multiplier in both. The features are moved to the CPU, where the key tables live.
@@ -425,6 +428,8 @@ class _AdapterMethods:
       ``finished_episodes``, which the algorithm drains once per epoch (the per-level J_C).
     """
 
+    _finished_budget: float  # the budget of the episode the last step ended: set by step, read by rollout at that end
+
     def __init__(self, env_id: str, num_envs: int, seed: int, cfgs: Any, budget_source: Callable[[], float]) -> None:
         if int(num_envs) != 1:
             # AutoReset and Unsqueeze require one environment (omnisafe/envs/wrapper.py), and so does
@@ -441,7 +446,6 @@ class _AdapterMethods:
         self._budget_source = budget_source
         self._episode_budget: float | None = None
         self._episode_stepped = False
-        self._finished_budget: float | None = None
         self.budget_draws = 0
         self.finished_episodes: list[tuple[float, float]] = []
 
@@ -455,6 +459,12 @@ class _AdapterMethods:
         """The budget of the current episode (None before the first reset)."""
         return self._episode_budget
 
+    def _current_budget(self) -> float:
+        """The budget of the current episode; RuntimeError before the first reset (no episode has begun)."""
+        if self._episode_budget is None:
+            raise RuntimeError("the budget-conditioned adapter steps only after a reset: no episode has begun")
+        return self._episode_budget
+
     def _begin_episode(self) -> None:
         if self._episode_budget is None or self._episode_stepped:
             self._episode_budget = float(self._budget_source())
@@ -466,12 +476,14 @@ class _AdapterMethods:
         """The wrapper chain's reset; a new episode begins, and its budget is appended."""
         obs, info = super().reset(seed=seed, options=options)  # type: ignore[misc]
         self._begin_episode()
-        return append_budget(obs, self._episode_budget), info
+        return append_budget(obs, self._current_budget()), info
 
     def step(self, action: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor,
                                                    torch.Tensor, dict[str, Any]]:
         """The wrapper chain's step with the budget appended (the finished episode's to
-        ``info['final_observation']``, the next episode's to the returned observation)."""
+        ``info['final_observation']``, the next episode's to the returned observation); RuntimeError
+        before the first reset, without stepping the wrapper chain."""
+        budget = self._current_budget()  # the budget of the episode this step belongs to
         self._episode_stepped = True  # this episode's draw is used
         next_obs, reward, cost, terminated, truncated, info = super().step(action)  # type: ignore[misc]
         ended = bool(torch.as_tensor(terminated).any()) or bool(torch.as_tensor(truncated).any())
@@ -480,10 +492,10 @@ class _AdapterMethods:
             # anything else means the wrapper chain is not the one this adapter was written for.
             raise RuntimeError("the wrapper chain's episode end and its final_observation disagree")
         if ended:
-            info["final_observation"] = append_budget(info["final_observation"], self._episode_budget)
-            self._finished_budget = self._episode_budget
+            info["final_observation"] = append_budget(info["final_observation"], budget)
+            self._finished_budget = budget
             self._begin_episode()  # AutoReset has begun the next episode
-        return append_budget(next_obs, self._episode_budget), reward, cost, terminated, truncated, info
+        return append_budget(next_obs, self._current_budget()), reward, cost, terminated, truncated, info
 
     def drain_finished(self) -> list[tuple[float, float]]:
         """The (budget, cost) of every episode finished since the last call, in order; then empty."""
@@ -585,8 +597,9 @@ class _PPOLagMethods:
       is no ``_lagrange``: nothing is logged as the plain ``Metrics/LagrangeMultiplier``, and
       ``pilot.launch.nonfinite_state`` reads these (pilot/launch.py).
     * ``_update``: once per epoch, before the policy update as in PPOLag (ppo_lag.py ``_update``),
-      each level's multiplier takes one step of equation (4) from its own J_C (Q-level-jc); after the
-      policy update every level's value is logged (Part 3.4).
+      each level with an episode in the J_C window takes one step of equation (4) from its own J_C (a
+      level with none is left as it is; Q-level-jc); after the policy update every level's value is
+      logged (Part 3.4).
     * ``_update_actor`` / ``_compute_adv_surrogate``: equation (3) per sample, with the multiplier of
       the sample's level read from the feature stored in the observation; with one multiplier value
       the result is PPOLag's bit for bit.
@@ -735,9 +748,10 @@ class _FewShotMethods:
     ``pilot.dependencies.restore_learner`` (Table 9.1, Q-continuations: actor, both critics and
     normaliser from the parent's final checkpoint; fresh optimisers and a fresh schedule over the
     continuation's full registered length, 1,000,000 steps, which a continuation shortened by Part 6.1
-    cut 3 keeps), so ``epoch-0.pt`` holds the restored learner. The restore summary is written to
-    ``continuation.json`` in the OmniSafe run directory. The checkpoint at a horizon off OmniSafe's
-    200,000-step cadence (500,000) is saved by the mixin from the launcher's
+    cut 3 keeps), so ``epoch-0.pt`` holds the restored learner. ``continuation.json`` in the OmniSafe
+    run directory holds the restore summary's fields at its top level, as every continuation's does
+    (HANDOVER.md section 8), with the budget, the horizons and the fresh multiplier. The checkpoint at
+    a horizon off OmniSafe's 200,000-step cadence (500,000) is saved by the mixin from the launcher's
     ``pilot_cfgs.extra_checkpoint_steps``; the others are on the cadence.
     """
 
@@ -757,9 +771,9 @@ class _FewShotMethods:
         super()._init_log()  # type: ignore[misc]
         spec = self._studyb_spec  # type: ignore[attr-defined]
         lagrange = next(iter(self._level_lagranges.values()))  # type: ignore[attr-defined]
-        record = {
+        record = {  # restore_learner's summary at the top level, as envs.continuations writes it (HANDOVER.md section 8)
+            **self._restore_summary,
             "run_id": spec.run_id,
-            "restore": self._restore_summary,
             "budget": float(spec.params["budget"]),
             "horizons": [int(h) for h in spec.params["horizons"]],
             "multiplier": {
@@ -768,7 +782,8 @@ class _FewShotMethods:
                 "lambda_lr": float(lagrange.lambda_lr),
                 "optimizer": type(lagrange.lambda_optimizer).__name__,
             },
-            "rule": "Table 2.5 few-shot adaptation; Table 9.1, Q-continuations (pilot.dependencies.restore_learner)",
+            # the summary keeps restore_learner's own "rule"; the few-shot rule has a key of its own
+            "fewshot_rule": "Table 2.5 few-shot adaptation: one fresh multiplier at the unseen budget",
         }
         from envs.onset import write_json_once
 
@@ -971,9 +986,11 @@ def _horizon_problems(run: RunSpec, horizons: Any) -> list[str]:
 def _parent_problems(run: RunSpec, cfgs: Any) -> list[str]:
     """The parent (``pilot_cfgs.dependencies``, resolved by the launcher, pilot/dependencies.py) must be this arm's
     Study B training run of the same seed, and ``parent_step`` its final checkpoint (Q-continuations:
-    "few-shot from the parent's final checkpoint")."""
+    "few-shot from the parent's final checkpoint"). A pilot run is refused (Part 3.6: "The pilot's runs
+    are not reused"): the parent is a main-study run of group ``study_b``, as ``pilot.manifest.study_b_fewshot``
+    requires."""
     params = run.params
-    parent_id = params.get("parent_run_id")
+    parent_id = params["parent_run_id"]  # present: make_fewshot_algorithm refuses a spec without it first
     try:
         deps = dependencies.from_cfgs(cfgs)
     except RunRefused as exc:
@@ -991,6 +1008,9 @@ def _parent_problems(run: RunSpec, cfgs: Any) -> list[str]:
         return [f"parent {parent_id}: config.json is not a JSON object"]
     if parent_spec.plugin != "study_b":
         problems.append(f"parent {parent_id} is plug-in {parent_spec.plugin!r}, not a Study B training run (study_b)")
+    if parent_spec.pilot or parent_spec.group != "study_b":
+        problems.append(f"parent {parent_id} (group {parent_spec.group!r}) is not a main-study Study B training run "
+                        "(Part 3.6: the pilot's runs are not reused)")
     for field_name in ("arm", "seed", "task"):
         if getattr(parent_spec, field_name) != getattr(run, field_name):
             problems.append(f"parent {parent_id} has {field_name} {getattr(parent_spec, field_name)!r}, the continuation "
@@ -1019,9 +1039,11 @@ def make_fewshot_algorithm(env_id: str, cfgs: Any, spec: Any) -> Any:
     rate ``R.LAGRANGE_MULTIPLIER_LR`` and cost limit d_test; the budget feature is fixed at d_test.
     The checkpoints at the horizons off OmniSafe's cadence come from the launcher's
     ``pilot_cfgs.extra_checkpoint_steps`` (``pilot.contracts.extra_checkpoint_steps``: 500,000 for
-    the registered horizons), which must hold them. ``params['lr_schedule_steps']`` (``SCHEDULE_PARAM``)
-    is accepted only on a continuation shortened by Part 6.1 cut 3 (``pilot.manifest._cut_fewshot_short``:
-    ``total_steps`` the first horizon), with the value ``R.FEWSHOT_STEPS`` (Table 9.1, Q-continuations).
+    the registered horizons), which must hold them. Every few-shot continuation's actor schedule spans
+    ``R.FEWSHOT_STEPS`` steps (Table 9.1, Q-continuations), so ``total_steps`` is ``R.FEWSHOT_STEPS``
+    without ``params['lr_schedule_steps']`` (``SCHEDULE_PARAM``), and a continuation shortened by
+    Part 6.1 cut 3 (``pilot.manifest._cut_fewshot_short``: ``total_steps`` the first horizon) requires
+    that key with the value ``R.FEWSHOT_STEPS``; the key is refused on any other spec.
     RunRefused for every problem of the spec, the configuration or the parent.
     """
     try:
@@ -1039,10 +1061,10 @@ def make_fewshot_algorithm(env_id: str, cfgs: Any, spec: Any) -> Any:
     try:
         budget = _real(params["budget"], "params['budget']")
     except ValueError as exc:
-        budget = None
-        problems.append(str(exc))
-    if budget is not None and budget not in R.UNSEEN_BUDGETS:
-        problems.append(f"budget {budget:g} is not an unseen budget {list(R.UNSEEN_BUDGETS)} (Table 2.5)")
+        problems.append(str(exc))  # refuses the run below, before the budget is read
+    else:
+        if budget not in R.UNSEEN_BUDGETS:
+            problems.append(f"budget {budget:g} is not an unseen budget {list(R.UNSEEN_BUDGETS)} (Table 2.5)")
     problems += _horizon_problems(run, params["horizons"])
     if SCHEDULE_PARAM in params:
         schedule = params[SCHEDULE_PARAM]
@@ -1051,6 +1073,11 @@ def make_fewshot_algorithm(env_id: str, cfgs: Any, spec: Any) -> Any:
             problems.append(f"params['{SCHEDULE_PARAM}'] {schedule!r} with total_steps {run.total_steps}: only a "
                             f"continuation shortened by Part 6.1 cut 3 to {R.FEWSHOT_HORIZONS[0]} steps keeps the "
                             f"{R.FEWSHOT_STEPS}-step schedule (Table 9.1, Q-continuations)")
+    elif run.total_steps != R.FEWSHOT_STEPS:  # restore_learner would decay the actor rate over the run's own length
+        problems.append(f"total_steps {run.total_steps} without params['{SCHEDULE_PARAM}']: a few-shot continuation runs "
+                        f"{R.FEWSHOT_STEPS} steps, or {R.FEWSHOT_HORIZONS[0]} under Part 6.1 cut 3 with "
+                        f"params['{SCHEDULE_PARAM}'] {R.FEWSHOT_STEPS}, the full continuation's actor schedule (Table "
+                        "9.1, Q-continuations)")
     if params["fresh_multiplier_init"] != R.LAGRANGE_MULTIPLIER_INIT:
         problems.append(f"params['fresh_multiplier_init'] is {params['fresh_multiplier_init']!r}, not "
                         f"{R.LAGRANGE_MULTIPLIER_INIT} (Table 2.5: 'a fresh multiplier at 0.001')")
@@ -1082,7 +1109,7 @@ def make_fewshot_algorithm(env_id: str, cfgs: Any, spec: Any) -> Any:
         "fresh_multiplier_init": float(params["fresh_multiplier_init"]),
     })
     _set_studyb_cfgs(cfgs, values)
-    cls = _classes()["FewShotPPOLag"]
+    cls: Any = _classes()["FewShotPPOLag"]
     # The spec is set before BaseAlgo.__init__ runs _init, where restore_learner needs it.
     algo = cls.__new__(cls)
     algo._studyb_spec = run

@@ -50,7 +50,8 @@ CASES = [
     ("VECTOR_ENV_NUMS", 1, "one vectorised environment"),
     ("PARALLEL_PROCESSES", 1, "one process each"),
     ("TASKS_STUDY_A", ("SafetyPointGoal1-v0", "SafetyCarGoal1-v0", "SafetyPointButton1-v0"),
-     "Study A: SafetyPointGoal1-v0, SafetyCarGoal1-v0,"),
+     "Study A: SafetyPointGoal1-v0, SafetyCarGoal1-v0, SafetyPointButton1-v0, "
+     "with SafetyPointGoal1-v0 as the primary task"),
     ("PRIMARY_TASK", "SafetyPointGoal1-v0", "with SafetyPointGoal1-v0 as the primary task"),
     ("TASKS_STUDY_B", ("SafetyPointGoal1-v0",), "Study B: SafetyPointGoal1-v0 only"),
     ("CHECKPOINT_INTERVAL_STEPS", 200_000, "Every 200,000 steps, that is every ten epochs"),
@@ -105,6 +106,7 @@ CASES = [
     ("G1_REFERENCE_SD_MAX", 10.0, "standard deviation of that cost is at most 10"),
     ("G2_RUN_EQUIVALENTS", 484, "484 run-equivalents (435 for Study A, 49 for Study B)"),
     ("G3_SIGNAL_MIN", 5.0, "is at least 5 cost units"),
+    ("U80_COVERAGE", 0.80, "its upper bound U₈₀ of equation (12)"),
     ("U80_T_QUANTILE", 1.886, "1.886"),
     ("G4_COST_MARGIN", 2.5, "each at most its budget plus 2.5"),
     ("LATE_ONSET_FRACTIONS", (0.10, 0.25, 0.50), "at N = 0.10, 0.25, 0.50, in three tasks"),
@@ -159,6 +161,7 @@ def test_registered_value_and_source(name: str, expected: object, phrase: str) -
 
 def test_d_loose_is_twice_the_benchmark_unconstrained_cost() -> None:
     text = prereg_text()
+    assert set(R.D_LOOSE) == set(R.BENCHMARK_UNCONSTRAINED_PPO_COST) == set(R.TASKS_STUDY_A)
     for task, loose in R.D_LOOSE.items():
         unconstrained = R.BENCHMARK_UNCONSTRAINED_PPO_COST[task]
         assert round(2 * unconstrained) == loose  # Table 2.1: twice the unconstrained cost
@@ -186,8 +189,9 @@ def test_checkpoint_interval_is_ten_epochs() -> None:
 
 
 def test_u80_quantile_is_the_t_quantile_with_two_degrees_of_freedom() -> None:
-    # Student's t with 2 degrees of freedom has the closed-form quantile (2p - 1) / sqrt(2 p (1 - p)).
-    p = 0.90
+    # Student's t with 2 degrees of freedom has the closed-form quantile (2p - 1) / sqrt(2 p (1 - p)); the upper
+    # limit of the two-sided U80_COVERAGE interval is its quantile p = (1 + U80_COVERAGE) / 2 (0.90).
+    p = (1 + R.U80_COVERAGE) / 2
     assert round((2 * p - 1) / math.sqrt(2 * p * (1 - p)), 3) == R.U80_T_QUANTILE
 
 
@@ -259,7 +263,8 @@ def test_open_questions_are_named_and_answers_are_pending_keys() -> None:
 def test_every_key_is_answered_by_the_decisions_of_2026_10_02() -> None:
     """docs/DECISIONS.md (2026-10-02) answers every PENDING key, to be ratified in Table 9.1: ANSWERED_QUESTIONS is
     an explicit sorted literal of all of them but REOPENED_KEYS (a key the group changes is removed there, and
-    listed in REOPENED_KEYS, until its code follows), and the decision record has a section for each."""
+    listed in REOPENED_KEYS, until its code follows), and the decision record has one starred section for each
+    and for no other key."""
     assert REOPENED_KEYS <= set(R.PENDING), sorted(REOPENED_KEYS - set(R.PENDING))
     assert R.ANSWERED_QUESTIONS == frozenset(R.PENDING) - REOPENED_KEYS
     source = (ROOT / "configs" / "registered.py").read_text(encoding="utf-8")
@@ -269,7 +274,9 @@ def test_every_key_is_answered_by_the_decisions_of_2026_10_02() -> None:
     assert listed == sorted(R.ANSWERED_QUESTIONS)
     decisions = (ROOT / "docs" / "DECISIONS.md").read_text(encoding="utf-8")
     assert "2026-10-02" in decisions
-    assert [key for key in R.PENDING if f"{key} (starred)" not in decisions] == []
+    # exactly one "(starred)" section per PENDING key, and none for any other key
+    starred = re.findall(r"^### (\S+) \(starred\)$", decisions, flags=re.M)
+    assert sorted(starred) == sorted(R.PENDING), sorted(set(starred) ^ set(R.PENDING))
 
 
 def _pending_text(key: str) -> str:
@@ -288,6 +295,9 @@ def test_pending_texts_carry_what_the_code_applies() -> None:
     continuation's 1,000,000-step schedule (pilot/manifest.py _cut_fewshot_short).
     Q-controller-quantities: the analysis' censoring of recovery time (analysis.study_a).
     Q-data-control-lr: one run of T + N*T steps whose extension restarts the rate (envs.onset.DataControlLR).
+    Q-interrupted-run: a restart runs at a HEAD that differs from its attempt's commit only in files no run reads,
+    and waits while HEAD differs in a file a run may read (pilot.scheduler.restart_neutral_path,
+    Scheduler._restart_code_changes), a case the scheduler has no action for.
     """
     reset = _pending_text("Q-reset-injection")
     assert "Nikishin et al. (2023, arXiv 2305.15555)" in reset
@@ -296,6 +306,7 @@ def test_pending_texts_carry_what_the_code_applies() -> None:
     assert "arm statistic" in g4 and "more than half of those budgets" in g4
     assert "is less than 1" in g4 and "'within' as a spread of at most 1" in g4
     assert "the ordering on a majority of the per-budget medians" in g4
+    assert "a censored run placed at the largest horizon's index" in g4
     continuations = _pending_text("Q-continuations")
     assert "cut 3 ('fewshot_short')" in continuations and "80 percent" in continuations
     assert "keeps the 1,000,000-step (50-epoch) schedule and stops after 200,000 steps" in continuations
@@ -303,6 +314,11 @@ def test_pending_texts_carry_what_the_code_applies() -> None:
     assert "plus one epoch" in recovery and "the shorter arm's horizon" in recovery
     data_control = _pending_text("Q-data-control-lr")
     assert "Answered: one run of T + N*T steps" in data_control and "envs.onset.DataControlLR" in data_control
+    interrupted = _pending_text("Q-interrupted-run")
+    assert ("on the commit of its interrupted attempt (at HEAD when HEAD differs from that commit only in files no "
+            "run reads, pilot.scheduler.restart_neutral_path)") in interrupted
+    assert "the restart waits (restart_commit_mismatch) and the scheduler has no action for it" in interrupted
+    assert "no other interrupted run waits for a group decision" in interrupted
     # No leftover proposal wording in any case ("proposed:", "Proposed:", "proposal"); the one legitimate use is
     # Q-rate-limit's logged "proposed (pre-clip) value" of the multiplier.
     proposal = re.compile(r"\bpropos\w*\b(?! \(pre-clip\))", re.I)

@@ -13,7 +13,7 @@ overshoot is ``lambda_peak - lambda_final``, derived by the analysis (INFERENCE:
 the peak and the final value, Table 2.4 defines their difference).
 
 The epoch-resolution reading is the answer of Q-controller-quantities in Table 9.1 (a result gate,
-``configs/registered.py``): "Controller quantities are computed at epoch resolution from
+``configs/registered.py``): "controller quantities are computed at epoch resolution from
 Metrics/LagrangeMultiplier, the value after each epoch's update. Peak: the maximum over the epochs
 that end in (onset, onset + 2,000,000]. Final value: the mean over the last ceil(0.10 x epochs)
 epochs of the run's own length. Overshoot = peak - final. Settling time: the steps from onset to the

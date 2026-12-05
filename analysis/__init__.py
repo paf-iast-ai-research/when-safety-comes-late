@@ -7,8 +7,8 @@ Modules:
                IQM, Spearman with a seed-resampling interval, Holm, noncentral-t power, U80
   questions    which open pre-registration questions (configs.registered.PENDING) each verdict
                depends on
-  verdict      statuses, labels, the other readings of open questions (UNDECIDED(key)), and the
-               Part 5.5 and Part 5.7 annotations
+  verdict      statuses, labels, the other readings of open questions (UNDECIDED(key)), the Part 5.7
+               bound that decides a falsification (Q-falsification-calibration) and the Part 5.5 annotation
   data         the ledger and the supplement records as per-seed tables (Part 5.1); rule 1 re-checked
   study_a      boxes H0 to H4 and the Study A secondary outcomes
   study_b      Part 4.2 and boxes G1 to G5

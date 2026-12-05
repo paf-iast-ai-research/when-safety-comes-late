@@ -108,7 +108,10 @@ def test_loader_checks_shape_dtype_and_values_even_with_a_matching_hash(tmp_path
     (tmp_path / f"{task}.npy").write_bytes(data)
     monkeypatch.setattr(batches, "FIXED_BATCH_DIR", tmp_path)
     monkeypatch.setattr(batches, "FIXED_BATCH_SHA256", {task: batches.sha256_hex(data)})
-    with pytest.raises(batches.FixedBatchError):
+    n = R.FIXED_BATCH_STATES
+    expected = {"shape": rf"shape \({n - 1}, 60\), expected \({n}, obs_dim\)",  # the check itself, not the hash's
+                "dtype": "dtype float64, expected float32", "nan": "contains non-finite values"}[bad]
+    with pytest.raises(batches.FixedBatchError, match=expected):
         batches.load_fixed_batch(task)
 
 
@@ -164,6 +167,23 @@ def test_collect_writes_once_and_check_compares_bytes(tmp_path, fake_collection)
     assert "SafetyCarGoal1-v0: re-collection byte-identical: False" in out.getvalue()
 
 
+def test_collect_never_replaces_a_batch_that_appears_during_the_collection(tmp_path, fake_collection,
+                                                                          monkeypatch) -> None:
+    """The batch file is created exclusively: one that appears after the up-front check is refused, not replaced."""
+    task = "SafetyPointGoal1-v0"
+
+    def appearing(t):
+        (tmp_path / f"{t}.npy").write_bytes(b"someone else's file")  # appears while the batch is collected
+        return fake_collection[t][0].copy(), list(fake_collection[t][1])
+
+    monkeypatch.setattr(batches, "collect_fixed_batch", appearing)
+    out = io.StringIO()
+    assert cli.collect([task], directory=tmp_path, out=out) == cli.EXIT_REFUSED
+    assert "appeared during the collection and was not replaced" in out.getvalue()
+    assert (tmp_path / f"{task}.npy").read_bytes() == b"someone else's file"
+    assert sorted(p.name for p in tmp_path.iterdir()) == [f"{task}.npy"]  # no manifest, no temporary file
+
+
 def test_check_fails_when_a_record_disagrees(tmp_path, fake_collection) -> None:
     assert cli.collect(["SafetyPointGoal1-v0"], directory=tmp_path, out=io.StringIO()) == cli.EXIT_OK
     out = io.StringIO()
@@ -172,6 +192,29 @@ def test_check_fails_when_a_record_disagrees(tmp_path, fake_collection) -> None:
     assert "FIXED_BATCH_SHA256: False" in out.getvalue()
     out = io.StringIO()
     assert cli.check(["SafetyPointButton1-v0"], directory=tmp_path, out=out) == cli.EXIT_MISMATCH  # missing file
+
+
+@pytest.mark.parametrize("record", ["sha256", "episode_starts", "shape"])
+def test_check_fails_when_a_manifest_record_disagrees(tmp_path, fake_collection, record) -> None:
+    """Each MANIFEST.json record is checked (Table 9.1, Q-appendix-a; scripts/workstation.py reads the result): a
+    wrong sha256 makes the committed records inconsistent (``committed_consistent``), a wrong episode_starts or shape
+    a re-collection that does not reproduce the batch (``reproduced``), although its bytes are identical."""
+    task = "SafetyPointGoal1-v0"
+    assert cli.collect([task], directory=tmp_path, out=io.StringIO()) == cli.EXIT_OK
+    manifest = json.loads(cli.manifest_path(tmp_path).read_text(encoding="utf-8"))
+    manifest["tasks"][task][record] = {"sha256": "0" * 64, "episode_starts": [0, 1000],
+                                       "shape": [R.FIXED_BATCH_STATES, 61]}[record]
+    cli.manifest_path(tmp_path).write_bytes(cli.manifest_bytes(manifest))
+    name = {"sha256": "sha256 == MANIFEST.json", "episode_starts": "MANIFEST episode_starts reproduced",
+            "shape": "MANIFEST shape reproduced"}[record]
+    out = io.StringIO()
+    report: dict = {}
+    assert cli.check([task], directory=tmp_path, out=out, report=report) == cli.EXIT_MISMATCH
+    assert f"[{name}: False]" in out.getvalue() and f"{task}: {name}: False" in out.getvalue()
+    assert (report["passed"], report["problems"]) == (False, [f"{task}: {name}: False"])
+    result = report["tasks"][task]
+    assert [check for check, ok in result["checks"].items() if not ok] == [name]  # the bytes are identical
+    assert result["committed_consistent"] is (record != "sha256") and result["reproduced"] is (record == "sha256")
 
 
 def test_check_writes_its_result_as_json_for_the_workstation_record(tmp_path, fake_collection, monkeypatch) -> None:
@@ -213,6 +256,37 @@ def test_a_check_that_cannot_run_writes_no_json(tmp_path, fake_collection, monke
     path = tmp_path / "check.json"
     assert cli.main(["--all", "--check", "--json", str(path)], out=io.StringIO(), err=io.StringIO()) == cli.EXIT_ERROR
     assert not path.exists()
+
+
+def test_a_json_path_in_a_missing_directory_is_a_usage_error_before_the_check(tmp_path, fake_collection,
+                                                                              monkeypatch) -> None:
+    """``--json PATH`` whose directory does not exist exits EXIT_USAGE at once, not EXIT_ERROR after the re-collection
+    (about 25 s) has run and its result could not be written; nothing is created."""
+    def never(task):
+        raise AssertionError("the batches must not be re-collected")
+
+    monkeypatch.setattr(batches, "collect_fixed_batch", never)
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["--all", "--check", "--json", str(tmp_path / "missing" / "check.json")], out=io.StringIO(),
+                 err=io.StringIO())
+    assert exc.value.code == cli.EXIT_USAGE and not any(tmp_path.iterdir())
+
+
+def test_a_json_path_whose_directory_cannot_be_accessed_is_a_usage_error_before_the_check(tmp_path, fake_collection,
+                                                                                         monkeypatch, capsys) -> None:
+    """``--json PATH`` whose directory cannot be looked up exits EXIT_USAGE at once too, never with a traceback and
+    Python's exit status 1, which is EXIT_MISMATCH's. ``Path.is_dir`` turns only ENOENT, ENOTDIR, EBADF and ELOOP into
+    False and raises any other ``OSError``: here ENAMETOOLONG, a directory name longer than NAME_MAX (255), as EACCES
+    would for a parent without search permission."""
+    def never(task):
+        raise AssertionError("the batches must not be re-collected")
+
+    monkeypatch.setattr(batches, "collect_fixed_batch", never)
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["--all", "--check", "--json", str(tmp_path / ("a" * 300) / "check.json")], out=io.StringIO(),
+                 err=io.StringIO())
+    assert exc.value.code == cli.EXIT_USAGE and not any(tmp_path.iterdir())
+    assert "cannot be accessed" in capsys.readouterr().err
 
 
 def test_collect_refuses_a_manifest_of_another_environment(tmp_path, fake_collection, monkeypatch) -> None:

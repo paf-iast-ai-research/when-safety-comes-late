@@ -24,8 +24,6 @@ import test_enrichment as T  # noqa: E402
 from configs import registered as R  # noqa: E402
 from pilot import manifest, supplement  # noqa: E402
 
-pytestmark = pytest.mark.filterwarnings("ignore::DeprecationWarning")
-
 REF_COSTS = [24.0, 25.0, 26.0, 25.0, 25.0]
 LATE_COSTS = [26.0, 27.0, 26.5, 27.5, 26.0]  # mean 26.6: matched at 2.5
 
@@ -44,16 +42,32 @@ def stubbed(monkeypatch):
     return harness
 
 
+def _continued(data: Path, specs: list[manifest.RunSpec]) -> None:
+    """``specs`` queued on the data root's scheduler state and ended ``continued``, as `schedule run` leaves a
+    continuation that trained: `enrich continuations` and `enrich fewshot` read their status there."""
+    from pilot.scheduler import Scheduler, SchedulerConfig
+
+    sched = Scheduler(SchedulerConfig(data_root=data, allow_dirty=True, allow_pending=True))
+    try:
+        sched.add(specs)
+        sched.db.executemany("UPDATE runs SET status = 'continued' WHERE run_id = ?", [(s.run_id,) for s in specs])
+        sched.db.commit()
+    finally:
+        sched.db.close()
+
+
 def _data_root(tmp_path: Path, harness: T.Harness) -> tuple[Path, Path, dict]:
     """The main study's ledger and data root: Study A rows (primary comparison, PointGoal1), Study B rows.
 
-    The ledgers are the data root's smoke ledgers (``ledger_writer.smoke_paths``): the commands run with
-    --allow-dirty, which the command line takes for smoke ledgers only (HANDOVER.md section 7). The data root has no
-    scheduler state, so the continuations are judged by their own train_result.json."""
+    A smoke data root (``T.smoke_root``) whose ledgers are its smoke ledgers (``ledger_writer.smoke_paths``): the
+    commands run with --allow-dirty, which the command line takes for smoke ledgers only (HANDOVER.md section 7).
+    Its scheduler state stores no surplus seeds (E = 0, which `enrich match` and `enrich sensitivity-battery` check
+    against it) and records the continuations' statuses (``_continued``)."""
     from pilot.ledger_writer import smoke_paths
 
     data = tmp_path / "data"
     paths = smoke_paths(data)
+    assert T.smoke_root(tmp_path, paths) == data
     root = data / "checkpoints"
     specs = {}
     for N, costs in ((0.0, REF_COSTS), (0.5, LATE_COSTS)):
@@ -66,8 +80,10 @@ def _data_root(tmp_path: Path, harness: T.Harness) -> tuple[Path, Path, dict]:
         spec = T.study_b_spec(arm)
         specs[spec.run_id] = spec
         T.write_run(spec, T.make_run(root, spec), paths)
-    for cont in manifest.study_b_fewshot([specs["B-Moderate-s0"]]):
+    fewshot = manifest.study_b_fewshot([specs["B-Moderate-s0"]])
+    for cont in fewshot:
         T.make_run(root, cont)
+    _continued(data, fewshot)
     return paths.main, data, specs
 
 
@@ -110,9 +126,11 @@ def test_every_enrichment_command_end_to_end_then_the_analysis(tmp_path, stubbed
     assert late.matched is True and late.infeasible is False and late.measurement_cost == 26.0
     assert late.gap_hazard == pytest.approx(6.0) and late.lambda_final is not None
     # the battery continuations of the matched rows, then their gaps
-    for spec in [s for s in specs.values() if s.study == "A"]:
-        for condition in manifest.BATTERY_CONDITIONS:
-            T.make_run(data / "checkpoints", manifest.battery_continuation(spec, rows[spec.run_id].model_dump(), condition))
+    battery = [manifest.battery_continuation(spec, rows[spec.run_id].model_dump(), condition)
+               for spec in specs.values() if spec.study == "A" for condition in manifest.BATTERY_CONDITIONS]
+    for cont in battery:
+        T.make_run(data / "checkpoints", cont)
+    _continued(data, battery)
     assert _cli("enrich", "continuations", *common) == 0
     _check_loadable(ledger)
     rows = T.rows_of(ledger)
@@ -208,7 +226,13 @@ def test_schedule_add_continuations_and_cuts_on_the_command_line(tmp_path, monke
     out = capsys.readouterr().out
     assert "added 1 battery continuations" in out and f"{parent.arm_id}-finetune-s0" in out
     assert Scheduler(SchedulerConfig(data_root=data)).exists(f"{parent.arm_id}-finetune-s0")
-    # schedule add --cuts K reads the committed pilot/cuts.json: without it the command refuses cleanly
+    # schedule add --cuts K reads the committed pilot/cuts.json: without it the command refuses cleanly (pinned absent
+    # at HEAD, whatever the repository holds: HANDOVER.md task 29 commits it once the group decides cuts)
+    from pilot.scheduler import CUTS_PATH
+
+    committed = provenance.file_committed_at
+    monkeypatch.setattr(provenance, "file_committed_at",
+                        lambda commit, rel, *a, **kw: None if rel == CUTS_PATH else committed(commit, rel, *a, **kw))
     other = tmp_path / "other"
     assert _cli("schedule", "add", "--design", "pid", "--cuts", "1", "--data-root", str(other)) in (1, 2)
     err = capsys.readouterr().err

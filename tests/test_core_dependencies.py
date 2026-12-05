@@ -98,6 +98,7 @@ def test_resolve_finds_a_completed_dependency_beside_the_run(tmp_path) -> None:
     ("no_dir", "not trained yet"),
     ("spec_other", "holds the spec"),
     ("spec_missing", "not a run spec"),
+    ("spec_run_id_int", "not a run spec: run_id must be a string"),  # never an AttributeError of str methods
     ("failed", "not a completed run"),
     ("interrupted", "not a completed run"),
     ("result_other", "belongs to"),
@@ -108,6 +109,7 @@ def test_resolve_finds_a_completed_dependency_beside_the_run(tmp_path) -> None:
     ("escaping_omnisafe", "is not an OmniSafe directory"),
     ("no_config_json", "config.json"),
     ("bad_json", "cannot read"),
+    ("result_not_object", "does not hold a JSON object"),  # never an AttributeError of dict methods
 ])
 def test_resolve_refuses_a_dependency_that_is_not_ready(tmp_path, damage, message) -> None:
     parent = _parent()
@@ -120,8 +122,12 @@ def test_resolve_refuses_a_dependency_that_is_not_ready(tmp_path, damage, messag
         (run_dir / "spec.json").write_text(parent.with_seed(1).to_json())
     elif damage == "spec_missing":
         (run_dir / "spec.json").unlink()
+    elif damage == "spec_run_id_int":
+        (run_dir / "spec.json").write_text(json.dumps({**json.loads(parent.to_json()), "run_id": 5}))
     elif damage == "bad_json":
         (run_dir / "train_result.json").write_text("{not json")
+    elif damage == "result_not_object":
+        (run_dir / "train_result.json").write_text("[]")
     elif damage == "no_config_json":
         (omni / "config.json").unlink()
     else:
@@ -162,6 +168,10 @@ def test_a_continuation_parent_must_be_the_checkpoint_the_spec_names(tmp_path) -
     orphan = RunSpec.from_dict({**child.to_dict(), "params": {**child.params, "parent_run_id": "A-other-s0"}})
     with pytest.raises(RunRefused, match="not among its dependencies"):
         dependencies.resolve(orphan, tmp_path / child.run_id)
+    stepless = RunSpec.from_dict({**child.to_dict(), "params": {k: v for k, v in child.params.items()
+                                                                if k != "parent_step"}})
+    with pytest.raises(RunRefused, match="names a parent checkpoint but no parent_step"):
+        dependencies.resolve(stepless, tmp_path / child.run_id)
     # the checkpoint must load without pickled code and be a full state
     (omni / "torch_save" / "epoch-2.pt").write_bytes(b"truncated")
     with pytest.raises(RunRefused, match="weights_only"):
@@ -511,8 +521,7 @@ def test_a_schedule_length_that_is_not_whole_epochs_or_shorter_than_the_run_is_r
 def test_a_renamed_loaded_module_counts_as_changed(tmp_path, monkeypatch) -> None:
     """``git diff`` reports a rename under its new path only (diff.renames); the loaded path is the old one.
 
-    This belongs beside tests/test_scheduler.py's imported_code_changed_between checks; it lives here
-    because this unit's tests cover ``pilot.provenance``.
+    The other checks of ``provenance.imported_code_changed_between`` are in tests/test_scheduler.py.
     """
     import importlib
 

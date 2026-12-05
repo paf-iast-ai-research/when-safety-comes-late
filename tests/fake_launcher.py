@@ -19,7 +19,9 @@ $FAKE_COMMIT if set. Scenarios:
   refused          exit code 5 before the claim: the launcher refuses to start the run
   noclaim          exit code 1 before the claim: an unexpected launcher error
   segv             the process kills itself with SIGSEGV after claiming the directory
-  hang             sleeps until the file $FAKE_RELEASE exists, then succeeds
+  hang             sleeps until the file $FAKE_RELEASE exists, then succeeds; after $FAKE_HANG_SECONDS
+                   (default HANG_SECONDS) without it, exits 1 without a final result, so a test that fails
+                   before it releases the run leaves no process behind
   evalfail         training completes; evaluation exits with an error
   evalunavailable  training completes; evaluation exits with code 4 (no evaluation harness yet)
   evalrefused      training completes; evaluation exits with code 5 (refused by the launcher)
@@ -30,7 +32,7 @@ raises ContractError) is not evaluated: the evaluate stage exits with code 5, on
 smoke run that short may have (scripts/smoke_run.py: eval_failed or refused).
 
 evaluation.json is what ``pilot.launch.evaluate`` writes from the harnesses' contract-1 result
-(``envs.evaluation.evaluate_run``, ``studyb.evaluation.evaluate_run``; HANDOVER.md section 8; studyb/conditioning.py): the means,
+(``envs.evaluation.evaluate_run``, ``studyb.evaluation.evaluate_run``; HANDOVER.md section 8): the means,
 and the per-episode ``episode_costs`` and ``episode_returns`` ({"final": [100], "selection": {step:
 [100]}}, integer costs whose means are the means given), ``final_step``, ``final_seed_set``
 ("measurement", Q-final-cost-set, answered in Table 9.1), ``measurement_seeds``, ``short_episodes``,
@@ -51,7 +53,12 @@ As the real launcher does (pilot/launch.py, pilot/dependencies.py; pilot.contrac
   study_a and study_a_pid (contract 2; ``pilot.contracts.plasticity_required``);
 * a continuation (``CONTINUATION_GROUPS``) is never evaluated by this stage (exit 5); the scheduler
   ends it ``continued`` after training. The fine-tuning continuation logs its multiplier held at 0
-  (Table 2.2: "the multiplier frozen at zero").
+  (Table 2.2: "the multiplier frozen at zero");
+* Study B's plug-ins log one multiplier column per level (contract 3; ``multiplier_levels``, as
+  ``studyb.conditioning.level_keys``): per training level, per 5-unit bin of the Continuous arm (by
+  its lower edge, with no plain column), or at a few-shot continuation's budget. The unconstrained
+  PPO run logs no multiplier (OmniSafe's PPO has none); every other run logs the plain
+  ``Metrics/LagrangeMultiplier``, without OmniSafe's /Min, /Max and /Std statistics beside it.
 """
 
 from __future__ import annotations
@@ -75,9 +82,13 @@ SELECTION_SEEDS = [1_000_000 + i for i in range(EVAL_EPISODES)]  # envs.evaluati
 # envs.evaluation.measurement_seeds(): the final checkpoint's set (Q-final-cost-set); the battery's measurement set
 MEASUREMENT_SEEDS = [2_000_000 + i for i in range(EVAL_EPISODES)]
 CONTINUOUS_RANGE = (10.0, 40.0)  # R.CONTINUOUS_RANGE
+CONTINUOUS_BIN_WIDTH = 5.0  # R.CONTINUOUS_BIN_WIDTH
 # The real launcher's exit codes (pilot.launch); repeated here so that the fake imports nothing of the package.
 EXIT_COMPLETED, EXIT_FAILED, EXIT_INTERRUPTED, EXIT_UNAVAILABLE, EXIT_REFUSED = 0, 2, 3, 4, 5
 CLAIM_FILE = ".claim"
+# The longest the 'hang' scenario waits for $FAKE_RELEASE. The scheduler starts each run in a session of its own
+# (pilot/scheduler.py), so a run that is never released would otherwise poll for ever, after the test session too.
+HANG_SECONDS = 600
 CONTINUATION_GROUPS = ("study_b_fewshot", "battery_finetune", "battery_transfer")  # pilot.manifest.CONTINUATION_GROUPS
 PLASTICITY_PLUGINS = ("study_a", "study_a_pid")  # pilot.contracts.PLASTICITY_PLUGINS
 # metrics.plasticity.COLUMNS: the header the Role 3 hook writes (contract 2 requires its first four).
@@ -121,11 +132,15 @@ def selection_window(spec: dict, steps: list[int]) -> list[int]:
 
     For a total off the checkpoint grid, the end-relative window (Q-selection-window as answered in
     Table 9.1, total - k x 200,000); otherwise the last ten saved checkpoints. IncompleteWindow if fewer than ten
-    checkpoints were saved or a step of the end-relative window was not.
+    checkpoints were saved, the total is below 1,800,000 steps (on the grid or off it: the ten steps
+    total - k x 200,000 do not fit in it), or a step of the end-relative window was not saved.
     """
     total = spec["total_steps"]
     if len(steps) < SELECTION_WINDOW_CHECKPOINTS:
         raise IncompleteWindow(f"only {len(steps)} checkpoints; the selection rule needs {SELECTION_WINDOW_CHECKPOINTS}")
+    if total < (SELECTION_WINDOW_CHECKPOINTS - 1) * CHECKPOINT_INTERVAL_STEPS:
+        raise IncompleteWindow(f"the total {total:,} is shorter than the {SELECTION_WINDOW_CHECKPOINTS}-checkpoint "
+                               "end-relative window")
     if total % CHECKPOINT_INTERVAL_STEPS:
         window = [total - k * CHECKPOINT_INTERVAL_STEPS for k in range(SELECTION_WINDOW_CHECKPOINTS - 1, -1, -1)]
         missing = sorted(set(window) - set(steps))
@@ -148,21 +163,47 @@ def plasticity_row(step: int) -> list[str]:
     return [str(step)] + [f"{values[c]:g}" for c in PLASTICITY_COLUMNS[1:]]
 
 
+def multiplier_levels(spec: dict) -> list[float] | None:
+    """``studyb.conditioning.level_keys`` for a spec dict (tests check the two agree); None for the one plain
+    multiplier, and ``[]`` for no multiplier at all.
+
+    Study B's plug-ins log one multiplier per level (contract 3): plug-in study_b one per training level, or for the
+    Continuous arm (training_levels None) one per 5-unit bin, named by its lower edge, and no plain column; a few-shot
+    continuation (study_b_fewshot) one fresh multiplier at its budget. The pilot's unconstrained PPO run
+    (unconstrained_ppo, OmniSafe's PPO: ``pilot.algorithms.make_unconstrained_ppo``) has no multiplier and logs none.
+    """
+    if spec["plugin"] == "unconstrained_ppo":
+        return []
+    if spec["plugin"] == "study_b_fewshot":
+        return [float(spec["params"]["budget"])]
+    if spec["plugin"] != "study_b":
+        return None
+    if spec.get("training_levels") is None:
+        lo, hi = CONTINUOUS_RANGE
+        return [lo + i * CONTINUOUS_BIN_WIDTH for i in range(round((hi - lo) / CONTINUOUS_BIN_WIDTH))]
+    return sorted(float(b) for b in spec["training_levels"])
+
+
 def write_outputs(spec: dict, run_dir: Path, nan_multiplier: bool = False) -> str:
     """Write the run's OmniSafe-like output (progress.csv, checkpoints, plasticity.csv); return its path in run_dir."""
     epochs = spec["total_steps"] // STEPS_PER_EPOCH
     omni = run_dir / "omnisafe" / f"{spec['base_algo']}-{{{spec['task']}}}" / "seed-000-2026-01-01-00-00-00"
     (omni / "torch_save").mkdir(parents=True, exist_ok=True)
-    # Study B logs one multiplier per training level (contract 3); every other run logs one.
-    levels = spec.get("training_levels") if spec.get("study") == "B" else None
-    names = [f"Metrics/LagrangeMultiplier/level_{float(b):g}" for b in levels] if levels else ["Metrics/LagrangeMultiplier"]
+    # Study B logs one multiplier per level, per Continuous bin or at the few-shot budget (contract 3); the
+    # unconstrained PPO run logs none; every other run logs the plain one (OmniSafe's PPO-Lagrangian adds its /Min,
+    # /Max and /Std statistics beside it, which the fake leaves out and ledger_writer.multiplier_columns ignores).
+    levels = multiplier_levels(spec)
+    names = (["Metrics/LagrangeMultiplier"] if levels is None
+             else [f"Metrics/LagrangeMultiplier/level_{b:g}" for b in levels])  # [] for the unconstrained run
     frozen_zero = spec["plugin"] == "battery_finetune"  # Table 2.2: "the multiplier frozen at zero"
     with open(omni / "progress.csv", "w", encoding="utf-8") as fh:
-        fh.write("Metrics/EpRet,Metrics/EpCost,Train/Epoch,TotalEnvSteps,Loss/Loss_pi," + ",".join(names) + "\n")
+        fh.write(",".join(["Metrics/EpRet", "Metrics/EpCost", "Train/Epoch", "TotalEnvSteps", "Loss/Loss_pi", *names])
+                 + "\n")
         for e in range(epochs):
             lam = "0.0" if frozen_zero else f"{0.001 + 0.035 * (e + 1):.6f}"
             lam = "nan" if nan_multiplier and e == epochs - 1 else lam
-            fh.write(f"{10 + e * 0.1},{30 - e * 0.05},{e},{(e + 1) * STEPS_PER_EPOCH},0.1," + ",".join([lam] * len(names)) + "\n")
+            fh.write(",".join([f"{10 + e * 0.1}", f"{30 - e * 0.05}", f"{e}", f"{(e + 1) * STEPS_PER_EPOCH}", "0.1",
+                               *([lam] * len(names))]) + "\n")
     steps = checkpoint_steps(spec)
     for step in steps:
         (omni / "torch_save" / f"epoch-{step // STEPS_PER_EPOCH}.pt").write_bytes(b"")
@@ -284,7 +325,12 @@ def main() -> int:
         if scenario == "segv":
             os.kill(os.getpid(), signal.SIGSEGV)
         if scenario == "hang":
+            seconds = float(os.environ.get("FAKE_HANG_SECONDS", HANG_SECONDS))
+            deadline = time.monotonic() + seconds
             while not Path(os.environ["FAKE_RELEASE"]).exists():
+                if time.monotonic() > deadline:
+                    print(f"{os.environ['FAKE_RELEASE']} did not appear within {seconds:g} s", file=sys.stderr)
+                    return 1
                 time.sleep(0.05)
         omni = write_outputs(spec, run_dir, nan_multiplier=scenario == "nonfinite")
         if scenario == "interrupt":

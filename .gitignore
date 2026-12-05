@@ -17,7 +17,7 @@ env/
 .DS_Store
 Thumbs.db
 
-# Local build artifacts
+# Local logs
 *.log
 # Checkpoints and run outputs are not committed (First Tasks, Role 1 step 4)
 runs/

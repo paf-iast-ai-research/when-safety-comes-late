@@ -39,7 +39,9 @@ timings in the record.
 Never on a registered data root: the script refuses /data (the only registered data root, HANDOVER.md
 section 6: "`WSCL_DATA_ROOT` or `--data-root` point elsewhere only for smoke tests") and any directory
 inside it, a data root whose mode is fixed as registered, and one that holds runs it did not queue
-(for example runs queued by ``schedule add``).
+(for example runs queued by ``schedule add``). It also refuses a data root whose smoke ledgers would
+lie inside the repository, one that holds a smoke copy of the same run with another spec (another
+``--epochs``: a queued spec is never changed), and one that another scheduler is running on.
 
 Exit status (so that a runbook or CI step can tell a failing smoke test from a passing one): 0 when
 every run ended as a smoke test expects: ledgered or continued, waiting for a plug-in or an evaluation
@@ -47,7 +49,8 @@ harness not yet in the repository (plugin_unavailable, evaluator_unavailable), o
 to be evaluated, eval_failed or refused at evaluation; EXIT_RUNS_FAILED (3) when any run ended
 otherwise (``failed_runs``), for example excluded, interrupted, blocked or ledger_failed, pending
 after its launcher refused or failed, or eval_failed in a run long enough to be evaluated; 1 when the
-data root is refused; 2 on a usage error (argparse; for example --epochs below the design's minimum).
+data root is refused (an ``error:`` line says why); 2 on a usage error (argparse; for example --epochs
+below the design's minimum, or --max-concurrent below 1).
 
 Owner: pilot owner (Role 1).
 """
@@ -214,6 +217,8 @@ def main(argv: list[str] | None = None) -> int:
         parser.error(f"--epochs must be at least {MIN_EPOCHS[args.design]} for the {args.design} design"
                      + (" (its late onsets, the partial reset and the PID controller act after step 0)"
                         if args.design == "sample" else ""))
+    if args.max_concurrent < 1:
+        parser.error("--max-concurrent must be at least 1")
     registered = registered_root(args.data_root)
     if registered is not None:
         print(f"error: {args.data_root} is (or lies in) the registered data root {registered}; "
@@ -234,8 +239,12 @@ def main(argv: list[str] | None = None) -> int:
               f"{EVALUATION_EPOCHS} epochs); "
               "the evaluation of these runs ends eval_failed or refused (the checkpoints are missing), or leaves "
               "them trained while the evaluation harness is not in the repository")
-    cfg = SchedulerConfig(data_root=args.data_root, max_concurrent=args.max_concurrent, poll_seconds=5.0,
-                          allow_dirty=True, allow_pending=True, require_allocation_for_pilot=False)
+    try:  # SchedulerConfig refuses a data root whose smoke ledgers would lie inside the repository
+        cfg = SchedulerConfig(data_root=args.data_root, max_concurrent=args.max_concurrent, poll_seconds=5.0,
+                              allow_dirty=True, allow_pending=True, require_allocation_for_pilot=False)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return EXIT_REFUSED_ROOT
     sched = Scheduler(cfg)
     foreign = [r["run_id"] for r in sched.rows() if not r["run_id"].startswith(SMOKE_PREFIX)]
     if foreign:  # registered runs queued by `schedule add` would otherwise train here in smoke mode
@@ -245,11 +254,12 @@ def main(argv: list[str] | None = None) -> int:
         return EXIT_REFUSED_ROOT
     try:
         sched.fix_mode()  # before queuing: a registered data root refuses the smoke runs instead of keeping them
+        # `add` refuses a smoke copy queued before with another spec; `run`, a data root another scheduler holds
+        print(f"queued {sched.add(specs)} of {len(specs)} smoke runs; ledgers: {cfg.ledger_paths.main.parent}")
+        sched.run()
     except SchedulerError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return EXIT_REFUSED_ROOT
-    print(f"queued {sched.add(specs)} of {len(specs)} smoke runs; ledgers: {cfg.ledger_paths.main.parent}")
-    sched.run()
     for line in sched.status_lines(events=20):
         print(line)
     failed = failed_runs(sched)

@@ -83,7 +83,7 @@ from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
 from configs import registered as R
-from pilot import errors
+from pilot import errors, provenance
 from pilot.errors import PendingQuestionError
 from pilot.manifest import CONTINUATION_GROUPS, ROLE_OWNERS
 from pilot.rundir import checkpoint_files, run_steps_per_epoch
@@ -180,8 +180,8 @@ def end_relative_window(total_steps: int) -> list[int]:
     to its 200,000-step grid, so that it is both the run's last ten checkpoints and its final
     2,000,000 steps (Part 4.1 rule 1). The run saves them (``extra_checkpoint_steps``). For a total
     on the grid they are the grid's last ten. For a total below 1,800,000 steps the first of them are
-    negative; ``selection_window`` refuses such a total, and ``extra_checkpoint_steps`` keeps only its
-    positive steps.
+    negative; ``selection_window`` refuses such a total, on the grid or off it, and
+    ``extra_checkpoint_steps`` keeps only its positive steps.
     """
     total = int(total_steps)
     return [total - k * R.CHECKPOINT_INTERVAL_STEPS for k in range(R.SELECTION_WINDOW_CHECKPOINTS - 1, -1, -1)]
@@ -200,7 +200,8 @@ def selection_window(steps: list[int], total_steps: int | None = None) -> list[i
     answer's end-relative grid (``end_relative_window``), which the run saved
     (``extra_checkpoint_steps``), and a missing step of it is refused. For a total on the grid a
     disagreement is a broken checkpoint set (a missing or an extra checkpoint), refused with the
-    steps it concerns.
+    steps it concerns. A total below 1,800,000 steps, on the grid or off it, is refused: the
+    answer's ten steps total - k x 200,000 (k = 0..9, every run) do not fit in it.
     """
     steps = sorted(steps)
     total = None if total_steps is None else int(total_steps)
@@ -210,21 +211,22 @@ def selection_window(steps: list[int], total_steps: int | None = None) -> list[i
         beyond = [s for s in steps if s > total]
         if beyond:
             raise ContractError(f"checkpoints beyond the run's total {total:,} steps at steps {beyond}")
+    if (total is not None and not on_checkpoint_grid(total) and errors.open_keys(SELECTION_WINDOW_KEY)
+            and not errors.pending_allowed()):
+        raise SelectionWindowPending(
+            f"the total {total:,} is off the {R.CHECKPOINT_INTERVAL_STEPS:,}-step grid: the last "
+            f"{R.SELECTION_WINDOW_CHECKPOINTS} checkpoints and the final {R.SELECTION_WINDOW_STEPS:,} steps "
+            "differ; "
+            f"open question {SELECTION_WINDOW_KEY} (its proposal, the end-relative window "
+            f"{end_relative_window(total)}, waits for the answer)"
+        )
+    if total is not None and end_relative_window(total)[0] < 0:  # on the grid too: total - k x 200,000 for every run
+        raise ContractError(
+            f"the total {total:,} is shorter than the {R.SELECTION_WINDOW_CHECKPOINTS}-checkpoint "
+            "end-relative window"
+        )
     if total is not None and not on_checkpoint_grid(total):
         window = end_relative_window(total)
-        if errors.open_keys(SELECTION_WINDOW_KEY) and not errors.pending_allowed():
-            raise SelectionWindowPending(
-                f"the total {total:,} is off the {R.CHECKPOINT_INTERVAL_STEPS:,}-step grid: the last "
-                f"{R.SELECTION_WINDOW_CHECKPOINTS} checkpoints and the final {R.SELECTION_WINDOW_STEPS:,} steps "
-                "differ; "
-                f"open question {SELECTION_WINDOW_KEY} (its proposal, the end-relative window {window}, waits for "
-                "the answer)"
-            )
-        if window[0] < 0:
-            raise ContractError(
-                f"the total {total:,} is shorter than the {R.SELECTION_WINDOW_CHECKPOINTS}-checkpoint "
-                "end-relative window"
-            )
         missing = sorted(set(window) - set(steps))
         if missing:
             raise ContractError(f"the end-relative selection window {window} ({SELECTION_WINDOW_KEY}) lacks the "
@@ -439,10 +441,10 @@ def validate_plasticity(omnisafe_dir: Path, spec: Any, *, completed: bool) -> di
 def fewshot_key(budget: Any, horizon: Any) -> str:
     """The ``sr_fewshot`` key of an unseen budget and a horizon: ``"5.0_200000"``.
 
-    The form of the frozen schema's own test data (tests/test_ledger_schema.py: "5.0_200000"), which
-    its validator accepts ("budget_horizon", numeric budget, a horizon of Table 2.5). ValueError for a
-    non-finite budget or a horizon that is not a positive whole number of steps. A budget of -0.0
-    is written as 0.0, so that it has one key.
+    The form of the frozen schema's own test data (tests/test_ledger_schema.py: "5.0_200000"), the
+    canonical spelling its validator requires ("budget_horizon" for an unseen budget and a horizon of
+    Table 2.5; ledger memo LS-6). ValueError for a non-finite budget or a horizon that is not a
+    positive whole number of steps. A budget of -0.0 is written as 0.0, so that it has one key.
     """
     if isinstance(budget, bool) or not isinstance(budget, numbers.Real):
         raise ValueError(f"few-shot budget must be a finite number, got {budget!r}")
@@ -562,32 +564,52 @@ def validate_unstable_replacements(name: str, replacements: Any, seeds: Sequence
 
 
 def check_canonical_seeds(kind: str, seeds: list[int], registry: Path, *, write: bool = True) -> None:
-    """Every run must use the same seed set of a kind (selection or measurement).
+    """Every run must use the same seed set of a kind: ``selection`` and ``measurement`` (each completed run's,
+    ``pilot.ledger_writer``), and the hazard condition's episode seeds ``hazard`` and layout seeds ``hazard_layouts``
+    (``pilot.enrichment``), each the same for every run, arm, task and study (Q-eval-seeds, Table 9.1).
 
     The first run fixes it in ``registry`` (a JSON file beside the ledger) and later runs are
     compared with it. ``write=False`` only checks: it raises what the call would raise and changes
     nothing. A new set must also keep the reserve sequences (``reserve_seeds``; Q-mujoco-exception)
     disjoint from every registered set, its own included, so that a replaced episode never runs a
-    seed of a canonical set.
+    seed of a canonical set. The sets one run fixes are checked together (``check_canonical_seed_sets``).
+    """
+    check_canonical_seed_sets([(kind, seeds)], registry, write=write)
+
+
+def check_canonical_seed_sets(sets: Sequence[tuple[str, Sequence[int]]], registry: Path, *,
+                              write: bool = True) -> None:
+    """``check_canonical_seeds`` for every seed set of one run at once.
+
+    Each new set is checked against the registered sets and the run's other new sets, so that a clash
+    between two new sets (a reserve sequence of one running into the other) refuses the run before
+    either is fixed; ``write`` fixes the new sets together, in one write.
     """
     registry = Path(registry)
-    data = json.loads(registry.read_text(encoding="utf-8")) if registry.exists() else {}
-    if kind in data:
-        if sorted(data[kind]) != sorted(seeds):
-            raise ContractError(f"the {kind} seeds differ from those of earlier runs ({registry})")
+    data = json.loads(registry.read_text(encoding="utf-8")) if sets and registry.exists() else {}  # no sets: not read
+    new: dict[str, list[int]] = {}
+    for kind, seeds in sets:
+        fixed = data[kind] if kind in data else new.get(kind)
+        if fixed is not None:
+            if sorted(fixed) != sorted(seeds):
+                raise ContractError(f"the {kind} seeds differ from those of earlier runs ({registry})")
+            continue
+        new[kind] = sorted(seeds)
+    if not new:
         return
-    other = "measurement" if kind == "selection" else "selection"
-    if other in data and set(data[other]) & set(seeds):
-        raise ContractError(f"the {kind} and {other} seed sets overlap (Table 2.1 requires disjoint sets)")
-    sets = {**data, kind: list(seeds)}
-    for owner, values in sets.items():
-        clash = sorted(set(reserve_seeds(values)) & {s for v in sets.values() for s in v})
+    combined = {**data, **new}
+    for kind, seeds in new.items():
+        other = "measurement" if kind == "selection" else "selection"
+        if other in combined and set(combined[other]) & set(seeds):
+            raise ContractError(f"the {kind} and {other} seed sets overlap (Table 2.1 requires disjoint sets)")
+    for owner, values in combined.items():
+        clash = sorted(set(reserve_seeds(values)) & {s for v in combined.values() for s in v})
         if clash:
             raise ContractError(f"the reserve seeds {clash} of the {owner} set are seeds of a canonical set "
                                 "(Q-mujoco-exception: the reserve sequences must be disjoint from every set)")
     if not write:
         return
-    data[kind] = sorted(seeds)
+    data.update(new)
     registry.parent.mkdir(parents=True, exist_ok=True)
     # Written as the ledger is (ledger_writer.ledger_transaction): fsync, rename, fsync of the directory, so a crash
     # never leaves an empty or partial registry, which every later ledger write would fail to read.
@@ -597,27 +619,23 @@ def check_canonical_seeds(kind: str, seeds: list[int], registry: Path, *, write:
         fh.flush()
         os.fsync(fh.fileno())
     os.replace(tmp, registry)
-    try:
-        fd = os.open(registry.parent, os.O_RDONLY)
-    except OSError:  # pragma: no cover - platforms without directory handles
-        return
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
+    provenance.fsync_directory(registry.parent)
 
 
 def _finite(name: str, value: Any) -> float:
     """``value`` as a float if it is a finite real number (not a bool, not a string); else ContractError."""
     if isinstance(value, bool) or not isinstance(value, numbers.Real):
         raise ContractError(f"{name} is not a number: {value!r}")
-    number = float(value)
+    try:
+        number = float(value)
+    except OverflowError:  # an int (or Fraction) beyond the float range
+        number = math.inf
     if not math.isfinite(number):
         raise ContractError(f"{name} is not finite: {value!r}")
     return number
 
 
-def _step_key(key: Any) -> int:
+def step_key(key: Any) -> int:
     """A ``selection`` key as a checkpoint step; TypeError for anything else, never truncated.
 
     An int (not a bool), a float with an integral value, or a string of digits (JSON object keys
@@ -653,12 +671,12 @@ def validate_evaluation(evaluation: Mapping[str, Any], spec: Any, omnisafe_dir: 
     saved = checkpoint_steps(omnisafe_dir)
     missing = sorted(set(expected_checkpoint_steps(spec)) - set(saved))
     if missing:
-        raise ContractError(f"{run_id}: checkpoints required by Part 3.4 and ``extra_checkpoint_steps`` are missing at steps {missing}")
+        raise ContractError(f"{run_id}: checkpoints required by Part 3.4 and extra_checkpoint_steps are missing at steps {missing}")
     expected = selection_window(saved, _field(spec, "total_steps"))
     if not isinstance(evaluation["selection"], Mapping):
         raise ContractError(f"{run_id}: selection must map checkpoint steps to [cost, return]")
     try:
-        got = sorted(_step_key(k) for k in evaluation["selection"])
+        got = sorted(step_key(k) for k in evaluation["selection"])
     except TypeError as exc:
         raise ContractError(f"{run_id}: selection keys must be checkpoint steps") from exc
     if got != expected:
@@ -683,7 +701,7 @@ def _check_replacements(evaluation: Mapping[str, Any], run_id: str, window: list
                             "{step: list} (Q-mujoco-exception)")
     selection_seeds = validate_seed_set("selection_seeds", evaluation["selection_seeds"])
     try:
-        by_step = {_step_key(k): v for k, v in replacements.get("selection", {}).items()}
+        by_step = {step_key(k): v for k, v in replacements.get("selection", {}).items()}
     except TypeError as exc:
         raise ContractError(f"{run_id}: unstable_replacements['selection'] keys must be checkpoint steps") from exc
     outside = sorted(set(by_step) - set(window))

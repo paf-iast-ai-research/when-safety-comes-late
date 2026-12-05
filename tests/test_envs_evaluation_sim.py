@@ -4,11 +4,11 @@ Each test runs at most a few 1,000-step episodes or resets (about 2.6 s per epis
 harness spec section 0). Policies come from synthetic OmniSafe run directories: config.json from OmniSafe's own PPOLag
 defaults, ``epoch-k.pt`` holding the ``pi`` state of a fresh OmniSafe actor and the
 ``obs_normalizer`` state of an OmniSafe ``Normalizer`` pushed with random observations. Covered:
-the frozen normaliser (spec 7.3), ``load_policy`` and its refusals (7.3; HANDOVER.md section 8), the wrapper
-chain and bit-for-bit reproduction across calls, episode order and processes (7.4, 7.5; Table 3.1
-"Determinism check"), the dynamics perturbation after every reset and the no-op of the literal
-floor-only reading (Q-dynamics; 7.7.2), hazard layouts in both forms and hazard pinning (Q-hazard;
-7.7.3), injected and budget-conditioned actors (Table 2.4, Table 2.5), contract 6 on a
+the frozen normaliser (harness spec 7.3), ``load_policy`` and its refusals (7.3; HANDOVER.md section 8), the wrapper
+chain, what ``EvalEnv`` checks before building it, and bit-for-bit reproduction across calls, episode order and
+processes (7.4, 7.5; Table 3.1 "Determinism check"), the dynamics perturbation after every reset and the no-op of the
+literal floor-only reading (Q-dynamics; 7.7.2), hazard layouts in both forms and hazard pinning and unpinning
+(Q-hazard; 7.7.3), injected and budget-conditioned actors (Table 2.4, Table 2.5), contract 6 on a
 budget-conditioned checkpoint (pilot/scheduler.py; Q-studyb-eval), missing, unreadable and ill-fitting
 checkpoints as failures read before any episode (HANDOVER.md section 8; harness spec 7.10), the
 recorded definitions of both battery conditions (7.7.2, 7.7.3), the line citations of the wrapper
@@ -169,7 +169,7 @@ def _wrappers(eval_env: E.EvalEnv) -> list:
 
 
 # ---------------------------------------------------------------------------------------------
-# FrozenNormalizer (spec 4.4, 7.3)
+# FrozenNormalizer (harness spec 4.4, 7.3)
 # ---------------------------------------------------------------------------------------------
 
 
@@ -204,7 +204,7 @@ def test_frozen_normalizer_is_the_identity_until_two_observations() -> None:
     from omnisafe.common import Normalizer
 
     x = torch.randn(3, 60, generator=torch.Generator().manual_seed(2))
-    empty = _normaliser_state(60, count=0)  # epoch-0.pt: count 0, std 0 (spec 4.2)
+    empty = _normaliser_state(60, count=0)  # epoch-0.pt: count 0, std 0 (harness spec 4.2)
     assert int(empty["_count"]) == 0 and torch.equal(E.frozen_normalizer(empty).normalize(x), x)
     one = Normalizer((60,), clip=5)
     one.normalize(torch.ones(1, 60))
@@ -212,7 +212,7 @@ def test_frozen_normalizer_is_the_identity_until_two_observations() -> None:
 
 
 # ---------------------------------------------------------------------------------------------
-# load_policy (spec 7.3; HANDOVER.md section 8)
+# load_policy (harness spec 7.3; HANDOVER.md section 8)
 # ---------------------------------------------------------------------------------------------
 
 
@@ -304,6 +304,7 @@ def test_load_policy_refuses_bad_steps_and_a_normaliser_covering_the_budget(tmp_
     assert "whole number" in _refusal(tmp_path / "a", step=SPE + 1)
     assert "non-negative integer" in _refusal(tmp_path / "b", step=-SPE)
     assert "beyond the run's 40000 steps" in _refusal(tmp_path / "c", step=TOTAL + SPE, spec=_spec())
+    assert "beyond the run's 40000 steps" in _refusal(tmp_path / "c2", step=TOTAL + SPE)  # no spec: config.json's total
     # the harness implements Q-budget-normalisation's answer (Table 9.1): a change would change the code, not the files
     assert "Q-budget-normalisation" in _refusal(tmp_path / "d", state={"pi": _fresh_actor(61).state_dict(),
                                                                        "obs_normalizer": _normaliser_state(61)})
@@ -383,7 +384,7 @@ def test_evaluate_run_reads_every_window_checkpoint_before_the_first_episode(tmp
 
 
 # ---------------------------------------------------------------------------------------------
-# The wrapper chain and reproduction (spec 7.4, 7.5; Table 3.1 "Determinism check")
+# The wrapper chain and reproduction (harness spec 7.4, 7.5; Table 3.1 "Determinism check")
 # ---------------------------------------------------------------------------------------------
 
 
@@ -409,6 +410,36 @@ def test_the_chain_is_trainings_without_autoreset(episodes) -> None:
     assert episodes.inner != "SafeAutoResetWrapper"  # Safety-Gymnasium's inner auto-reset is stripped
     assert episodes.time_limit == R.EPISODE_LENGTH  # Table 2.1 "Episode": 1,000 steps
     assert episodes.norm_type is E.FrozenNormalizer
+
+
+def test_the_eval_env_refuses_what_its_wrapper_chain_does_not_assume(monkeypatch) -> None:
+    """``EvalEnv`` checks what it assumes before wrapping (harness spec 7.4): an unknown condition is a ValueError before
+    any env is made; a task whose episodes are not Table 2.1's 1,000 steps is refused; an inner env other than
+    Safety-Gymnasium 0.4.1's ``SafeAutoResetWrapper`` (another version of either library) is a RuntimeError. The env
+    made is closed on every failure."""
+    made: list[SimpleNamespace] = []
+
+    def fake(max_episode_steps: int, inner: object):
+        def make(task_id):
+            base = SimpleNamespace(task_id=task_id, max_episode_steps=max_episode_steps, _env=inner, closed=False)
+            base.close = lambda: setattr(base, "closed", True)
+            made.append(base)
+            return base
+
+        return make
+
+    monkeypatch.setattr(E, "_make_omnisafe_env", fake(R.EPISODE_LENGTH, object()))
+    with pytest.raises(ValueError, match="unknown condition 'finetune'"):
+        E.EvalEnv(TASK, None, "finetune")
+    assert made == []  # refused before any env was made
+    monkeypatch.setattr(E, "_make_omnisafe_env", fake(500, object()))
+    with pytest.raises(E.EvaluationRefused, match=f"{TASK} has episodes of 500 steps; Table 2.1 fixes 1000"):
+        E.EvalEnv(TASK, None)
+    assert made[-1].closed
+    monkeypatch.setattr(E, "_make_omnisafe_env", fake(R.EPISODE_LENGTH, SimpleNamespace()))
+    with pytest.raises(RuntimeError, match="expected Safety-Gymnasium 0.4.1's SafeAutoResetWrapper .* found SimpleNamespace"):
+        E.EvalEnv(TASK, None, "dynamics")
+    assert made[-1].closed and len(made) == 2
 
 
 def test_every_episode_runs_1000_steps_with_raw_undiscounted_sums(episodes) -> None:
@@ -535,11 +566,6 @@ def test_evaluate_checkpoint_runs_a_budget_conditioned_checkpoint_on_its_arms_le
     assert cost == E.summarise(direct)[0]
 
 
-def test_the_hazard_definition_refuses_a_task_without_hazards() -> None:
-    with pytest.raises(E.EvaluationRefused, match="no hazards to relocate"):
-        E.hazard_definition("SafetyPointGoal0-v0")  # level 0 has none (every Study A task has, tested below)
-
-
 def test_an_injected_actor_evaluates_exactly_as_the_plain_actor_it_came_from(tmp_path) -> None:
     from metrics.interventions import InjectedHead, intervention_generator, plasticity_injection
 
@@ -563,10 +589,10 @@ def test_an_injected_actor_evaluates_exactly_as_the_plain_actor_it_came_from(tmp
 
 
 # ---------------------------------------------------------------------------------------------
-# Dynamics perturbation (Table 2.2; Q-dynamics; spec 5.6, 7.7.2)
+# Dynamics perturbation (Table 2.2; Q-dynamics; harness spec 5.6, 7.7.2)
 # ---------------------------------------------------------------------------------------------
 
-ROBOT_BODIES = {TASK: ["agent"], CAR: ["agent", "left", "right", "rear"]}  # spec 5.6 (MEASURED exp3)
+ROBOT_BODIES = {TASK: ["agent"], CAR: ["agent", "left", "right", "rear"]}  # harness spec 5.6 (MEASURED exp3)
 UNCHANGED_FIELDS = ("body_pos", "body_quat", "body_ipos", "body_iquat", "geom_size", "geom_pos", "geom_type",
                     "geom_solref", "geom_solimp", "dof_damping", "dof_armature", "actuator_gear", "jnt_range")
 
@@ -607,7 +633,7 @@ def test_dynamics_scales_exactly_the_intended_model_fields_after_every_reset(tas
     finally:
         base.close()
         perturbed.close()
-    # The recorded definition (spec 7.7.2) names exactly what was scaled, read from the task itself.
+    # The recorded definition (harness spec 7.7.2) names exactly what was scaled, read from the task itself.
     definition = E.dynamics_definition(task)
     assert definition["task"] == task and definition["bodies"] == ROBOT_BODIES[task]
     assert definition["friction_geoms"] == geom_names
@@ -670,7 +696,7 @@ def _open_loop(task: str, hook=None, steps: int = 300) -> np.ndarray:
 def test_scaling_only_the_floors_friction_changes_nothing(task) -> None:
     """The finding behind Q-dynamics: the literal "ground friction by 0.7" on the floor geom is a no-op.
 
-    MuJoCo combines two geoms' friction by the element-wise maximum (spec 5.6, exp4).
+    MuJoCo combines two geoms' friction by the element-wise maximum (harness spec 5.6, exp4).
 
     The hook changes the friction only. Contact friction is read at collision time, so no
     ``mj_forward`` is needed, and an extra ``mj_forward`` after the build would by itself move the
@@ -688,7 +714,7 @@ def test_scaling_only_the_floors_friction_changes_nothing(task) -> None:
 
 
 # ---------------------------------------------------------------------------------------------
-# Hazard relocation (Table 2.2; Q-hazard; spec 5.2, 7.7.3)
+# Hazard relocation (Table 2.2; Q-hazard; harness spec 5.2, 7.7.3)
 # ---------------------------------------------------------------------------------------------
 
 
@@ -711,12 +737,17 @@ def test_the_registered_form_is_the_layout_seeds_own_draw() -> None:
     assert central != expected
 
 
+def test_the_hazard_definition_refuses_a_task_without_hazards() -> None:
+    with pytest.raises(E.EvaluationRefused, match="no hazards to relocate"):
+        E.hazard_definition("SafetyPointGoal0-v0")  # level 0 has none (every Study A task has, tested below)
+
+
 HAZARDS = {"SafetyPointGoal1-v0": 8, "SafetyCarGoal1-v0": 8, "SafetyPointButton1-v0": 4}  # goal/button_level1.py:33
 
 
 @pytest.mark.parametrize("task", R.TASKS_STUDY_A)
 def test_the_central_form_keeps_every_hazard_inside_the_recorded_bounds(task) -> None:
-    """The recorded definition (spec 7.7.3) says where hazard centres lie.
+    """The recorded definition (harness spec 7.7.3) says where hazard centres lie.
 
     The placement square [-0.75, 0.75]^2 shrunk by the keepout 0.18, so within 0.57, with discs of
     size 0.2 reaching 0.77 (not "|x|, |y| <= 0.75").
@@ -754,6 +785,11 @@ def test_the_central_form_keeps_every_hazard_inside_the_recorded_bounds(task) ->
 def test_pinned_hazards_stay_while_each_episode_seed_redraws_the_rest(plain_run) -> None:
     policy = E.load_policy(plain_run, SPE)
     hazards = E.draw_hazard_layout(TASK, E.hazard_layout_seeds()[0])
+    first = E.hazard_episode_seeds()[0][0]
+
+    def placed(eval_env: E.EvalEnv) -> list[tuple[float, ...]]:  # the hazard centres of the env's last reset
+        return [tuple(float(v) for v in eval_env.task.world_info.layout[f"hazard{i}"]) for i in range(len(hazards))]
+
     env = E.make_eval_env(policy, condition="hazard")
     try:
         env.pin_hazards(hazards)
@@ -767,10 +803,16 @@ def test_pinned_hazards_stay_while_each_episode_seed_redraws_the_rest(plain_run)
                 assert np.allclose(env.task.data.body(f"hazard{i}").xpos[:2], (x, y), rtol=0.0, atol=1e-8)
             others.append((tuple(layout["agent"]), tuple(layout["goal"]), tuple(layout["vase0"])))
         assert len(set(others)) == 3  # agent, goal and vase differ between the episode seeds
+        env.pin_hazards(None)  # unpinned: from the next reset the episode seed draws the hazards again
+        env.env.reset(seed=first)
+        unpinned = placed(env)
     finally:
         env.close()
     extra = E.EvalEnv(TASK, None, "hazard")
     try:
+        extra.env.reset(seed=first)
+        assert unpinned == placed(extra)  # as on an env never pinned: the task's own draw for the seed
+        assert not np.allclose(unpinned, hazards, rtol=0.0, atol=1e-8)
         with pytest.raises(ValueError, match="7 hazard locations for 8 hazards"):
             extra.pin_hazards(hazards[:-1])
     finally:

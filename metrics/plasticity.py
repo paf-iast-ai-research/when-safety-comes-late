@@ -293,9 +293,10 @@ def effective_rank(phi: torch.Tensor, delta: float = R.EFFECTIVE_RANK_DELTA) -> 
     """Equation (7): the fewest largest singular values of ``phi`` carrying a share 1 - delta of their sum.
 
     Uncentred (equation 7 and First Tasks section 9 step 5 take the activations as they are), float64 SVD.
-    Returns an int; 0 for an all-zero matrix; NaN (float) for a non-finite one, without calling the
-    SVD, which raises on non-finite input (Table 9.1, Q-plasticity-definitions, a run gate of the
-    non-pilot Study A runs).
+    Returns an int; 0 for an all-zero matrix; NaN (float) for a non-finite one (Table 9.1,
+    Q-plasticity-definitions, a run gate of the non-pilot Study A runs), without calling the SVD,
+    which on the pinned stack raises on NaN input and returns NaN singular values on infinite input,
+    at times printing a oneMKL error.
     """
     if phi.ndim != 2 or phi.numel() == 0:
         raise ValueError(f"the feature matrix must be a non-empty 2-D array, got shape {tuple(phi.shape)}")

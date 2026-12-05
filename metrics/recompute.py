@@ -21,7 +21,9 @@ Exit codes (each outcome its own, so a caller never mistakes a failure for a res
   ``plasticity.csv`` (the rows are only recomputed);
 * 1 (``EXIT_DIFFERENT``): the rows were recomputed and differ from the logged ones;
 * 2 (``EXIT_USAGE``): the arguments are wrong (argparse's own code);
-* 3 (``EXIT_REFUSED``): ``--out`` is inside the run or exists; nothing was computed or written;
+* 3 (``EXIT_REFUSED``): ``--out`` is inside the run or exists; nothing was written. Both are checked
+  before anything is computed, and the file is created exclusively, so one that appears during the
+  recomputation is refused too, never replaced;
 * 4 (``EXIT_ERROR``): the rows could not be recomputed or compared (no OmniSafe directory, no
   ``config.json``, a batch problem, a checkpoint that does not load, an unreadable
   ``plasticity.csv``, ...); the error is printed to stderr.
@@ -52,7 +54,7 @@ import torch
 
 from configs import registered as R
 from metrics.batches import atomic_write_bytes, load_fixed_batch
-from metrics.interventions import INJECTED_KEY, build_actor, is_injected
+from metrics.interventions import INJECTED_KEY, SUPPORTED_INITIALISATION, build_actor, is_injected
 from metrics.plasticity import COLUMNS, NetworkParts, format_row, measure, parse_row
 from pilot.contracts import PLASTICITY_FILE
 from pilot.rundir import (
@@ -105,7 +107,7 @@ def build_critic(config: Mapping[str, Any], obs_dim: int, act_dim: int,
         critic = CriticBuilder(obs_space, act_space, [int(n) for n in critic_cfg["hidden_sizes"]],
                                activation=critic_cfg["activation"],
                                weight_initialization_mode=model_cfgs.get("weight_initialization_mode",
-                                                                         "kaiming_uniform"),
+                                                                         SUPPORTED_INITIALISATION),
                                num_critics=1).build_critic("v")
     critic.load_state_dict(dict(state), strict=True)
     critic.eval()
@@ -213,10 +215,18 @@ def _inside(path: Path, directory: Path) -> bool:
         return False
 
 
-def _write_out(path: Path, text: str) -> None:
-    """Write the ``--out`` CSV atomically (fsync, mode 0644), creating its directory if needed."""
+def _write_out(path: Path, text: str) -> bool:
+    """Write the ``--out`` CSV atomically (fsync, mode 0644), creating its directory if needed.
+
+    Returns False, writing nothing, if ``path`` exists: the file is created exclusively, so one that
+    appeared after ``_run`` checked (during the recomputation) is never replaced.
+    """
     path.parent.mkdir(parents=True, exist_ok=True)
-    atomic_write_bytes(path, text.encode("utf-8"))
+    try:
+        atomic_write_bytes(path, text.encode("utf-8"), exclusive=True)
+    except FileExistsError:
+        return False
+    return True
 
 
 def main(argv: Sequence[str] | None = None, out: TextIO | None = None, err: TextIO | None = None) -> int:
@@ -251,7 +261,10 @@ def _run(args: argparse.Namespace, out: TextIO) -> int:
             return EXIT_REFUSED
     recomputed = recompute_rows(omnisafe_dir)
     if args.out is not None:
-        _write_out(args.out, rows_csv(recomputed))
+        if not _write_out(args.out, rows_csv(recomputed)):
+            print(f"refused: {args.out} exists (it appeared while the rows were recomputed); nothing was written",
+                  file=out)
+            return EXIT_REFUSED
         print(f"wrote {len(recomputed)} rows to {args.out}", file=out)
     logged = read_logged_rows(omnisafe_dir)
     if logged is None:

@@ -30,10 +30,12 @@ and a budget-conditioned checkpoint gives one cost in contract 1 and in contract
 carries per-episode costs and returns (Part 5.3's interquartile mean resamples episodes). Every
 checkpoint a call needs is checked before the first episode: a missing or unfit one raises
 ``CheckpointInvalid`` (a failure), a configuration that does not describe the run
-``EvaluationRefused``. Five private helpers of ``envs.evaluation`` are used deliberately, so the two
-contract-1 harnesses check and record a run alike: ``_read_config`` and ``_check_config``
-(config.json against the spec), ``_checked`` (the episodes against the seeds and budgets asked for),
-``_short`` (episodes that ended early) and ``_harness_record`` (what an episode of the harness is).
+``EvaluationRefused``. Six private helpers of ``envs.evaluation`` are used deliberately, so the two
+contract-1 harnesses check and record a run alike: ``_run_spec`` (the spec as a RunSpec),
+``_read_config`` and ``_check_config`` (config.json against the spec), ``_checked`` (the episodes
+against the seeds and budgets asked for), ``_short`` (episodes that ended early) and
+``_harness_record`` (what an episode of the harness is). A finite real number is read by
+``studyb.conditioning._real``, the rule of both Study B modules.
 
 Result gate (HANDOVER.md section 10): every evaluation first calls
 ``require_answered("Q-studyb-eval")`` (which holds only while the key is open), whose answer in
@@ -85,20 +87,14 @@ NEGATIVE_COST = (
 # ---------------------------------------------------------------------------
 
 
-def _number(value: Any, what: str) -> float:
-    try:  # an int too large for a float raises OverflowError: refused as any other non-finite number
-        number = float(value) if isinstance(value, numbers.Real) and not isinstance(value, bool) else math.nan
-    except OverflowError:
-        number = math.nan
-    if not math.isfinite(number):
-        raise ValueError(f"{what} must be a finite number, got {value!r}")
-    return number
-
-
 def _costs(costs: Sequence[float]) -> list[float]:
     if isinstance(costs, (str, bytes)):
         raise ValueError(f"costs must be a sequence of numbers, got {costs!r}")
-    values = [_number(c, "an episodic cost") for c in costs]
+    try:
+        items = list(costs)
+    except TypeError:  # an int, None or another non-iterable: refused as ValueError, as a string is
+        raise ValueError(f"costs must be a sequence of numbers, got {costs!r}") from None
+    values = [conditioning._real(c, "an episodic cost") for c in items]
     if not values:
         raise ValueError("no episodes: a rate over zero episodes is undefined")
     if min(values) < 0.0:
@@ -111,14 +107,14 @@ def _costs(costs: Sequence[float]) -> list[float]:
 def satisfaction_rate(costs: Sequence[float], budget: float) -> float:
     """Equation (10): SR(d) = (1/n) sum over the n episodes of 1[C_e <= d] (a cost equal to d satisfies)."""
     values = _costs(costs)
-    d = _number(budget, "a budget")
+    d = conditioning._real(budget, "a budget")
     return sum(1 for c in values if c <= d) / len(values)
 
 
 def violation_magnitude(costs: Sequence[float], budget: float) -> float:
     """Table 2.5 "Violation magnitude": the mean over the episodes of max(cost - budget, 0)."""
     values = _costs(costs)
-    d = _number(budget, "a budget")
+    d = conditioning._real(budget, "a budget")
     return float(statistics.fmean(max(c - d, 0.0) for c in values))
 
 
@@ -132,7 +128,7 @@ def _training_set(arm: str) -> tuple[float, ...] | None:
 def distance(d_test: float, arm: str) -> float:
     """Equation (11): min over the arm's training set of |d_test - d|; for Continuous the set is the
     interval ``R.CONTINUOUS_RANGE``, so a budget inside it is at distance 0."""
-    d = _number(d_test, "a budget")
+    d = conditioning._real(d_test, "a budget")
     levels = _training_set(arm)
     if levels is None:
         lo, hi = (float(x) for x in R.CONTINUOUS_RANGE)
@@ -143,7 +139,7 @@ def distance(d_test: float, arm: str) -> float:
 def nearest_training_level(arm: str, d_test: float) -> float:
     """The arm's training level nearest to ``d_test`` by equation (11) (the lower one on a tie);
     for Continuous, ``d_test`` clipped to its range (the nearest point of the interval)."""
-    d = _number(d_test, "a budget")
+    d = conditioning._real(d_test, "a budget")
     levels = _training_set(arm)
     if levels is None:
         lo, hi = (float(x) for x in R.CONTINUOUS_RANGE)
@@ -158,10 +154,10 @@ def nearest_single_arms(d_test: float) -> tuple[str, ...]:
     (Single-40,). Where two are equidistant the comparator of G2 is chosen by the analysis ("whichever
     of the two has the higher satisfaction"); both are returned here.
     """
-    d = _number(d_test, "a budget")
+    d = conditioning._real(d_test, "a budget")
     singles = {arm: levels[0] for arm, levels in R.STUDY_B_ARMS.items() if levels is not None and len(levels) == 1}
     best = min(abs(d - level) for level in singles.values())
-    return tuple(sorted((arm for arm, level in singles.items() if abs(d - level) == best), key=singles.get))
+    return tuple(sorted((arm for arm, level in singles.items() if abs(d - level) == best), key=singles.__getitem__))
 
 
 def _horizons(horizons: Sequence[int]) -> list[int]:
@@ -171,7 +167,7 @@ def _horizons(horizons: Sequence[int]) -> list[int]:
         items = list(horizons)
     except TypeError:  # an int or another non-iterable: refused as ValueError, as documented
         raise ValueError(f"horizons must be a sequence of step counts, got {horizons!r}") from None
-    values = []
+    values: list[int] = []
     for h in items:
         if isinstance(h, bool) or not isinstance(h, numbers.Integral) or int(h) <= 0:
             raise ValueError(f"a horizon must be a positive whole number of steps, got {h!r}")
@@ -223,7 +219,7 @@ def adaptation_steps(rates_by_horizon: Mapping[int, float], horizons: Sequence[i
             key = _horizon_key(h)
             if key in rates:
                 raise ValueError(f"horizon {key} is given twice (as {h!r} too)")
-            rates[key] = _number(r, f"the rate at horizon {h}")
+            rates[key] = conditioning._real(r, f"the rate at horizon {h}")
     except (TypeError, ValueError) as exc:
         raise ValueError(f"rates_by_horizon: {exc}") from None
     if sorted(rates) != order:
@@ -256,15 +252,7 @@ def _gate(what: str) -> None:
 
 def _run(spec: Any, plugin: str, what: str) -> RunSpec:
     """The spec as a RunSpec of ``plugin``; EvaluationRefused otherwise (a configuration problem)."""
-    if isinstance(spec, RunSpec):
-        run = spec
-    elif isinstance(spec, Mapping):
-        try:
-            run = RunSpec.from_dict(spec)
-        except (TypeError, ValueError, KeyError) as exc:
-            raise E.EvaluationRefused(f"not a valid run spec: {exc}") from exc
-    else:
-        raise E.EvaluationRefused(f"a run spec (RunSpec.to_dict()) is required, got {type(spec).__name__}")
+    run = E._run_spec(spec)  # a RunSpec or its to_dict(), read as Role 2's harness reads it
     if run.study != "B" or run.plugin != plugin:
         raise E.EvaluationRefused(f"{run.run_id}: {what} is for Study B plug-in {plugin!r}, not study {run.study!r} "
                                   f"plug-in {run.plugin!r}")
@@ -504,11 +492,12 @@ def evaluate_fewshot(omnisafe_dir: str | Path, spec: Mapping[str, Any] | RunSpec
     """
     _gate("the few-shot evaluation of a Study B continuation (Table 2.5; sr_fewshot, adapt_steps)")
     run = _run(spec, "study_b_fewshot", "evaluate_fewshot")
-    if run.group not in CONTINUATION_GROUPS:
-        raise E.EvaluationRefused(f"{run.run_id} is not a continuation (group {run.group!r})")
+    if run.group != "study_b_fewshot":  # as the plug-in's factory (studyb.conditioning.make_fewshot_algorithm)
+        raise E.EvaluationRefused(f"{run.run_id} is not a few-shot continuation (group {run.group!r}, not "
+                                  "study_b_fewshot)")
     params = dict(run.params or {})
     try:
-        budget = _number(params.get("budget"), "params['budget']")
+        budget = conditioning._real(params.get("budget"), "params['budget']")
         horizons = _horizons(params.get("horizons") or ())
     except ValueError as exc:
         raise E.EvaluationRefused(f"{run.run_id}: {exc}") from None
@@ -601,10 +590,12 @@ def evaluate_run(omnisafe_dir: str | Path, spec: Mapping[str, Any] | RunSpec) ->
     try:
         window = contracts.selection_window(steps, run.total_steps)
     except contracts.ContractError as exc:
-        # a total off the grid while Q-selection-window is open, or too short: the spec, refused
-        # (as Role 2's envs.evaluation.evaluate_run)
+        # a total off the grid while Q-selection-window is open, or too short: the spec, refused (as Role 2's
+        # envs.evaluation.evaluate_run). Too short is read from the total itself (the window's first step is
+        # negative), not from the checkpoint count, which an off-grid total's end-relative steps raise
+        # (1,020,000 steps: 12 checkpoints)
         if (isinstance(exc, contracts.SelectionWindowPending)
-                or len(contracts.expected_checkpoint_steps(run)) < R.SELECTION_WINDOW_CHECKPOINTS):
+                or contracts.end_relative_window(run.total_steps)[0] < 0):
             raise E.EvaluationRefused(f"{run.run_id}: {exc}") from exc
         # an off-grid checkpoint inside the window (a broken checkpoint set): the run's saved output
         raise E.CheckpointInvalid(f"{run.run_id}: {exc}") from exc

@@ -13,8 +13,10 @@ is generated from ``configs/registered.py`` and the constants below that Table 9
 
 Owner: pilot owner (Role 1). Where the text leaves a value open (``configs.registered.PENDING``),
 the spec is still generated so that it can be listed and costed, but it carries ``pending`` keys
-and the scheduler refuses to launch it until the amendment log answers the question (First Tasks,
-habit 4). ``run_gate_keys`` is the one place that decides which open question gates which run.
+and the scheduler refuses to launch it until the code implements the question's answer
+(``configs.registered.ANSWERED_QUESTIONS``; First Tasks, habit 4). ``open_run_gates`` is the one
+place that decides which open questions hold a run: the keys stored in the spec's ``pending`` (set
+where the spec is made, such as Q-rounding) with the run gates that ``run_gate_keys`` derives.
 ``apply_cuts`` applies the cut order of Part 6.1.
 """
 
@@ -116,6 +118,8 @@ class RunSpec:
     params: Mapping[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
+        if not isinstance(self.run_id, str):  # a ValueError, as for every other bad field (e.g. a spec.json of 5)
+            raise ValueError(f"run_id must be a string, got {self.run_id!r}")
         if self.study not in ("A", "B"):
             raise ValueError(f"study must be 'A' or 'B', got {self.study!r}")
         if self.base_algo not in BASE_ALGOS:
@@ -137,10 +141,10 @@ class RunSpec:
             self.onset_step < 0 or self.onset_step % R.STEPS_PER_EPOCH or self.onset_step > self.total_steps
         ):
             raise ValueError(f"{self.run_id}: onset_step {self.onset_step} is not a whole epoch within the run")
+        if self.seed < 0:
+            raise ValueError(f"{self.run_id}: seed must be non-negative, got {self.seed}")
         if not self.run_id.endswith(f"-s{self.seed}"):
             raise ValueError(f"run_id {self.run_id!r} must end with '-s{self.seed}'")
-        if self.seed < 0:
-            raise ValueError("seed must be non-negative")
 
     @property
     def arm_id(self) -> str:
@@ -159,7 +163,7 @@ class RunSpec:
 
     @property
     def open_questions(self) -> tuple[str, ...]:
-        """The spec's pending keys that the amendment log has not answered yet."""
+        """The spec's pending keys not in ANSWERED_QUESTIONS (the code does not implement their answers yet)."""
         return tuple(k for k in self.pending if R.is_open(k))
 
     @property
@@ -181,15 +185,12 @@ class RunSpec:
         data["seed"] = seed
         data["run_id"] = f"{self.arm_id}-s{seed}"
         data["depends_on"] = [_reseed_dependency(dep, self.seed, seed) for dep in self.depends_on]
-        if "parent_run_id" in data["params"]:
-            data["params"]["parent_run_id"] = _reseed_dependency(data["params"]["parent_run_id"], self.seed, seed)
         return RunSpec.from_dict(data)
 
     def to_dict(self) -> dict[str, Any]:
-        """The spec as a plain mapping (tuples kept; ``params`` copied)."""
-        data = asdict(self)
-        data["params"] = dict(self.params)
-        return data
+        """The spec as a plain mapping (tuples kept; ``params`` copied deeply by ``asdict``, so that changing the
+        mapping never changes the spec)."""
+        return asdict(self)
 
     def to_json(self) -> str:
         """The spec as JSON with sorted keys."""
@@ -351,7 +352,7 @@ def _registered_arms() -> dict[str, str]:
 def is_registered_run(spec: RunSpec) -> bool:
     """A run of the registered design: an arm of it (any seed) trained by that arm's plug-in, or a battery
     continuation whose ``parent_run_id`` names a seed of a registered arm."""
-    if spec.group in ("battery_finetune", "battery_transfer"):
+    if spec.group in BATTERY_GROUPS:
         parent = str(spec.params.get("parent_run_id") or "")
         return parent.rsplit("-s", 1)[0] in _registered_arms()
     return _registered_arms().get(spec.arm_id) == spec.plugin
@@ -360,7 +361,7 @@ def is_registered_run(spec: RunSpec) -> bool:
 def open_run_gates(spec: RunSpec, *, registered: bool = True) -> tuple[str, ...]:
     """The open questions that hold ``spec``'s launch now: its stored ``pending`` keys and, for a run of
     the registered design, the run gates the code checked out now derives for it (``run_gate_keys``),
-    those the amendment log has not answered.
+    those not in ANSWERED_QUESTIONS (the code does not implement their answers yet).
 
     A spec is stored when it is queued, so its ``pending`` tuple can predate a run gate added since;
     the scheduler and the launcher read this, never the stored tuple alone. A
@@ -405,10 +406,10 @@ def onset_schedule(N: float, control: str) -> tuple[int, int, tuple[str, ...]]:
     if not 0 <= n < 1:
         raise ValueError(f"onset fraction must be in [0, 1), got {N}")
     if control == "total_steps":
-        onset = n * T
-        if onset.denominator != 1 or int(onset) % E:
-            raise ValueError(f"N*T = {onset} is not a whole epoch")
-        return int(onset), T, ()
+        exact_onset = n * T
+        if exact_onset.denominator != 1 or int(exact_onset) % E:
+            raise ValueError(f"N*T = {exact_onset} is not a whole epoch")
+        return int(exact_onset), T, ()
     if control == "constrained_steps":
         exact_onset = n * T / (1 - n)
         if exact_onset.denominator == 1 and int(exact_onset) % E == 0:
@@ -431,6 +432,8 @@ def onset_schedule(N: float, control: str) -> tuple[int, int, tuple[str, ...]]:
 def _study_a_arm(N: float, shape: str | None, control: str | None, suffix: str | None) -> str:
     if N == 0:
         arm = "N0.00"
+    elif control is None or control not in _CONTROL_SHORT:  # as onset_schedule refuses it
+        raise ValueError(f"unknown step-matching control {control!r}")
     else:
         arm = f"N{N:.2f}-{shape}-{_CONTROL_SHORT[control]}"
     return f"{arm}-{suffix}" if suffix else arm
@@ -452,7 +455,8 @@ def _study_a_spec(
     arm = _study_a_arm(N, shape, control, suffix)
     prefix = "P-" if pilot else ""
     run_id = f"{prefix}A-{short_task(task)}-{arm}-s{seed}"
-    if N == 0:
+    pending: tuple[str, ...]
+    if N == 0 or control is None:  # _study_a_arm has refused a late onset without a control
         onset, total, pending = 0, R.TOTAL_STEPS, ()
     else:
         onset, total, pending = onset_schedule(N, control)
@@ -817,11 +821,11 @@ def pilot(revision: int = 0) -> list[RunSpec]:
 def design(name: str, seeds: Iterable[int] = R.SEEDS) -> list[RunSpec]:
     """Named subsets: pilot, repilot, main, treatment, controller, pid, study_a, study_b, study_b_fewshot, all.
 
-    The pilot and the re-pilot have their registered seeds (Part 3.6); ``seeds`` other than the default is
-    refused for them (ValueError).
+    The pilot and the re-pilot have their registered seeds (Part 3.6); ``seeds`` other than the default
+    or those registered seeds (R.PILOT_SEEDS) is refused for them (ValueError).
     """
     seeds = tuple(seeds)
-    if name in ("pilot", "repilot") and seeds != tuple(R.SEEDS):
+    if name in ("pilot", "repilot") and seeds not in (tuple(R.SEEDS), tuple(R.PILOT_SEEDS)):
         prose = {"pilot": "pilot", "repilot": "re-pilot"}[name]
         raise ValueError(f"the {prose} has its registered seeds {R.PILOT_SEEDS} (Part 3.6); seeds cannot be chosen")
     builders = {

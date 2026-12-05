@@ -50,7 +50,8 @@ differs: ``supplement.write``'s ``accept_reproduction``, safe here because the r
 ledger yet), and keeps the record on disk unchanged.
 ``ensure_evaluation_supplement`` serves the scheduler's "row already present" path: it
 writes the record still missing for a row already in the ledger, after checking it against the row and
-the seed registry. Every ledger requires the record: a
+the seed registry, and for a run recorded in the sidecar (which has no record) it writes the run's seed
+sets if ``write_run`` stopped between the sidecar and the registry. Every ledger requires the record: a
 completed run whose evaluation.json holds no per-episode arrays is refused wherever the ledger lives
 (evaluation.json is written only by the launcher's evaluation stage, ``pilot.launch.evaluate``, which
 stores the harnesses' contract-1 result with them; the tests' fake launcher writes the same form).
@@ -89,7 +90,7 @@ from pilot.algorithms import BATCH_COST_KEY, BATCH_RETURN_KEY
 from pilot.contracts import (
     PLASTICITY_COLUMNS,
     ContractError,
-    check_canonical_seeds,
+    check_canonical_seed_sets,
     checkpoint_steps,
     selection_window,
     validate_plasticity,
@@ -97,7 +98,7 @@ from pilot.contracts import (
 )
 from pilot.launch import EVALUATION_RESULT, TRAIN_RESULT, read_progress
 from pilot.manifest import RunSpec
-from pilot.rundir import LEVEL_MULTIPLIER_PREFIX, MULTIPLIER_COLUMN
+from pilot.rundir import LEVEL_MULTIPLIER_PREFIX, MULTIPLIER_COLUMN, PROGRESS_FILE, checkpoint_file, row_epoch
 
 REPO_ROOT = provenance.REPO_ROOT
 MULTIPLIER_TRACE_FILE = "multiplier_trace.csv"
@@ -137,7 +138,9 @@ DEFAULT_PATHS = LedgerPaths()
 
 
 def seeds_registry(ledger_path: Path) -> Path:
-    """``<ledger>.seeds.json``: the evaluation seed sets fixed by the first run (Table 2.1), beside the ledger."""
+    """``<ledger>.seeds.json``: the evaluation seed sets fixed by the first run, beside the ledger: the selection and
+    measurement sets (Table 2.1; ``write_run``) and the hazard condition's episode and layout seeds (Table 2.2;
+    ``pilot.enrichment``), the same for every run (Q-eval-seeds; ``contracts.check_canonical_seed_sets``)."""
     ledger = Path(ledger_path)
     return ledger.with_name(ledger.stem + ".seeds.json")
 
@@ -223,17 +226,6 @@ def smoke_paths(data_root: Path) -> LedgerPaths:
 # ---------------------------------------------------------------------------
 
 
-def _fsync_dir(directory: Path) -> None:
-    try:
-        fd = os.open(directory, os.O_RDONLY)
-    except OSError:  # pragma: no cover - platforms without directory handles
-        return
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
-
-
 @contextlib.contextmanager
 def _file_lock(path: Path) -> Iterator[None]:
     """Exclusive lock beside the ledger so two writers can never interleave (POSIX)."""
@@ -271,7 +263,7 @@ def ledger_transaction(path: Path) -> Iterator[Path]:
                 with open(tmp, "rb") as fh:
                     os.fsync(fh.fileno())
                 os.replace(tmp, path)
-                _fsync_dir(path.parent)
+                provenance.fsync_directory(path.parent)
         finally:
             if tmp.exists():
                 tmp.unlink()
@@ -301,7 +293,9 @@ def _finite_or_nan(value: float) -> float:
 
 
 def _progress_by_epoch(rows: list[dict[str, str]]) -> dict[int, dict[str, str]]:
-    return {int(float(r["Train/Epoch"])): r for r in rows if r.get("Train/Epoch") not in (None, "")}
+    """{epoch: row} of the rows that name a whole epoch (``rundir.row_epoch``); any other row is left out, never
+    truncated onto an epoch's row."""
+    return {epoch: r for r in rows if (epoch := row_epoch(r)) is not None}
 
 
 def _read_plasticity(spec: RunSpec, omnisafe_dir: Path, completed: bool) -> dict[int, dict[str, float]]:
@@ -340,8 +334,8 @@ def write_multiplier_trace(omnisafe_dir: Path, rows: list[dict[str, str]]) -> Pa
 
     Columns: epoch, step_end, then ``lagrange_multiplier`` for the single multiplier and
     ``level_{budget}`` (for the Continuous arm, the lower edge of a 5-unit bin) for each of Study B's
-    per-level multipliers. The file is written through a temporary file and renamed into place, so
-    that a crash never leaves a partial trace.
+    per-level multipliers. The file is written through a temporary file that is fsynced and renamed
+    into place, and the directory is fsynced, so that a crash never leaves a partial trace.
     """
     columns = multiplier_columns(list(rows[0])) if rows else []
     if not columns:
@@ -355,7 +349,10 @@ def write_multiplier_trace(omnisafe_dir: Path, rows: list[dict[str, str]]) -> Pa
             writer.writerow(["epoch", "step_end", *names])
             for epoch, row in sorted(_progress_by_epoch(rows).items()):
                 writer.writerow([epoch, (epoch + 1) * R.STEPS_PER_EPOCH, *(row[c] for c in columns)])
+            fh.flush()
+            os.fsync(fh.fileno())
         os.replace(tmp, path)
+        provenance.fsync_directory(path.parent)
     finally:
         tmp.unlink(missing_ok=True)
     return path
@@ -426,10 +423,13 @@ def build_row_fields(spec: RunSpec, run_dir: Path, attempt: int | None = None,
         evaluation = json.loads(eval_path.read_text(encoding="utf-8"))
 
     omnisafe_dir = run_dir / train["omnisafe_dir"] if train.get("omnisafe_dir") else None
-    rows = read_progress(omnisafe_dir) if omnisafe_dir and (omnisafe_dir / "progress.csv").exists() else []
+    rows = read_progress(omnisafe_dir) if omnisafe_dir and (omnisafe_dir / PROGRESS_FILE).exists() else []
     by_epoch = _progress_by_epoch(rows)
     plasticity = _read_plasticity(spec, omnisafe_dir, completed) if omnisafe_dir else {}
-    steps = checkpoint_steps(omnisafe_dir) if omnisafe_dir else []
+    # (step, torch_save/epoch-{k}.pt) of each checkpoint saved; none without an OmniSafe directory
+    saved = [(step, checkpoint_file(omnisafe_dir, step // R.STEPS_PER_EPOCH))
+             for step in checkpoint_steps(omnisafe_dir)] if omnisafe_dir else []
+    steps = [step for step, _ in saved]
     selection: dict[int, list[float]] = {}
     if evaluation is not None:
         selection = {_step_key(k, f"{spec.run_id}: {EVALUATION_RESULT} selection"): v
@@ -449,7 +449,7 @@ def build_row_fields(spec: RunSpec, run_dir: Path, attempt: int | None = None,
     cost_col, return_col = (BATCH_COST_KEY, BATCH_RETURN_KEY) if batch else ("Metrics/EpCost", "Metrics/EpRet")
     checkpoints = []
     nonfinite_plasticity: list[int] = []  # a run with NaN weights has NaN metrics; the row is still written
-    for step in steps:
+    for step, checkpoint in saved:
         epoch_done = step // R.STEPS_PER_EPOCH
         row = by_epoch.get(epoch_done - 1)
         multiplier: float | None
@@ -461,7 +461,7 @@ def build_row_fields(spec: RunSpec, run_dir: Path, attempt: int | None = None,
         else:
             multiplier = None
         record: dict[str, Any] = {
-            "path": relative_checkpoint_path(str(omnisafe_dir / "torch_save" / f"epoch-{epoch_done}.pt")),
+            "path": relative_checkpoint_path(str(checkpoint)),
             "step": step,
             # NaN where there is no finite statistic (the untrained step-0 checkpoint, a diverged epoch): the
             # schema refuses +/-inf
@@ -496,7 +496,11 @@ def build_row_fields(spec: RunSpec, run_dir: Path, attempt: int | None = None,
     if evaluation and evaluation.get("eval_commit_hash"):
         notes.append(f"eval_commit={evaluation['eval_commit_hash']}")
     if train.get("config_hash") is None:
-        notes.append("config_hash unavailable: the run failed before its configuration was built")
+        # The launcher computes the hash before it claims the run directory (pilot/launch.py ``train``) and records it
+        # in every train_result.json it writes; only the scheduler's exclusion record of an attempt that claimed the
+        # directory and left no result of its own lacks it (pilot/scheduler.py ``_write_exclusion_record``).
+        notes.append("config_hash unavailable: the training process ended before it wrote train_result.json "
+                     "(the record is the scheduler's)")
     if attempt and attempt > 1:
         notes.append(f"attempt={attempt} (restarted from scratch with the same seed after an interruption)")
     if levels is not None:
@@ -572,11 +576,15 @@ def _episode_list(value: Any, what: str) -> list[float]:
 
 
 def _step_key(key: Any, what: str) -> int:
-    """A checkpoint step as JSON stores a map key ("200000") or as a harness returns it (200000)."""
-    if isinstance(key, int) and not isinstance(key, bool) and key >= 0:
-        return key
-    if isinstance(key, str) and key.isascii() and key.isdigit():
-        return int(key)
+    """A checkpoint step as JSON stores a map key ("200000") or as a harness returns it (200000, 200000.0):
+    contract 1's parse (``contracts.step_key``), so that every key ``validate_evaluation`` accepts is a step
+    here too, and never negative."""
+    try:
+        step = contracts.step_key(key)
+        if step >= 0:
+            return step
+    except TypeError:
+        pass
     raise LedgerWriteError(f"{what}: {key!r} is not a checkpoint step")
 
 
@@ -685,7 +693,7 @@ def evaluation_record(spec: RunSpec, evaluation: Mapping[str, Any]) -> dict[str,
     }
 
 
-def _validated_record(kind: str, record: Mapping[str, Any]) -> Any:
+def validated_record(kind: str, record: Mapping[str, Any]) -> Any:
     """``results.supplement_schema.validate_record`` with its errors as LedgerWriteError."""
     from results.supplement_schema import validate_record
 
@@ -696,10 +704,12 @@ def _validated_record(kind: str, record: Mapping[str, Any]) -> Any:
 
 
 def _check_seeds_fit(kind: str, seeds: list[int], registry: Path) -> None:
-    """``check_canonical_seeds`` without writing: raises what it would raise, changes nothing.
+    """``check_canonical_seeds`` without writing: raises what it would raise, changes nothing (one set: the G4
+    check of pilot/__main__.py).
 
-    Called before the supplement record is written, so that a row refused for its seeds leaves
-    no record behind (the record is written once; a re-evaluated run would produce another one).
+    ``write_run`` checks all of a run's sets this way, together (``contracts.check_canonical_seed_sets`` with
+    ``write=False``), before the supplement record is written, so that a row refused for its seeds leaves no
+    record behind (the record is written once; a re-evaluated run would produce another one).
     """
     contracts.check_canonical_seeds(kind, seeds, registry, write=False)
 
@@ -719,9 +729,11 @@ def _sidecar_evaluation(spec: RunSpec, evaluation: Mapping[str, Any], fields: di
     Its final_cost is G4's "unconstrained cost" (pilot go report), so it obeys Table 2.1 as a ledger row
     does: the selection set, and the measurement set its final cost comes from (Q-final-cost-set,
     Table 9.1), must be the canonical ones of the pilot ledger's seed registry. The
-    sidecar records which seeds and episodes produced that cost (``fields["evaluation"]``, with the
-    replacements of unstable episodes; Q-mujoco-exception), as the
-    ``evaluation`` supplement record does for a ledger row. The evaluation is held to the checks of a
+    sidecar records which seeds and episodes produced that cost (``fields["evaluation"]``) and the
+    replacements of unstable episodes at its final checkpoint and at each selection checkpoint
+    (``final_unstable_replacements``; ``selection_unstable_replacements``, {step: [...]} with the step
+    as a string), as the ``evaluation`` supplement record keeps every block's (Q-mujoco-exception);
+    the go report lists them in G4's values (``python -m pilot go``). The evaluation is held to the checks of a
     ledger row's ``evaluation`` record (``evaluation_record`` and the supplement schema): final_step is
     the run's total, the final and selection checkpoints carry R.EVAL_EPISODES per-episode costs
     (finite, non-negative) and returns, and final_cost and final_return are the means of the final
@@ -734,13 +746,17 @@ def _sidecar_evaluation(spec: RunSpec, evaluation: Mapping[str, Any], fields: di
             f"{what} holds no per-episode costs and returns; the unconstrained cost (G4) must be checked against "
             "its episodes as a ledger row's is (Part 5.3): re-evaluate with the current harness"
         )
-    _validated_record("evaluation", record)
+    validated_record("evaluation", record)
     final = record["final"]
     fields["evaluation"] = {
         "final_seed_set": final["seed_set"], "final_seeds": final["seeds"], "final_step": record["final_step"],
         "eval_commit_hash": record["code_commit"],
         "final_episode_costs": final["episode_costs"], "final_episode_returns": final["episode_returns"],
         "final_unstable_replacements": final["unstable_replacements"] or [],  # Q-mujoco-exception
+        # every selection checkpoint's, keyed by its step as a string: the JSON form, which _ensure_sidecar_seed_sets
+        # compares with the sidecar on disk
+        "selection_unstable_replacements": {str(b["step"]): b["unstable_replacements"] or []
+                                            for b in record["selection"]},
     }
     return _seed_checks(record)
 
@@ -785,16 +801,22 @@ def write_run(spec: RunSpec, run_dir: Path, paths: LedgerPaths = DEFAULT_PATHS, 
     """Validate and append one run's row, with its ``evaluation`` supplement record. Returns the file written to.
 
     The evaluation seeds are checked against the registry only after the row validates, under the
-    ledger's lock, so a rejected row never fixes the seed sets (Table 2.1). The supplement record
+    ledger's lock, so a rejected row never fixes the seed sets (Table 2.1); the run's sets are checked
+    together (``contracts.check_canonical_seed_sets``), so a clash between them is found before the
+    record or either set is written, and they are fixed in one write. The supplement record
     (HANDOVER.md section 8) is built and validated before anything is written, and written inside the
     ledger's transaction after the row and the seeds passed, before the ledger is replaced: whoever
     finds the row finds its record. A record left by a crash before the ledger was replaced is
     accepted when it is this one or differs from it only in ``code_commit`` (a re-evaluation by later
     code; it is kept unchanged). Every completed row requires its record, wherever the ledger lives:
-    an evaluation.json without per-episode arrays is refused.
+    an evaluation.json without per-episode arrays is refused. A sidecar run's seeds are checked the same
+    way, but its sidecar, which is its record and makes it recorded, is linked before its sets are written:
+    a sidecar that cannot be written fixes no set, and ``ensure_evaluation_supplement`` writes the sets of
+    a run whose write stopped in between.
 
     Raises LedgerWriteError for a run that may not be written as it stands (a broken checkpoint set
-    included), ContractError (``pilot.contracts``) for evaluation seed sets that differ from or
+    and a run already recorded, in the ledger or the sidecar, included), ContractError
+    (``pilot.contracts``) for evaluation seed sets that differ from or
     overlap the seed registry's (Table 2.1), ``pilot.contracts.SelectionWindowPending`` (a
     PendingQuestionError) for a total off the checkpoint grid while Q-selection-window is open
     (unless ``pilot.errors.allow_pending`` is in effect), pydantic's ValidationError for a row the schema refuses, and
@@ -819,23 +841,22 @@ def write_run(spec: RunSpec, run_dir: Path, paths: LedgerPaths = DEFAULT_PATHS, 
     if fields["completed"]:
         evaluation = json.loads((Path(run_dir) / EVALUATION_RESULT).read_text(encoding="utf-8"))
     if not _representable(spec):
-        paths.sidecar_dir.mkdir(parents=True, exist_ok=True)
-        target = paths.sidecar_dir / f"{spec.run_id}.json"
+        target = paths.sidecar_dir / f"{spec.run_id}.json"  # its directory is made only when the record is written
         fields["reason"] = "not representable in ledger schema version 1 (no unconstrained Study B arm)"
         sidecar_checks = _sidecar_evaluation(spec, evaluation, fields) if evaluation is not None else []
         registry = paths.seeds_registry(spec)
-        with _file_lock(paths.for_spec(spec)):  # as for a ledger row: all seeds fit, the record, then the registry
+        # All seeds fit, the record, then the registry, as for a ledger row; but the sidecar is also what makes the run
+        # recorded, so ensure_evaluation_supplement writes the sets of a run whose write stopped in between.
+        with _file_lock(paths.for_spec(spec)):
             if target.exists():
                 raise LedgerWriteError(f"{target} already exists; a run is recorded once")
-            for kind, seeds in sidecar_checks:
-                _check_seeds_fit(kind, seeds, registry)
+            contracts.check_canonical_seed_sets(sidecar_checks, registry, write=False)
             _write_sidecar(target, fields)
-            for kind, seeds in sidecar_checks:
-                check_canonical_seeds(kind, seeds, registry)
+            check_canonical_seed_sets(sidecar_checks, registry)
         return target
     record = evaluation_record(spec, evaluation) if evaluation is not None else None
     if record is not None:
-        _validated_record("evaluation", record)
+        validated_record("evaluation", record)
     elif evaluation is not None:
         raise LedgerWriteError(
             f"{spec.run_id}: {EVALUATION_RESULT} holds no per-episode costs and returns; every row needs its "
@@ -847,15 +868,52 @@ def write_run(spec: RunSpec, run_dir: Path, paths: LedgerPaths = DEFAULT_PATHS, 
     path = paths.for_spec(spec)
     registry = paths.seeds_registry(spec)
     with ledger_transaction(path) as tmp:
+        if spec.run_id in recorded_run_ids(tmp):  # as the sidecar's: refused as a LedgerWriteError
+            raise LedgerWriteError(f"{spec.run_id} is already in {path}; a run is recorded once")
         append_to_ledger(row, tmp)  # into the working copy; the ledger changes only if everything below passes
-        for kind, seeds in checks:
-            _check_seeds_fit(kind, seeds, registry)
-        if record is not None:  # the row is not in the ledger (append_to_ledger refuses duplicates): a record on
-            # disk is a crash's leftover, which a deterministic re-evaluation reproduces up to its code_commit
+        contracts.check_canonical_seed_sets(checks, registry, write=False)  # every set together, nothing written
+        if record is not None:  # the row is not in the ledger (refused above): a record on disk is a crash's
+            # leftover, which a deterministic re-evaluation reproduces up to its code_commit
             supplement.write("evaluation", spec.run_id, record, ledger_path=path, accept_reproduction=True)
-        for kind, seeds in checks:
-            check_canonical_seeds(kind, seeds, registry)
+        check_canonical_seed_sets(checks, registry)
     return path
+
+
+def _ensure_sidecar_seed_sets(spec: RunSpec, run_dir: Path, paths: LedgerPaths) -> None:
+    """Write the seed sets of a run recorded in the sidecar if its ``write_run`` stopped before it wrote them.
+
+    ``write_run`` links the sidecar, the run's record, before it writes the run's sets to the seed registry, so that
+    a sidecar that cannot be written fixes no set; a crash or a full disk between the two leaves a run that is
+    recorded (``recorded_anywhere``) but whose sets are not in the registry, and the scheduler's "row already
+    present" path comes here. Under the ledger's lock, as ``write_run``: the run directory must be the sidecar's
+    run (same run_id and training commit) and its evaluation.json the evaluation the sidecar records (the same
+    ``evaluation`` block, final cost and return); the run's sets are then checked against the registry and the new
+    ones written (``contracts.check_canonical_seed_sets``; Table 2.1). A failed run has no sets. LedgerWriteError
+    for a run that is not the sidecar's, an evaluation that is not the recorded one and sets that differ from the
+    registry's.
+    """
+    target = paths.sidecar_dir / f"{spec.run_id}.json"
+    with _file_lock(paths.for_spec(spec)):
+        if not target.exists():
+            raise LedgerWriteError(f"{spec.run_id} is not in {paths.sidecar_dir}")
+        recorded = json.loads(target.read_text(encoding="utf-8"))
+        if not recorded.get("completed"):
+            return
+        train = json.loads((run_dir / TRAIN_RESULT).read_text(encoding="utf-8"))
+        if train.get("run_id") != spec.run_id or train.get("commit_hash") != recorded.get("commit_hash"):
+            raise LedgerWriteError(f"{run_dir} is not the run the sidecar record {target} records (run_id "
+                                   f"{train.get('run_id')!r}, commit {train.get('commit_hash')!r})")
+        evaluation = json.loads((run_dir / EVALUATION_RESULT).read_text(encoding="utf-8"))
+        rebuilt: dict[str, Any] = {}
+        checks = _sidecar_evaluation(spec, evaluation, rebuilt)
+        given = (_json_safe(rebuilt["evaluation"]), evaluation.get("final_cost"), evaluation.get("final_return"))
+        if given != (recorded.get("evaluation"), recorded.get("final_cost"), recorded.get("final_return")):
+            raise LedgerWriteError(f"{spec.run_id}: {EVALUATION_RESULT} is not the evaluation the sidecar record "
+                                   f"{target} records")
+        try:
+            check_canonical_seed_sets(checks, paths.seeds_registry(spec))  # finishes write_run's registry write
+        except ContractError as exc:
+            raise LedgerWriteError(f"{spec.run_id}: {EVALUATION_RESULT}: {exc}") from None
 
 
 def ensure_evaluation_supplement(spec: RunSpec, run_dir: Path, paths: LedgerPaths = DEFAULT_PATHS) -> Path | None:
@@ -868,18 +926,22 @@ def ensure_evaluation_supplement(spec: RunSpec, run_dir: Path, paths: LedgerPath
     seed registry (Table 2.1). A record on disk that differs from this one only in ``code_commit`` is
     accepted and kept (``write_run``'s crash recovery may have kept one evaluated by earlier code; the
     numbers have just been checked against the row). Returns the record's path, or None for a row
-    without an evaluation (a failed run) and for a run recorded in the sidecar. LedgerWriteError for a
-    smoke run of a registered ledger (the repository's or one marked registered), for an
-    evaluation.json without per-episode arrays (as ``write_run`` refuses it) and for any of the
-    mismatches above; ``supplement.SupplementConflict`` for a record on disk with other numbers.
+    without an evaluation (a failed run) and for a run recorded in the sidecar, which has no record: its
+    seed sets are written to the registry if its ``write_run`` stopped before it wrote them
+    (``_ensure_sidecar_seed_sets``). LedgerWriteError for a smoke run of a registered ledger (the
+    repository's or one marked registered), for an evaluation.json without per-episode arrays (as
+    ``write_run`` refuses it) and for any of the mismatches above; ``supplement.SupplementConflict`` for
+    a record on disk with other numbers.
     """
     from results.ledger_schema import load_ledger_as_rows
 
-    if not _representable(spec):
-        return None
     run_dir = Path(os.path.abspath(run_dir))
     if _is_smoke(run_dir) and uses_registered_ledgers(paths):
-        raise LedgerWriteError(f"{spec.run_id} is a smoke run; it may not reach a registered ledger's supplement")
+        raise LedgerWriteError(f"{spec.run_id} is a smoke run; it may not reach a registered ledger's supplement "
+                               "or seed registry")
+    if not _representable(spec):
+        _ensure_sidecar_seed_sets(spec, run_dir, paths)
+        return None
     ledger = paths.for_spec(spec)
     with _file_lock(ledger):
         found = [r for r in load_ledger_as_rows(ledger) if r.run_id == spec.run_id] if ledger.exists() else []
@@ -896,7 +958,7 @@ def ensure_evaluation_supplement(spec: RunSpec, run_dir: Path, paths: LedgerPath
         record = evaluation_record(spec, evaluation)
         if record is None:
             raise LedgerWriteError(f"{spec.run_id}: {EVALUATION_RESULT} holds no per-episode arrays (Part 5.3)")
-        model = _validated_record("evaluation", record)
+        model = validated_record("evaluation", record)
         if (model.final.mean_cost, model.final.mean_return) != (row.final_cost, row.final_return):
             raise LedgerWriteError(
                 f"{spec.run_id}: {EVALUATION_RESULT} gives final cost and return {model.final.mean_cost!r}, "
@@ -911,8 +973,7 @@ def ensure_evaluation_supplement(spec: RunSpec, run_dir: Path, paths: LedgerPath
                 f"the ledger row records {row_selection!r}"
             )
         try:
-            for kind, seeds in _seed_checks(record):
-                _check_seeds_fit(kind, seeds, paths.seeds_registry(spec))
+            contracts.check_canonical_seed_sets(_seed_checks(record), paths.seeds_registry(spec), write=False)
         except ContractError as exc:
             raise LedgerWriteError(f"{spec.run_id}: {EVALUATION_RESULT}: {exc}") from None
         # the numbers are the row's: a record that differs only in code_commit is the same evaluation

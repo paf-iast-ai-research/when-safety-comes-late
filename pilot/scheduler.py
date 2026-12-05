@@ -25,6 +25,8 @@ Life of a run:
      |                  |    result; held under the policy 'hold', or when a restart fails)
      |                  |    --restart--> pending (same seed, from scratch; under the 'restart' policy
      |                  |                 directly from training)
+     |                  |    --set-policy restart, past MAX_RESTARTS ends of process origin--> excluded
+     |                  |                 (cause 'incomplete', replaced; any data root)
      |                  |    --set-policy exclude, or a scheduler start under 'exclude'--> excluded
      |                  |                 (cause 'incomplete'; smoke data roots only)
      |                  +--> pending (plug-in unavailable, launcher refused, launcher failed before its
@@ -53,15 +55,26 @@ continuations of every matched Study A row, Table 2.2; pilot/manifest.py). ``sta
 ``status_lines`` give what ``schedule status`` shows: the counts, the launch gates holding runs
 with their reasons, each missing evaluation harness by its target, and the decisions left to the
 group, each run judged as the data root's own scheduler judges it (its stored mode, and a smoke
-root's flags of its last ``schedule run``), whatever the status command's flags.
+root's flags of its last ``schedule run``; a run already in a ledger first, as the scheduler settles
+it; the search record's checker as the running scheduler loaded it), whatever the status command's
+flags.
 
 Guarantees:
   * never duplicate: run_id is the primary key; a run already in a ledger is never launched; the
     state 'training' is committed before the process starts; the launcher claims the run directory
-    atomically; one scheduler process per data root (exclusive lock), and operator commands
-    serialise with it on SQLite write transactions; live runs are adopted on restart, identified by
-    their run directory on their command line (compared as real paths, so another spelling of the
-    same data root still finds them); a run whose process is still alive is never restarted.
+    atomically, and a pending run whose directory holds output (a claim, or what a refused attempt's
+    discard could not remove) waits, never launched into it (run_dir_holds_output: it holds that
+    run alone, never the scheduler; its event says to remove the output by hand, or, while a live
+    launcher of the run uses the directory, names that process and says nothing is removed while it
+    runs, and `schedule status` then lists the run among the decisions with the same words); a run
+    is never launched beside a live launcher of it that the state does not record, looked for right
+    before each launch, even once its directory holds nothing but its spec (its event names the
+    process; `schedule status`, which looks only for a run whose directory holds output, shows it as
+    ready); one scheduler process per data root (exclusive lock), and
+    operator commands serialise with it on SQLite write transactions; live runs are adopted on
+    restart, identified by their run directory on their command line (compared as real paths, so
+    another spelling of the same data root still finds them); a run whose process is still alive is
+    never restarted.
   * no result-based decisions: the scheduler reads only completion status, step counts and
     finiteness, never costs or returns. The interruption policy is stored once per data root and
     applies to every run alike; held runs may be restarted, which reproduces them bit for bit, but
@@ -76,44 +89,62 @@ Guarantees:
     such end is Part 5.6's "fails to complete its steps": excluded with cause 'incomplete' and
     replaced, counting towards the circuit breaker. The cap binds the operator's restarts of a run
     held under 'hold' as well: `schedule resolve RUN restart` refuses a run past it, which
-    `schedule set-policy restart` excludes by the rule. No interrupted run waits for a group decision.
+    `schedule set-policy restart` excludes by the rule. No interrupted run waits for a group decision,
+    except a restart held by restart_commit_mismatch (reproducible restarts, below; Limits).
   * crash-safe exclusion: the exclusion, its replacement and the dependents' new states are one
     SQLite transaction; the ledger record of an exclusion is written after it and retried at every
-    pass until written.
+    pass, but `schedule run` can end idle without it (``_launchable_left``: a write that keeps
+    failing, or one that waits for committed code or, once HEAD changed code the scheduler loaded,
+    for its restart), and `schedule status` then lists `schedule resolve RUN retry-ledger`.
   * reproducible restarts: a restarted run uses the commit its interrupted attempt ran on (from
-    that attempt's train_result.json), or a HEAD that differs from it in result files only
-    (``provenance.is_output_path``: the same code and configuration), or waits. A restart cut
-    short after its archive move is completed at the next start (``recover``; under 'exclude' the
-    held run is excluded instead, its archived output moved back first), never taken for a run
-    that never started. An operator restarts only a held run, and the policy only the attempt the
-    scheduler saw end or a held run (the status is checked inside the write transaction); a run
-    another command acted on first is left as that command left it, never restarted, held or
-    excluded by the policy.
+    that attempt's train_result.json), or a HEAD that differs from it only in files no run reads
+    (``restart_neutral_path``: result files, documentation, the group's records and Python code no
+    run imports; the same code and configuration), or waits (restart_commit_mismatch, listed among
+    the decisions of `schedule status`) while HEAD differs from it in any other file (code a run
+    imports, configuration, data, the environment, a shell script under scripts/ included). A
+    restart cut short after its archive move is completed at the next start (``recover``; under
+    'exclude' the held run is excluded instead, its archived output moved back first), never taken
+    for a run that never started. An operator restarts only a held run, and the policy only the
+    attempt the scheduler saw end or a held run (the status is checked inside the write
+    transaction); a run another command acted on first is left as that command left it, never
+    restarted, held or excluded by the policy.
   * a systematic failure pauses: after MAX_SAME_CAUSE_EXCLUSIONS exclusions of one arm with the same
-    cause no further replacement is added until the operator acts. This is an operational pause,
-    not a decision point (Table 9.1, Q-exclusion-breaker): the operator reads the failed runs' logs
-    and tracebacks, never their costs or returns; a defect in the code or environment is fixed by a
-    commit recorded as an erratum (analysis/ERRATA.json; for a memory kill, fewer concurrent runs);
-    then `schedule resolve RUN replace` repeats the run with the next unused seed (Part 5.6). Once
-    the arm's exclusions with one cause reach its seed target (``seed_target``), it did not complete
-    its seeds and enters no comparison (Part 4.1): `replace` is refused unless `--defect-fixed
-    ERRATUM_ID` names the erratum, an entry of analysis/ERRATA.json committed at HEAD. Exclusions
-    applied by the 'exclude' policy (smoke data roots only) do not count (one outage is not a
-    property of the arm), except that after MAX_SAME_CAUSE_EXCLUSIONS successive replacements
-    stopped by that policy (each replacing the last: a run stopped the same way again and again)
-    the arm pauses as well.
+    cause no further replacement is added for that arm, whatever the cause of a later exclusion,
+    until the operator acts (``_paused_by``: while an excluded run of the arm waits for its
+    `replace`). This is an operational pause, not a decision point (Table 9.1, Q-exclusion-breaker):
+    the operator reads the failed runs' logs and tracebacks, never their costs or returns; a defect
+    in the code or environment is fixed by a commit recorded as an erratum (analysis/ERRATA.json;
+    for a memory kill, fewer concurrent runs), which must be bit-for-bit neutral for every
+    configuration already run (checked with the determinism check, scripts/determinism_check.py, on
+    one completed configuration; if it is not, every completed run it affects is rerun on the
+    corrected code, for which the scheduler has no action: raise it with the group before any
+    affected result is used); then `schedule resolve RUN replace` repeats each waiting run with the
+    next unused seed (Part 5.6). Once the arm's exclusions with one cause reach its seed target
+    (``seed_target``), it did not complete its seeds and enters no comparison (Part 4.1): no
+    replacement is queued for a later exclusion of the arm, whatever its cause, and `replace` is
+    refused unless `--defect-fixed ERRATUM_ID` names the erratum, an entry of analysis/ERRATA.json
+    committed at HEAD with every field the log documents, in a log analysis.records.load_errata
+    accepts (``erratum_problem``). Exclusions applied
+    by the 'exclude' policy (smoke data roots only) do not count (one outage is not a property of
+    the arm), except that after MAX_SAME_CAUSE_EXCLUSIONS successive replacements stopped by that
+    policy (each replacing the last: a run stopped the same way again and again) the arm pauses as
+    well.
   * smoke and registered runs never mix: the mode (smoke or registered) and the ledger location
     are fixed per data root at its first run or decision (the command line's ``schedule add``,
     ``add-surplus`` and ``add-continuations`` fix the mode, as registered), and smoke ledgers never
     lie inside the repository.
   * pilot runs start only when HEAD contains the machine-hour allocation (Part 6 G2).
-  * registered preconditions (registered mode only, each read from the content committed
-    at HEAD, never from the working tree):
+  * registered preconditions (registered mode only; search_record_missing, determinism_missing and
+    analysis_missing read from the content committed at HEAD, never from the working tree, and
+    main_sweep_unfinished from this data root's queue at every pass):
       search_record_missing  every Study B run, the pilot's two included, waits for the complete
                              Appendix C search record (``studyb.search.check_record``, reading HEAD's
                              files) whose outcome is not "included"; a "partial" outcome also waits
-                             for its narrowing amendment, the entry of analysis/AMENDMENTS.json at
-                             HEAD whose id the decision names. Part 7.2: "its record is committed to
+                             until its narrowing amendment is ratified and recorded: the entry of
+                             analysis/AMENDMENTS.json at HEAD whose id the decision names, with its
+                             `commit` set to a commit of HEAD's history (null until the group
+                             ratifies it), in a log analysis.records.load_amendments accepts
+                             (``ratified_amendment_problem``). Part 7.2: "its record is committed to
                              the repository before Study B's first run"; Table C.1 "Decision": "by
                              amendment, recorded before the first run" (answered in Table 9.1,
                              Q-search-before-pilot). Study A's pilot runs do not wait for it, nor do
@@ -144,6 +175,13 @@ apart from an interruption: it counts as one of machine origin, never as a crash
 MAX_RESTARTS. The scheduler imports ``studyb.search`` once per process (the record's files are
 re-read at every new HEAD); a HEAD that changes that code holds the Study B runs
 (search_record_missing, "restart the scheduler") until the scheduler is restarted and loads it.
+`schedule status` shows that hold: the running scheduler records the checker's sources as it loaded
+them (SEARCH_CHECKER_KEY), and the status judges the gate with them.
+Every attempt runs at HEAD, so a restarted run whose interrupted attempt ran on a commit from which HEAD
+differs in a file a run may read (code a run imports, configuration, data, the environment, a shell
+script under scripts/ included; not ``restart_neutral_path``) waits (restart_commit_mismatch, the files
+named in its event and in its decision in `schedule status`) as long as HEAD differs from that commit
+there: the scheduler has no action for it.
 
 Owner: pilot owner (Role 1).
 """
@@ -151,11 +189,13 @@ Owner: pilot owner (Role 1).
 from __future__ import annotations
 
 import contextlib
+import datetime
 import hashlib
 import importlib
 import json
 import math
 import os
+import re
 import shutil
 import signal
 import socket
@@ -183,7 +223,7 @@ from pilot.launch import (
     _write_json_atomic,
 )
 from pilot.ledger_writer import (DEFAULT_PATHS, LedgerPaths, LedgerWriteError, ensure_evaluation_supplement,
-                                 mark_ledger_mode, recorded_anywhere, smoke_paths, write_run)
+                                 mark_ledger_mode, recorded_anywhere, recorded_run_ids, smoke_paths, write_run)
 from pilot.manifest import CONTINUATION_GROUPS, RunSpec
 
 ACTIVE = ("training", "evaluating")
@@ -203,6 +243,8 @@ ORIGIN_PREFIX = "origin="
 ORIGIN_MACHINE, ORIGIN_PROCESS = "machine", "process"
 POLICY_EXCLUSION_DETAIL = "interruption; policy 'exclude' applied to all held runs"
 ALLOCATION_PATH = "pilot/allocation.json"
+# The commit of a 'restart' event's detail ("attempt N, same seed and commit (<commit>), from scratch"; ``restart``)
+RESTART_COMMIT = re.compile(r"same seed and commit \(([0-9a-f]+)\)")
 # Modules ``write_run`` and ``ensure_evaluation_supplement`` import lazily (pilot.ledger_writer): imported before the
 # check of this process's loaded code (``_ledger_code_problem``), so the code that validates and serialises a ledger
 # row and its records is checked before the first write, never after it
@@ -234,17 +276,34 @@ LAUNCH_GATES = ("search_record_missing", "main_sweep_unfinished", "determinism_m
 SEARCH_RECORD_DIR = "studyb/search"  # the Appendix C record, the path entered in Table 9.0 (studyb/search/README.md)
 # Role 5: check_record(root, read=None) -> SearchStatus(complete, outcome, problems, amendment)
 SEARCH_MODULE = "studyb.search"
+# The data-root setting where a running scheduler records the record checker's sources as it loaded them
+# ({"scheduler": its scheduler_start event id, "sources": [[path, sha256], ...]}; Scheduler._search_status)
+SEARCH_CHECKER_KEY = "search_checker_loaded"
 # Part 7.2: "If it finds such a paper, Study B is withdrawn by amendment"; Appendix C's decision "included".
 SEARCH_WITHDRAWING_OUTCOME = "included"
 # Table C.1 "Decision": "a partially overlapping work narrows Study B's claims by amendment, recorded before the first
 # run"; the decision's amendment (SearchStatus.amendment) is the id of that amendment's entry in the amendment log,
-# which must be committed at the same commit (Q-search-before-pilot).
+# which must be ratified and recorded at the same commit (Q-search-before-pilot: the amendment is ratified and
+# committed, a Table 9.1 row with an analysis/AMENDMENTS.json entry, before those runs start;
+# ``ratified_amendment_problem``).
 SEARCH_NARROWING_OUTCOME = "partial"
 # The amendment log (Part 9, Table 9.1): {"amendments": [{"id": ...}]} (studyb.search.record.AMENDMENT_LOG)
 AMENDMENTS_PATH = "analysis/AMENDMENTS.json"
-# The errata log (Part 5.8, Table 9.1): {"errata": [{"id": ...}]}; an arm's exclusions past its seed target are
-# replaced only after a fixed defect recorded there (`schedule resolve RUN replace --defect-fixed ID`)
+# The fields every entry of the amendment log holds (its "fields"; analysis.records.load_amendments refuses an entry
+# without one, and tests/test_scheduler.py checks that the two lists agree). Its "commit" is the hash of the commit
+# that records the amendment, null "while it is not yet recorded" (Role 4 enters it after the group's ratification).
+AMENDMENT_FIELDS = ("id", "table_9_1_row", "date", "commit", "change", "reason", "approved_by", "keys", "data_seen",
+                    "affects")
+# The errata log (Part 5.8, Table 9.1): {"errata": [...]}, each entry with every field of ERRATUM_FIELDS; once an arm's
+# same-cause exclusions reach its seed target, its runs are replaced only after a fixed defect recorded there
+# (`schedule resolve RUN replace --defect-fixed ID`, ``erratum_problem``), whatever their own cause
 ERRATA_PATH = "analysis/ERRATA.json"
+# The fields every entry of the errata log holds (its "fields"; analysis.records.load_errata refuses the whole log, and
+# with it every `python -m analysis` run, for an entry without one, and tests/test_scheduler.py checks that the two
+# lists agree). Its "commit" is the 40-hex commit of the fix; its two code hashes (records.code_hash) are equal when the
+# fix changes none of the files that hash covers, as a fix of the training code or environment may.
+ERRATUM_FIELDS = ("id", "table_9_1_row", "date", "commit", "files", "description", "code_hash_before",
+                  "code_hash_after")
 ANALYSIS_ENTRY = "analysis/__main__.py"  # `python -m analysis`, Part 5.8's analysis script
 DETERMINISM_DIR = "ledger/determinism"  # where scripts/determinism_check.py writes its reports
 DETERMINISM_REGISTERED_FORM = "registered form (Table 3.1)"  # a report's "check" for --registered-form
@@ -265,17 +324,39 @@ DETERMINISM_EXEMPT_KEYS = ("Q-studyb-order", "Q-search-before-pilot", "Q-plastic
 # N, applied to the check's own length, because the arm's registered onset (N x T = 5,000,000 steps) lies
 # beyond the check's first checkpoint and a RunSpec refuses an onset outside its run. So the check passes
 # through the onset and the plug-in's controller, but the onset STEP it runs is not the arm's registered
-# one (scripts/determinism_check.py records the rule and both steps in the report). The design says only
-# "study_a_pid -> the N = 0.50 PID arm" and Table 3.1 names no configuration, so the rule is an answer of the
-# amendment log (a PENDING key of configs/registered.py): DETERMINISM_LATE_ONSET_KEY holds the check
-# (determinism_open_keys) and the determinism_missing gate of the runs it releases while it is open.
+# one (scripts/determinism_check.py records the rule and both steps in the report). The design names only the arm
+# (``determinism_arm``: seed 0 of the N = 0.50 arm of the PID check, Table 3.3) and Table 3.1 names no configuration,
+# so the rule is an answer of the amendment log (a PENDING key of configs/registered.py): DETERMINISM_LATE_ONSET_KEY
+# holds the check (determinism_open_keys) and the determinism_missing gate of the runs it releases while it is open.
 DETERMINISM_LATE_ONSET = (  # answered in Table 9.1 (Q-determinism-late-onset)
     "N x the check's total_steps, in whole epochs")
-# The key is registered in configs/registered.PENDING (a test checks it), and the amendment log answers
-# it, which releases the PID-check runs. Were it ever missing from PENDING it would count as open
-# (fail closed): the check and the runs it releases would wait for it.
+# The key is registered in configs/registered.PENDING (a test checks it), and ANSWERED_QUESTIONS lists
+# it (the code implements its answer), which releases the PID-check runs. Were it ever missing from
+# PENDING it would count as open (fail closed): the check and the runs it releases would wait for it.
 DETERMINISM_LATE_ONSET_KEY = "Q-determinism-late-onset"
 CUTS_PATH = "pilot/cuts.json"  # the group's cut decision (Part 6.1): {"cuts": [...], "amendment": "..."}
+# Table 9.1 (Q-interrupted-run) restarts an interrupted run with the same seed and configuration on the commit of its
+# interrupted attempt. Every attempt runs at HEAD, so a restart runs at a HEAD that differs from that commit only
+# in files no run reads (``restart_neutral_path``): result files (``provenance.is_output_path``), documentation (a
+# Markdown file, anything but code under RESTART_NEUTRAL_DIRS), the records that the scheduler, the go decision and
+# the analysis read (RESTART_NEUTRAL_FILES, and the Appendix C search record under SEARCH_RECORD_DIR), and code no run
+# imports (RESTART_NEUTRAL_CODE_DIRS, RESTART_NEUTRAL_CODE_FILES). Any other difference (code a run imports,
+# configuration, data, the environment, a file named nowhere here) holds the restart (restart_commit_mismatch).
+RESTART_NEUTRAL_DIRS = ("docs/", "prereg/", ".github/")
+RESTART_NEUTRAL_FILES = (ALLOCATION_PATH, AMENDMENTS_PATH, ERRATA_PATH, CUTS_PATH, ".gitignore")
+# Python code that no run imports, in its training stage or its evaluation stage (``python -m pilot.launch``, its
+# plug-ins and its evaluation harnesses, function-level imports included; tests/test_scheduler.py checks it against
+# that import closure), so a commit of it leaves the code a restart runs that of its interrupted attempt: the analysis
+# (Part 5.8 lets its errors be fixed during the sweep), the tests, the operator's scripts (their Python code: a shell
+# script such as scripts/setup_env.sh builds the environment), the Appendix C search record's checker, the pilot
+# owner's tools around the runs (the command line, the budget, the enrichment, the go decision and this scheduler,
+# which envs.onset imports only for the determinism check's DET- run, never for a run the scheduler launches), and
+# Role 3's tools that only the enrichment or an audit imports (the controller quantities and recovery time of Table
+# 2.4, the fixed batch's collection, the recomputation of the plasticity rows).
+RESTART_NEUTRAL_CODE_DIRS = ("analysis/", "scripts/", "tests/", SEARCH_RECORD_DIR + "/")
+RESTART_NEUTRAL_CODE_FILES = ("metrics/collect_fixed_batch.py", "metrics/controller.py", "metrics/recompute.py",
+                              "metrics/recovery.py", "pilot/__main__.py", "pilot/budget.py", "pilot/enrichment.py",
+                              "pilot/go_decision.py", "pilot/scheduler.py")
 # A child killed by one of these signals crashed (Part 5.6 'crash').
 CRASH_SIGNALS = tuple(
     -int(getattr(signal, name)) for name in ("SIGSEGV", "SIGABRT", "SIGBUS", "SIGFPE", "SIGILL")
@@ -374,15 +455,194 @@ def _committed_json(commit: str, rel_path: str, repo_root: Path) -> Any:
         return None
 
 
-def committed_log_entry(commit: str, rel_path: str, entries: str, entry_id: Any,
-                        repo_root: Path = provenance.REPO_ROOT) -> bool:
-    """True if the JSON log committed at ``commit`` holds, in its list ``entries``, an entry whose "id" is
-    ``entry_id`` (a non-empty string): the amendment log (``AMENDMENTS_PATH``, "amendments") or the errata
-    (``ERRATA_PATH``, "errata"). False when the file is not committed, not JSON or not of that form."""
-    log = _committed_json(commit, rel_path, repo_root)
-    listed = log.get(entries) if isinstance(log, Mapping) else None
-    return (isinstance(entry_id, str) and bool(entry_id.strip()) and isinstance(listed, list)
-            and any(isinstance(e, Mapping) and e.get("id") == entry_id for e in listed))
+def _in_history(ancestor: str, commit: str, repo_root: Path) -> bool:
+    """True when ``ancestor`` is ``commit`` or one of its ancestors (``git merge-base --is-ancestor``; read-only);
+    False for a hash that names no commit of the repository."""
+    out = subprocess.run(["git", "merge-base", "--is-ancestor", ancestor, commit], cwd=repo_root, capture_output=True)
+    return out.returncode == 0
+
+
+def _is_sha256(value: Any) -> bool:
+    """True for a 64-character lowercase hexadecimal SHA-256, as analysis.records requires of a code hash."""
+    return isinstance(value, str) and len(value) == 64 and set(value) <= set("0123456789abcdef")
+
+
+def _is_str_list(value: Any) -> bool:
+    """True for a list of strings, as analysis.records requires of an entry's lists."""
+    return isinstance(value, list) and all(isinstance(v, str) for v in value)
+
+
+# analysis.records' patterns of an entry's date and commit (\Z, not $: "$" also matches before a trailing newline)
+_DATE = re.compile(r"^\d{4}-\d{2}-\d{2}\Z")
+_SHA1 = re.compile(r"^[0-9a-f]{40}\Z")
+
+
+def _log_problem(log: Any, list_key: str, fields: Sequence[str], *, unrecorded_commit: bool = False) -> str:
+    """'' when analysis.records reads the log ``log`` (its ``_entries``), else the first problem it refuses it for:
+    an object with the list ``list_key`` and a "fields" object documenting every field of ``fields``; every entry an
+    object holding each of them and no field "fields" leaves undocumented; a string id, unique in the log; a date
+    YYYY-MM-DD that is a calendar date; a 40-hex commit (or null, "not yet recorded", when ``unrecorded_commit``)."""
+    if not isinstance(log, Mapping) or not isinstance(log.get(list_key), list):
+        return f"it needs a list {list_key!r}"
+    documented = log.get("fields")
+    if not isinstance(documented, Mapping) or not documented or set(fields) - set(documented):
+        return f"'fields' documents each field by name (an object naming at least {list(fields)})"
+    ids = set()
+    for entry in log[list_key]:
+        if not isinstance(entry, Mapping):
+            return "every entry is an object"
+        missing = [f for f in fields if f not in entry]
+        unknown = sorted(set(entry) - set(documented))
+        if missing or unknown:
+            return f"entry {entry.get('id')!r} misses {missing} or has undocumented fields {unknown}"
+        unrecorded = unrecorded_commit and entry["commit"] is None
+        for name in ("id", "date") if unrecorded else ("id", "date", "commit"):
+            if not isinstance(entry[name], str):
+                return f"entry {entry.get('id')!r}: {name} must be a string, got {type(entry[name]).__name__}"
+        if entry["id"] in ids:
+            return f"id {entry['id']!r} twice"
+        ids.add(entry["id"])
+        if not _DATE.match(entry["date"]):
+            return f"{entry['id']}: date must be YYYY-MM-DD"
+        try:
+            datetime.date.fromisoformat(entry["date"])
+        except ValueError:
+            return f"{entry['id']}: date {entry['date']!r} is not a calendar date"
+        if not unrecorded and not _SHA1.match(entry["commit"]):
+            return (f"{entry['id']}: commit must be a 40-hex commit hash"
+                    + (" or null (not yet recorded)" if unrecorded_commit else ""))
+    return ""
+
+
+def _errata_log_problem(log: Any) -> str:
+    """'' when analysis.records.load_errata accepts the errata log ``log``, else the first problem it refuses it for:
+    ``_log_problem``, then each entry's table_9_1_row and description strings, its files a list of strings and its two
+    code hashes SHA-256 values."""
+    problem = _log_problem(log, "errata", ERRATUM_FIELDS)
+    if problem:
+        return problem
+    for entry in log["errata"]:
+        for name in ("table_9_1_row", "description"):
+            if not isinstance(entry[name], str):
+                return f"entry {entry['id']!r}: {name} must be a string, got {type(entry[name]).__name__}"
+        if not _is_str_list(entry["files"]):
+            return f"{entry['id']}: files must be a list of strings"
+        for name in ("code_hash_before", "code_hash_after"):
+            if not _is_sha256(entry[name]):
+                return f"{entry['id']}: {name} must be a SHA-256"
+    return ""
+
+
+def _amendments_log_problem(log: Any) -> str:
+    """'' when analysis.records.load_amendments accepts the amendment log ``log``, else the first problem it refuses it
+    for: ``_log_problem`` (a commit may be null while not yet recorded), then each entry's boolean data_seen, its
+    table_9_1_row, change, reason and approved_by strings, its keys and affects lists of strings, its keys PENDING
+    keys (configs/registered.py) and its analysis_code_hash, when present, a SHA-256."""
+    problem = _log_problem(log, "amendments", AMENDMENT_FIELDS, unrecorded_commit=True)
+    if problem:
+        return problem
+    for entry in log["amendments"]:
+        if not isinstance(entry["data_seen"], bool):
+            return f"{entry['id']}: data_seen must be true or false"
+        for name in ("table_9_1_row", "change", "reason", "approved_by"):
+            if not isinstance(entry[name], str):
+                return f"entry {entry['id']!r}: {name} must be a string, got {type(entry[name]).__name__}"
+        for name in ("keys", "affects"):
+            if not _is_str_list(entry[name]):
+                return f"{entry['id']}: {name} must be a list of strings"
+        unknown = [k for k in entry["keys"] if k not in R.PENDING]
+        if unknown:
+            return f"{entry['id']}: keys {unknown} are not PENDING keys"
+        code_hash = entry.get("analysis_code_hash")
+        if code_hash is not None and not _is_sha256(code_hash):
+            return f"{entry['id']}: analysis_code_hash must be a SHA-256"
+    return ""
+
+
+def erratum_problem(commit: str, erratum: Any, repo_root: Path = provenance.REPO_ROOT) -> str:
+    """'' when the errata log committed at ``commit`` (HEAD, for `replace --defect-fixed`) records the erratum
+    ``erratum``, else why not (a phrase that completes: --defect-fixed 'E1' ...).
+
+    Q-exclusion-breaker (Table 9.1): a defect in the code or environment is corrected by a commit recorded as an
+    erratum (Part 5.8, analysis/ERRATA.json, Table 9.1), and once an arm's same-cause exclusions reach its seed target
+    only a fixed defect resumes it. The scheduler reads the erratum: one entry of ``ERRATA_PATH`` whose id is
+    ``erratum`` (a non-empty string), holding every field of ``ERRATUM_FIELDS``, whose commit (the fix) is the full
+    hash of a commit in ``commit``'s history, whose files is a list of strings and whose two code hashes are SHA-256
+    values, in a log analysis.records.load_errata accepts (``_errata_log_problem``: its documented fields, and every
+    entry's fields, types, unique id, calendar date and commit hash). load_errata refuses the whole log for any of
+    these, and with it every `python -m analysis` run, so such a log resumes no arm. No Role 4 code runs in the
+    scheduler, so its checks are repeated here (tests/test_scheduler.py compares the two on the same logs).
+    """
+    log = _committed_json(commit, ERRATA_PATH, repo_root)
+    listed = log.get("errata") if isinstance(log, Mapping) else None
+    found = ([e for e in listed if isinstance(e, Mapping) and e.get("id") == erratum]
+             if isinstance(erratum, str) and erratum.strip() and isinstance(listed, list) else [])
+    if not found:
+        return f"names no entry of {ERRATA_PATH} committed at HEAD ({commit})"
+    if len(found) > 1:
+        return f"has {len(found)} entries in {ERRATA_PATH} (an id names one entry)"
+    entry = found[0]
+    missing = [name for name in ERRATUM_FIELDS if name not in entry]
+    if missing:
+        return (f"has an entry in {ERRATA_PATH} without the fields {', '.join(missing)} (the log's fields; "
+                "analysis.records.load_errata)")
+    fix = entry["commit"]
+    if not provenance.is_full_commit_hash(fix) or not _in_history(fix, commit, repo_root):
+        return (f"has the commit {fix!r} in {ERRATA_PATH}, which is not a commit of HEAD's history "
+                "(the commit of the fix)")
+    files = entry["files"]
+    if not isinstance(files, list) or not all(isinstance(f, str) for f in files):
+        return f"has the files {files!r} in {ERRATA_PATH}, not a list of the repository-relative files the fix changed"
+    for name in ("code_hash_before", "code_hash_after"):
+        if not _is_sha256(entry[name]):
+            return (f"has an entry in {ERRATA_PATH} whose {name} is not a SHA-256 (records.code_hash(); the two are "
+                    "equal when the fix changes none of the files that hash covers)")
+    refused = _errata_log_problem(log)
+    if refused:
+        return (f"is in an {ERRATA_PATH} that analysis.records.load_errata refuses, and with it every `python -m "
+                f"analysis` run ({refused})")
+    return ""
+
+
+def ratified_amendment_problem(commit: str, amendment: Any, repo_root: Path = provenance.REPO_ROOT) -> str:
+    """'' when the amendment log committed at ``commit`` records the amendment ``amendment`` as ratified, else why not
+    (a phrase that completes: its narrowing amendment 'A2' ...).
+
+    Q-search-before-pilot (Table 9.1): the amendment that narrows Study B's claims must be ratified and committed, a
+    Table 9.1 row with an analysis/AMENDMENTS.json entry, before those runs start. The scheduler reads the row's mark
+    in the log: one entry of ``AMENDMENTS_PATH`` whose id is ``amendment`` (a non-empty string), holding every field
+    of ``AMENDMENT_FIELDS``, whose commit is the full hash of a commit in ``commit``'s history, in a log
+    analysis.records.load_amendments accepts (``_amendments_log_problem``), which otherwise refuses it, and with it
+    every `python -m analysis` run. That field is null while the amendment is not yet recorded (the log's own
+    definition: Role 4 enters the hash after the group's ratification), so an entry written before the ratification
+    holds the runs. No Role 4 code runs in the scheduler, so load_amendments' checks are repeated here
+    (tests/test_scheduler.py compares the two on the same logs).
+    """
+    log = _committed_json(commit, AMENDMENTS_PATH, repo_root)
+    listed = log.get("amendments") if isinstance(log, Mapping) else None
+    found = ([e for e in listed if isinstance(e, Mapping) and e.get("id") == amendment]
+             if isinstance(amendment, str) and amendment.strip() and isinstance(listed, list) else [])
+    if not found:
+        return f"is not committed in {AMENDMENTS_PATH}"
+    if len(found) > 1:
+        return f"has {len(found)} entries in {AMENDMENTS_PATH} (an id names one entry)"
+    entry = found[0]
+    missing = [name for name in AMENDMENT_FIELDS if name not in entry]
+    if missing:
+        return (f"has an entry in {AMENDMENTS_PATH} without the fields {', '.join(missing)} (the log's fields; "
+                "analysis.records.load_amendments)")
+    recorded = entry["commit"]
+    if recorded is None:
+        return (f"is not yet ratified and recorded: its entry in {AMENDMENTS_PATH} has commit null (Role 4 enters the "
+                "hash of the commit that records the group's ratification)")
+    if not provenance.is_full_commit_hash(recorded) or not _in_history(recorded, commit, repo_root):
+        return (f"has the commit {recorded!r} in {AMENDMENTS_PATH}, which is not a commit of HEAD's history (the "
+                "commit that records the group's ratification)")
+    refused = _amendments_log_problem(log)
+    if refused:
+        return (f"is in an {AMENDMENTS_PATH} that analysis.records.load_amendments refuses, and with it every `python "
+                f"-m analysis` run ({refused})")
+    return ""
 
 
 def determinism_spec(plugin: str, total_steps: int) -> RunSpec:
@@ -596,8 +856,8 @@ def _note_loaded_sources(package: str) -> None:
 
 
 def _import_search_module() -> Any:
-    """``studyb.search`` (Role 5); ImportError when it cannot be imported (missing from the checkout, or broken).
-    A separate function for tests.
+    """``studyb.search`` (Role 5); ImportError when it is missing from the checkout, and whatever a broken module
+    raises otherwise (``search_record_status`` catches any exception). A separate function for tests.
 
     The sources of the modules it loaded are noted right after the import (``_LOADED_SOURCES``),
     whether it succeeded or failed: a failed import leaves the submodules it had loaded before the
@@ -612,6 +872,36 @@ def _import_search_module() -> Any:
         _note_loaded_sources(SEARCH_MODULE.split(".")[0])
 
 
+def _loaded_sources(package: str, repo_root: Path) -> list[tuple[str, str | None]]:
+    """(repository-relative path, sha256 of its source as this process loaded it, or None) of every loaded module of
+    ``package`` inside the repository (``_LOADED_SOURCES``). A module first seen now (for example one the checker
+    imported lazily) is noted as it is on disk now."""
+    _note_loaded_sources(package)
+    repo = Path(os.path.abspath(repo_root))
+    found = []
+    for module in _package_modules(package):
+        if module not in _LOADED_SOURCES:
+            continue  # no file: nothing on disk to compare
+        file, loaded = _LOADED_SOURCES[module]
+        try:
+            rel = Path(file).relative_to(repo).as_posix()
+        except ValueError:
+            continue  # not this repository's code
+        found.append((rel, loaded))
+    return found
+
+
+def _uncommitted_sources(sources: Iterable[tuple[str, str | None]], commit: str, repo_root: Path) -> list[str]:
+    """The paths of ``sources`` (``_loaded_sources``: path and sha256 as loaded) whose loaded source ``commit`` does
+    not hold, sorted."""
+    problems = []
+    for rel, loaded in sources:
+        committed = provenance.file_committed_at(commit, rel, repo_root)
+        if committed is None or loaded is None or hashlib.sha256(committed).hexdigest() != loaded:
+            problems.append(rel)
+    return sorted(set(problems))
+
+
 def _uncommitted_modules(package: str, commit: str, repo_root: Path) -> list[str]:
     """Loaded modules of ``package`` inside the repository whose loaded source ``commit`` does not hold.
 
@@ -621,21 +911,7 @@ def _uncommitted_modules(package: str, commit: str, repo_root: Path) -> list[str
     the old one. A module first seen now (for example one the checker imported lazily) is noted as
     it is on disk now.
     """
-    _note_loaded_sources(package)
-    repo = Path(os.path.abspath(repo_root))
-    problems = []
-    for module in _package_modules(package):
-        if module not in _LOADED_SOURCES:
-            continue  # no file: nothing on disk to compare
-        file, loaded = _LOADED_SOURCES[module]
-        try:
-            rel = Path(file).relative_to(repo).as_posix()
-        except ValueError:
-            continue  # not this repository's code
-        committed = provenance.file_committed_at(commit, rel, repo_root)
-        if committed is None or loaded is None or hashlib.sha256(committed).hexdigest() != loaded:
-            problems.append(rel)
-    return sorted(set(problems))
+    return _uncommitted_sources(_loaded_sources(package, repo_root), commit, repo_root)
 
 
 def search_record_status(commit: str, repo_root: Path = provenance.REPO_ROOT) -> tuple[bool, str]:
@@ -644,13 +920,15 @@ def search_record_status(commit: str, repo_root: Path = provenance.REPO_ROOT) ->
     Part 7.2: "its record is committed to the repository before Study B's first run"; "If it finds
     such a paper, Study B is withdrawn by amendment". Released only when ``check_record`` (Role 5)
     finds the record committed at ``commit`` complete and its outcome is not "included"; a "partial"
-    outcome only when ``commit`` also holds its narrowing amendment in the amendment log (Table C.1
-    "Decision": "by amendment, recorded before the first run"; answered in Table 9.1,
-    Q-search-before-pilot): an entry of ``AMENDMENTS_PATH`` whose id is the decision's amendment
-    (``SearchStatus.amendment``; a status without one holds). Missing while ``studyb.search`` cannot
-    be imported (missing from the checkout, or broken: a gate never crashes the scheduler), while that
-    code is not committed as this process loaded it (``_uncommitted_modules``), or when ``check_record``
-    fails.
+    outcome only when ``commit`` also records its narrowing amendment as ratified in the amendment log
+    (Table C.1 "Decision": "by amendment, recorded before the first run"; answered in Table 9.1,
+    Q-search-before-pilot: ratified and committed before those runs start): the entry of
+    ``AMENDMENTS_PATH`` whose id is the decision's amendment (``SearchStatus.amendment``; a status
+    without one holds), with its commit recorded, in a log analysis.records.load_amendments accepts
+    (``ratified_amendment_problem``). Missing while
+    ``studyb.search`` cannot be imported (missing from the checkout, or broken: a gate never crashes the
+    scheduler), while that code is not committed as this process loaded it (``_uncommitted_modules``),
+    or when ``check_record`` fails.
     """
     try:
         check_record = _import_search_module().check_record
@@ -677,11 +955,13 @@ def search_record_status(commit: str, repo_root: Path = provenance.REPO_ROOT) ->
                        "its runs wait for the group's amendment")
     if outcome == SEARCH_NARROWING_OUTCOME:
         amendment = getattr(status, "amendment", None)
-        if not committed_log_entry(commit, AMENDMENTS_PATH, "amendments", amendment, repo_root):
-            return False, (f"the search outcome is 'partial': its narrowing amendment {amendment!r} is not "
-                           f"committed in {AMENDMENTS_PATH} (Table C.1 'Decision': recorded before the first run)")
+        problem = ratified_amendment_problem(commit, amendment, repo_root)
+        if problem:
+            return False, (f"the search outcome is 'partial': its narrowing amendment {amendment!r} {problem} (Table "
+                           "C.1 'Decision': recorded before the first run; Q-search-before-pilot: ratified and "
+                           "committed before those runs start)")
         return True, (f"the search record committed at HEAD is complete (outcome 'partial'; its narrowing amendment "
-                      f"{amendment!r} is committed in {AMENDMENTS_PATH})")
+                      f"{amendment!r} is ratified and recorded in {AMENDMENTS_PATH})")
     return True, f"the search record committed at HEAD is complete (outcome {outcome!r})"
 
 
@@ -741,11 +1021,29 @@ def registered_root(data_root: Path, roots: tuple[str, ...] | None = None) -> st
     return None
 
 
+def restart_neutral_path(path: str) -> bool:
+    """True for a repository file no run reads, so that a restart runs at a HEAD that changed it (the comment above
+    RESTART_NEUTRAL_DIRS): a result file (``provenance.is_output_path``), a Python file of the code no run imports
+    (under RESTART_NEUTRAL_CODE_DIRS, or one of RESTART_NEUTRAL_CODE_FILES), and any other file that is a Markdown
+    file, lies under RESTART_NEUTRAL_DIRS or the search record (SEARCH_RECORD_DIR), or is a record of
+    RESTART_NEUTRAL_FILES. Any other Python file is never neutral, wherever it lies, nor is any file not named here
+    (fail closed)."""
+    if ".." in path.split("/"):  # git never reports one; a path that climbs out is never neutral
+        return False
+    if provenance.is_output_path(path):
+        return True
+    if path.endswith(".py"):
+        return path.startswith(RESTART_NEUTRAL_CODE_DIRS) or path in RESTART_NEUTRAL_CODE_FILES
+    return (path.endswith(".md") or path.startswith(RESTART_NEUTRAL_DIRS) or path in RESTART_NEUTRAL_FILES
+            or path.startswith(SEARCH_RECORD_DIR + "/"))
+
+
 @dataclass
 class SchedulerConfig:
     """Settings of one data root's scheduler (smoke mode when ``allow_dirty`` or ``allow_pending``)."""
 
-    data_root: Path = field(default_factory=lambda: Path(os.environ.get("WSCL_DATA_ROOT", "/data")))
+    # $WSCL_DATA_ROOT or /data, as pilot/__main__.py's DEFAULT_DATA_ROOT: set but empty counts as unset
+    data_root: Path = field(default_factory=lambda: Path(os.environ.get("WSCL_DATA_ROOT") or "/data"))
     max_concurrent: int = 1
     poll_seconds: float = 30.0
     # None: the policy stored for the data root, else ``Scheduler._default_policy`` ('restart' on a registered root
@@ -787,25 +1085,31 @@ class SchedulerConfig:
 
     @property
     def smoke(self) -> bool:
+        """True with ``allow_dirty`` or ``allow_pending``: a smoke command, refused on and inside /data."""
         return self.allow_dirty or self.allow_pending
 
     @property
     def mode(self) -> str:
+        """'smoke' or 'registered': the mode this command fixes on its data root, or must find stored there."""
         return "smoke" if self.smoke else "registered"
 
     @property
     def runs_root(self) -> Path:
+        """``<data_root>/checkpoints``: the run directories (on /data, the ledger schema's CHECKPOINT_ROOT)."""
         return self.data_root / "checkpoints"
 
     @property
     def state_dir(self) -> Path:
+        """``<data_root>/scheduler``: the state file, the lock, the logs, archived attempts, earlier evaluations."""
         return self.data_root / "scheduler"
 
     @property
     def state_path(self) -> Path:
+        """``<data_root>/scheduler/state.sqlite``: the runs, the events and the data root's settings."""
         return self.state_dir / "state.sqlite"
 
     def run_dir(self, run_id: str) -> Path:
+        """``<data_root>/checkpoints/<run_id>``: the run's directory."""
         return self.runs_root / run_id
 
 
@@ -838,6 +1142,8 @@ class Scheduler:
         self._refused: set[str] = set()
         self._launch_failed: set[str] = set()
         self._notified: set[tuple[str, str]] = set()
+        # {run_id: the detail of the last ledger_waiting event this process logged} (``_ledger_code_problem``)
+        self._ledger_waiting: dict[str, str] = {}
         self._head: str | None = None
         self._clean: bool | None = None
         # The commit this process loaded its code from (HEAD at its first pass): a replacement computed later by
@@ -851,6 +1157,9 @@ class Scheduler:
         # (allow_dirty, allow_pending) under which the waiting reasons are judged, when not the command's own:
         # `schedule status` judges a data root's runs as the scheduler that runs them does (_status_flags).
         self._judge: tuple[bool, bool] | None = None
+        # The id of the scheduler_start event of this process's `schedule run` (None in any other command): such a
+        # process records the record checker's sources as it loaded them (``_search_status``).
+        self._serving: int | None = None
 
     @property
     def _allow_dirty(self) -> bool:
@@ -875,6 +1184,7 @@ class Scheduler:
 
     @property
     def paths(self) -> LedgerPaths:
+        """The ledgers this scheduler writes (``SchedulerConfig.ledger_paths``, always set by its ``__post_init__``)."""
         assert self.cfg.ledger_paths is not None
         return self.cfg.ledger_paths
 
@@ -966,8 +1276,9 @@ class Scheduler:
     def fix_mode(self, *, ledgers: bool = True) -> None:
         """Fix this data root's mode and ledger location now, or refuse (``SchedulerError``) if they differ.
 
-        ``run``, ``resolve`` and ``set-policy`` do this themselves; a caller that queues runs of one
-        mode (``scripts/smoke_run.py``) calls it first, so runs of the wrong mode are never queued.
+        ``run`` and ``set-policy`` do this themselves, and ``resolve`` fixes the mode (the ledger location
+        only for ``retry-ledger``, its one decision that writes ledger records); a caller that queues runs
+        of one mode (``scripts/smoke_run.py``) calls it first, so runs of the wrong mode are never queued.
         ``ledgers=False`` fixes and checks the mode only (``schedule add`` takes no ``--ledger-dir``).
         """
         self._fix_mode(ledgers=ledgers)
@@ -1033,8 +1344,10 @@ class Scheduler:
         return True
 
     def record_queued(self, what: str, commit: str | None) -> None:
-        """Log the commit whose code computed the runs a command queued (``schedule add``, ``add-surplus``,
-        ``add-continuations``; the command line refuses them from an uncommitted tree)."""
+        """Log the commit whose code computed the runs a command queued: ``schedule add``, ``add-surplus`` and
+        ``add-continuations``, and the queueing decisions of ``schedule resolve`` (``replace``, ``add-auxiliary``,
+        ``requeue``). The command line refuses a registered command from an uncommitted tree; a smoke ``resolve``
+        (``--allow-dirty``) logs the commit as unchecked ("<hash> (smoke: uncommitted code allowed)")."""
         self._event(None, "queued", f"{what} (code at commit {commit})")
 
     def add(self, specs: Iterable[RunSpec], *, cuts: int | None = None) -> int:
@@ -1130,7 +1443,7 @@ class Scheduler:
             stored = self.setting("surplus_extra")
             if stored is not None and int(stored) != extra:
                 raise SchedulerError(
-                    f"the surplus is fixed at {stored} seeds per arm on this data root "
+                    f"the surplus is fixed at {_count(int(stored), 'seed')} per arm on this data root "
                     "(Part 5.5: the same count for every arm in the set)"
                 )
             bases: dict[str, RunSpec] = {}
@@ -1156,7 +1469,7 @@ class Scheduler:
                             self._insert_sql(cont, surplus=True)
             if stored is None:
                 self.db.execute("INSERT INTO settings (key, value) VALUES ('surplus_extra', ?)", (str(extra),))
-                self._event_sql(None, "surplus", f"{extra} seeds per primary-comparison arm (Part 5.5)")
+                self._event_sql(None, "surplus", f"{_count(extra, 'seed')} per primary-comparison arm (Part 5.5)")
         return added
 
     def plan_continuations(self, ledger_path: Path,
@@ -1168,10 +1481,14 @@ class Scheduler:
         Candidates are the ledger's completed Study A rows. Part 4.1 rule 6: "An arm that cannot be
         matched is reported with its cost and left out of the battery", so only a row with
         ``matched is True`` is continued (pilot/manifest.py); the others are skipped with the reason (None:
-        the arm waits for ``enrich match``). A row whose run is not queued on this data root, whose
-        run directory records another commit than the row (a ledger of another data root), or whose
-        ``gap_<condition>`` the ledger already holds (its continuation ran and was read) is skipped
-        too. Each spec is ``manifest.battery_continuation(parent, row, condition)``, cut like every
+        ``enrich match`` has not flagged the arm, which it does once the arm is complete, and never for an arm
+        that did not complete its seeds nor for an arm of a task whose reference arm did not, Table 9.1,
+        Q-exclusion-breaker; ``pilot.enrichment.stopped_arms``). An auxiliary row (``manifest.AUXILIARY_NOTE``;
+        Table 9.1, Q-warm-start) is skipped as such: it is not a seed of its arm, so ``enrich match`` never flags it
+        (``pilot.enrichment.arm_readiness``) and it is never continued. A row whose run is not queued on
+        this data root, whose run directory records another commit than the row (a ledger of another data
+        root), or whose ``gap_<condition>`` the ledger already holds (its continuation ran and was read) is
+        skipped too. Each spec is ``manifest.battery_continuation(parent, row, condition)``, cut like every
         other run of this data root. Refuses the pilot ledger (Part 3.6: "The pilot's runs are not
         reused").
         """
@@ -1192,8 +1509,14 @@ class Scheduler:
         for row in load_ledger_as_rows(ledger_path):
             if row.study != "A" or not row.completed:
                 continue  # not a battery parent: Study B, or an exclusion
+            if manifest.is_auxiliary_row({"notes": row.notes}):
+                skipped.append((row.run_id, f"an {manifest.AUXILIARY_NOTE}; `enrich match` never flags it, so it is "
+                                            "never continued"))
+                continue
             if row.matched is not True:
-                why = ("its arm is not matched yet (`enrich match`)" if row.matched is None
+                why = ("its arm has no matched flag: `enrich match` flags an arm once it is complete, and never flags "
+                       "an arm that did not complete its seeds, nor an arm of a task whose reference arm did not "
+                       "(Q-exclusion-breaker)" if row.matched is None
                        else "its arm is unmatched: left out of the battery (Part 4.1 rule 6)")
                 skipped.append((row.run_id, why))
                 continue
@@ -1336,29 +1659,61 @@ class Scheduler:
             self._main_unfinished = (not_queued, unfinished)
         return self._main_unfinished
 
+    def _search_status(self, head: str) -> tuple[bool, str]:
+        """``search_record_status`` at ``head``. In a running scheduler (``run``) the record checker's sources as this
+        process loaded them (``_loaded_sources``) are recorded on the data root (SEARCH_CHECKER_KEY) too: `schedule
+        status` runs in another process, which loads the checker HEAD holds, and judges the gate with them
+        (``_serving_checker_problem``). Called outside any write transaction, as ``_event``."""
+        status = search_record_status(head, self.cfg.repo_root)
+        if self._serving is not None:
+            sources = _loaded_sources(SEARCH_MODULE.split(".")[0], self.cfg.repo_root)
+            with self.db:
+                self.db.execute("INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)",
+                                (SEARCH_CHECKER_KEY, json.dumps({"scheduler": self._serving, "sources": sources})))
+        return status
+
+    def _serving_checker_problem(self, head: str) -> str:
+        """Why the latest scheduler process (``_last_scheduler_start``) holds the Study B runs at ``head`` whatever
+        checker this process loads: the record checker as it loaded it, recorded by ``_search_status``, is not
+        committed at ``head`` (the reason, as ``search_record_status`` gives it to that process); '' when it is, or
+        when that process recorded no checker (it has judged no Study B run yet: it loads the checker when it first
+        does)."""
+        try:
+            recorded = json.loads(self.setting(SEARCH_CHECKER_KEY) or "null")
+            if recorded["scheduler"] != self._last_scheduler_start():
+                return ""
+            sources = [(str(rel), loaded) for rel, loaded in recorded["sources"]]
+        except (ValueError, TypeError, KeyError):
+            return ""
+        stale = _uncommitted_sources(sources, head, self.cfg.repo_root)
+        return (f"the record's checker the running scheduler loaded is not committed as loaded: {', '.join(stale[:3])} "
+                "(commit it; if HEAD changed it after the scheduler loaded it, restart the scheduler)") if stale else ""
+
     def launch_gates(self, spec: RunSpec) -> list[tuple[str, str]]:
         """The launch gates (LAUNCH_GATES) that hold ``spec`` now, as (gate, reason), in LAUNCH_GATES order.
 
         Registered mode only: a smoke scheduler, and ``schedule status`` of a smoke data root, find
-        none. Each is read from the content committed at HEAD, never from the working tree (module
-        docstring, "registered preconditions"). Serves the scheduler's launch decision and ``schedule
-        status``.
+        none. search_record_missing, determinism_missing and analysis_missing are read from the content
+        committed at HEAD, never from the working tree, and main_sweep_unfinished from this data root's
+        queue at every pass (module docstring, "registered preconditions"). Serves the scheduler's launch
+        decision and ``schedule status``.
         """
         if self._smoke:
             return []
         repo = self.cfg.repo_root
         held: list[tuple[str, str]] = []
         if spec.study == "B":
-            released, reason = self._head_fact("search", lambda head: search_record_status(head, repo))
+            released, reason = self._head_fact("search", self._search_status)
             if not released:
                 held.append(("search_record_missing", reason))
         if spec.group == "study_b" and not spec.pilot:
             not_queued, unfinished = self._main_sweep_unfinished()
             if not_queued or unfinished:
-                parts = [f"{len(not_queued)} main-sweep runs are not queued on this data root yet "
-                         f"(e.g. {not_queued[0]}; `schedule add --design main`)" if not_queued else "",
-                         f"{len(unfinished)} main-sweep runs have not finished training (e.g. {unfinished[0]})"
-                         if unfinished else ""]
+                parts = [f"{_count(len(not_queued), 'main-sweep run')} {_verb(len(not_queued), 'is', 'are')} not "
+                         f"queued on this data root yet (e.g. {not_queued[0]}; `schedule add --design main`)"
+                         if not_queued else "",
+                         f"{_count(len(unfinished), 'main-sweep run')} {_verb(len(unfinished), 'has', 'have')} not "
+                         f"finished training (e.g. {unfinished[0]})" if unfinished else ""]
                 held.append(("main_sweep_unfinished",
                              f"{'; '.join(p for p in parts if p)}; Part 3.3: \"Study B's runs are scheduled "
                              "after Study A's main sweep\" (Table 9.1, Q-studyb-order)"))
@@ -1402,26 +1757,52 @@ class Scheduler:
         deps = self._dependencies_state(spec)
         if deps != "ready":
             return f"dependency_{deps}"
+        if self._output_in(row["run_id"]):  # what an earlier start left (a launcher's discard asks for its removal)
+            return "run_dir_holds_output"
         if not self._allow_dirty and not self._clean:
             return "dirty_worktree"
         if spec.pilot and self.cfg.require_allocation_for_pilot and not self._smoke and not self._allocation_at_head():
             return "allocation_missing"
-        if (int(row["attempt"]) > 1 and row["launch_commit"] and row["launch_commit"] != self._head
-                and not self._allow_dirty and self._restart_code_changes(row["launch_commit"])):
+        if self._restart_mismatch(row):
             return "restart_commit_mismatch"
         gates = self.launch_gates(spec)
         return gates[0][0] if gates else None
 
+    def _restart_mismatch(self, row: sqlite3.Row) -> list[str]:
+        """The files a run may read that HEAD changed since the interrupted attempt of the restarted run ``row``
+        (``_restart_code_changes``): its restart waits while there is one (restart_commit_mismatch), the one case in
+        which an interrupted run waits for the group (Table 9.1, Q-interrupted-run, Since the decision). Empty for a
+        first attempt, a restart on HEAD's own commit, and on a smoke root (allow_dirty), which runs at HEAD."""
+        if int(row["attempt"]) > 1 and row["launch_commit"] and row["launch_commit"] != self._head \
+                and not self._allow_dirty:
+            return self._restart_code_changes(row["launch_commit"])
+        return []
+
+    def _output_in(self, run_id: str) -> list[str]:
+        """The names in the run's directory other than its spec file, sorted (none when it does not exist): output, a
+        claim included, which a run is never launched into (``run_dir_holds_output``); a directory that cannot be
+        listed counts as output too. pilot/launch.py's discard of a refused attempt names in the train log what it
+        could not remove, for the operator to remove by hand."""
+        try:
+            return sorted(p.name for p in self.cfg.run_dir(run_id).iterdir() if p.name != SPEC_FILE)
+        except FileNotFoundError:
+            return []
+        except OSError as exc:  # not a directory, or not readable: never launched into either
+            return [f"unreadable: {exc.strerror or exc}"]
+
     def _restart_code_changes(self, launch_commit: str) -> list[str]:
-        """Files other than results that differ between a restarted run's commit and HEAD (empty: the restart may
-        run at HEAD). A commit of results only (a ledger, a determinism report: ``provenance.is_output_path``)
-        leaves the code and configuration the interrupted attempt ran on, so it never holds the restart; any
-        other change does, and so does a commit git cannot compare (named as such)."""
+        """Files a run may read that differ between a restarted run's commit and HEAD (empty: the restart may run at
+        HEAD). A commit of files no run reads only (``restart_neutral_path``: result files such as a ledger or a
+        determinism report, documentation, the group's records, Python code no run imports such as the analysis or a
+        test) leaves the code and configuration the interrupted attempt ran on, so it never holds the restart; any
+        other change does (code a run imports, configuration, data, the environment, a shell script under scripts/
+        included: the run waits, restart_commit_mismatch), and so does a commit git cannot compare (named as such)."""
         def compute(head: str) -> list[str]:
             try:
-                return provenance.non_output_changes_between(launch_commit, head, self.cfg.repo_root)
+                changed = provenance.non_output_changes_between(launch_commit, head, self.cfg.repo_root)
             except subprocess.CalledProcessError:
                 return [f"(git cannot compare {launch_commit} with {head})"]
+            return [p for p in changed if not restart_neutral_path(p)]
 
         return self._head_fact(f"restart_code_changes:{launch_commit}", compute)
 
@@ -1474,12 +1855,7 @@ class Scheduler:
             return False
         blocker = self._launch_blocker(row)
         if blocker == "dependency_blocked":
-            with self._write_txn():  # an operator command may have settled the run since it was read
-                if self._changed_since(row):
-                    return False
-                self._set_sql(run_id, status="blocked")
-                self._event_sql(run_id, "blocked",
-                                f"{blocker} for {', '.join(spec.depends_on)}; see `schedule status` for the action")
+            self._block(row, spec)
             return False
         if blocker is not None:
             detail = self._blocker_detail(blocker, row, spec)
@@ -1491,31 +1867,69 @@ class Scheduler:
         # Committed before the process exists: a crash here can never launch it twice. The row is read again
         # under the write lock (operator commands serialise with the scheduler): a run requeued, superseded or
         # otherwise changed since this pass read it, while its blockers were checked, is left for the next pass,
-        # and spec.json is written from the spec checked, which is the one stored.
+        # and spec.json is written from the spec checked, which is the one stored. Its directory is checked again
+        # too: output that appeared since (a claim) holds the run, as _launch_blocker does, and never stops the
+        # scheduler. So does a live launcher of the run that the state does not record (one whose claim and output
+        # were removed by hand, or one started by hand that has not claimed the directory yet), looked for here, right
+        # before a launch, not by _launch_blocker, which every pass and `schedule status` ask of each pending run; its
+        # event is logged once per scheduler process and launcher, as _event_once logs a launch blocker.
         with self._write_txn():
             if self._changed_since(row):
                 return False
-            if run_dir.exists() and any(p.name != SPEC_FILE for p in run_dir.iterdir()):
-                raise SchedulerError(f"{run_dir} already holds output; refusing to launch {run_id} again")
+            if self._output_in(run_id):
+                self._event_sql(run_id, "run_dir_holds_output",
+                                self._blocker_detail("run_dir_holds_output", row, spec) or "")
+                return False
+            if (live := self._find_process(run_id)) is not None:
+                if (run_id, f"run_dir_holds_output:{live}") not in self._notified:
+                    self._notified.add((run_id, f"run_dir_holds_output:{live}"))
+                    self._event_sql(run_id, "run_dir_holds_output", self._run_dir_detail(run_id, live))
+                return False
             run_dir.mkdir(parents=True, exist_ok=True)
             (run_dir / SPEC_FILE).write_text(spec.to_json(), encoding="utf-8")
-            # Attempt 1 records the commit it starts on now (an earlier start that never trained, e.g. a
-            # plug-in not yet committed, does not count); a restart keeps the commit restart() recorded, unless
-            # that commit differs from HEAD in result files only (``_restart_code_changes``): it then runs at HEAD.
-            # A smoke root (allow_dirty) runs at HEAD whatever the commit recorded, so it records HEAD.
+            # Every attempt records the commit it starts on, HEAD. A start that never trains (e.g. a plug-in not yet
+            # committed, a refusal of the launcher) does not count: _finish_training sets the run back to pending, a
+            # restart with the commit restart() queued it on (``_queued_commit``). A restart runs at HEAD because
+            # _launch_blocker has ensured that HEAD is the commit restart() recorded, or differs from it only in files
+            # no run reads (``_restart_code_changes``, ``restart_neutral_path``: the same code and configuration;
+            # ``moved``, named in the event); a smoke root (allow_dirty) runs at HEAD whatever the commit recorded.
             moved = (attempt > 1 and row["launch_commit"] and row["launch_commit"] != self._head
                      and not self._allow_dirty)
-            commit = (self._head if attempt == 1 or moved or self._allow_dirty
-                      else (row["launch_commit"] or self._head))
             self._set_sql(run_id, status="training", pid=None, host=self._host, stage_started=self._now(),
-                          launch_commit=commit)
+                          launch_commit=self._head)
             self._event_sql(run_id, "train_starting", f"attempt={attempt} commit={self._head}" + (
-                f"; the interrupted attempt ran on {row['launch_commit']}, which differs from HEAD in result files "
-                "only (provenance.is_output_path): the same code and configuration" if moved else ""))
+                f"; the interrupted attempt ran on {row['launch_commit']}, which differs from HEAD only in files no "
+                "run reads (result files, documentation, records, code no run imports: restart_neutral_path): the same "
+                "code and configuration" if moved else ""))
         proc = self._spawn(run_id, "train", attempt)
         self._set(run_id, pid=proc.pid)
         self._event(run_id, "train_started", f"pid={proc.pid}")
         return True
+
+    def _block(self, row: sqlite3.Row, spec: RunSpec) -> None:
+        """Mark the pending run ``row`` blocked: a dependency was excluded, blocked or superseded
+        (dependency_blocked)."""
+        with self._write_txn():  # an operator command may have settled the run since it was read
+            if self._changed_since(row):
+                return
+            self._set_sql(row["run_id"], status="blocked")
+            self._event_sql(row["run_id"], "blocked", f"dependency_blocked for {', '.join(spec.depends_on)}; see "
+                                                      "`schedule status` for the action")
+
+    def _block_unreached(self, row: sqlite3.Row) -> None:
+        """A pending run this pass does not reach (every slot is busy) whose dependency was excluded, blocked or
+        superseded: settled now as ``_start_training`` settles it, short of a launch (a run already in a ledger by
+        ``_settle_recorded``, else blocked when dependency_blocked is its first launch blocker), so that `schedule
+        status` lists its decision (`schedule resolve RUN replace` or `unblock`) while the slots stay busy. Such a run
+        is queued after its dependency's exclusion (a replacement, `schedule add`, an exclusion found in the ledger);
+        ``_exclude_sql`` blocks the dependents queued at the exclusion itself."""
+        spec = RunSpec.from_json(row["spec"])
+        if not spec.depends_on or self._dependencies_state(spec) != "blocked":
+            return
+        if recorded_anywhere(spec, self.paths):
+            self._settle_recorded(row["run_id"], spec)
+        elif self._launch_blocker(row) == "dependency_blocked":
+            self._block(row, spec)
 
     def _blocker_detail(self, blocker: str, row: sqlite3.Row, spec: RunSpec) -> str | None:
         """The event detail of a launch blocker (None: the blocker is logged by no event); built only for it."""
@@ -1523,9 +1937,11 @@ class Scheduler:
             return f"commit {ALLOCATION_PATH} before any pilot run (Part 6 G2)"
         if blocker == "restart_commit_mismatch":
             return (f"the interrupted attempt ran on {row['launch_commit']}; HEAD is {self._head}, which changes "
-                    + ", ".join(self._restart_code_changes(row["launch_commit"])[:10]))
+                    + ", ".join(self._restart_mismatch(row)[:10]))
         if blocker == "dirty_worktree":
             return "commit the changes to tracked code before launching"
+        if blocker == "run_dir_holds_output":
+            return self._run_dir_detail(row["run_id"], self._find_process(row["run_id"]))
         if blocker == "open_questions":
             return ", ".join(manifest.open_run_gates(spec, registered=not self._smoke))
         if blocker == "dependency_missing":
@@ -1533,6 +1949,25 @@ class Scheduler:
         if blocker in LAUNCH_GATES:
             return dict(self.launch_gates(spec)).get(blocker)
         return None
+
+    def _run_dir_detail(self, run_id: str, live: int | None) -> str:
+        """The detail of run_dir_holds_output: the output in the run's directory and ``live``, the PID of a live
+        launcher of the run that the state does not record (``_find_process``; None: none runs). Removing what such a
+        launcher writes, or launching beside it, would put a second launcher in its directory: the run is never
+        launched while it runs, even once its directory holds nothing but its spec (``_start_training``)."""
+        run_dir, found = self.cfg.run_dir(run_id), ", ".join(self._output_in(run_id)[:5])
+        if live is None:
+            return (f"{run_dir} holds output ({found}); a run is never launched into it: remove it by hand (the train "
+                    "log names what the launcher could not remove)")
+        if found:
+            return (f"{run_dir} holds output ({found}) of process {live}, a live launcher of this run that the state "
+                    "does not record (e.g. the state was restored from a backup taken before its launch, or it was "
+                    "started by hand): a run is never launched into it, and nothing in it is removed while that "
+                    "process runs; once it has ended, remove the output by hand")
+        return (f"{run_dir} holds no output, but process {live}, a live launcher of this run that the state does not "
+                "record, uses it (e.g. its claim and output were removed by hand, or it was started by hand and has "
+                "not claimed the directory yet): a run is never launched beside it, and nothing in it is removed while "
+                "that process runs; once it has ended, remove any output it left by hand")
 
     def _evaluation_blocker(self, run_id: str) -> str | None:
         """Why a trained run cannot be evaluated now (None: it can); the launcher would refuse it.
@@ -1667,10 +2102,10 @@ class Scheduler:
         return None if proc is None else proc.returncode
 
     def _read_json(self, path: Path) -> dict | None:
-        """The JSON object in ``path``; None if it is missing, unreadable, malformed or not an object."""
+        """The JSON object in ``path``; None if it is missing, unreadable, not UTF-8, malformed or not an object."""
         try:
             value = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
+        except (OSError, ValueError):  # ValueError: json.JSONDecodeError and UnicodeDecodeError
             return None
         return value if isinstance(value, dict) else None
 
@@ -1685,7 +2120,7 @@ class Scheduler:
                 self._unavailable_plugins.add(spec.plugin)
             else:
                 self._refused.add(run_id)
-            self._set(run_id, status="pending", pid=None)
+            self._set(run_id, status="pending", pid=None, **self._queued_commit(run_id))
             if code == EXIT_UNAVAILABLE:
                 self._event(run_id, "plugin_unavailable",
                             f"plug-in {spec.plugin!r} is not in the repository yet; the run stays pending")
@@ -1700,7 +2135,7 @@ class Scheduler:
             return
         if not (run_dir / CLAIM_FILE).exists() and not (run_dir / TRAIN_RESULT).exists():
             # The launcher never claimed the directory: nothing trained, so nothing is excluded or held.
-            self._set(run_id, status="pending", pid=None)
+            self._set(run_id, status="pending", pid=None, **self._queued_commit(run_id))
             if code is None:
                 self._event(run_id, "never_started", "no claim in the run directory; back to pending")
             else:
@@ -1738,6 +2173,17 @@ class Scheduler:
             self._interrupted(run_id, f"stopped by signal {-code} before the launcher recorded it", ORIGIN_MACHINE)
         else:  # SIGKILL (e.g. the OOM killer), another non-crash signal, or a non-zero exit without train_result
             self._interrupted(run_id, f"no final training result (exit code {code})", ORIGIN_PROCESS)
+
+    def _queued_commit(self, run_id: str) -> dict[str, object]:
+        """The launch commit of a run whose start never trained, back to pending: for a restart (attempt > 1), the
+        commit its interrupted attempt ran on, as ``restart`` queued it (the run's last 'restart' event), not the HEAD
+        ``_start_training`` recorded for that start before the process existed; nothing for a first attempt."""
+        if int(self.row(run_id)["attempt"]) <= 1:
+            return {}
+        found = self.db.execute("SELECT detail FROM events WHERE run_id = ? AND event = 'restart' ORDER BY id DESC "
+                                "LIMIT 1", (run_id,)).fetchone()
+        queued = RESTART_COMMIT.search(found["detail"] or "") if found is not None else None
+        return {"launch_commit": queued.group(1)} if queued else {}
 
     def _policy(self) -> str:
         """The interruption policy in force: the stored one, else this command's, else ``_default_policy``."""
@@ -1853,6 +2299,7 @@ class Scheduler:
                 shutil.move(str(run_dir), str(archive))
             # else: a restart cut short after its move (before this commit) already archived it
             self._set_sql(run_id, status="pending", pid=None, attempt=attempt + 1, launch_commit=commit)
+            # RESTART_COMMIT reads the commit back from this text (``_queued_commit``)
             self._event_sql(run_id, "restart", f"attempt {attempt + 1}, same seed and commit ({commit}), from scratch")
 
     def _exclude_without_result(self, run_id: str, cause: str, detail: str, *, by_policy: bool = False,
@@ -1929,19 +2376,27 @@ class Scheduler:
         extra = int(self.setting("surplus_extra") or 0)
         return len(R.SEEDS) + (extra if manifest.is_primary_comparison(spec) else 0)
 
-    def _replace_rule(self, run_id: str, spec: RunSpec, cause: str) -> str:
+    def _replace_rule(self, run_id: str, spec: RunSpec) -> str:
         """What an excluded run left without a replacement asks of the operator (Table 9.1, Q-exclusion-breaker): an
         operational pause, never a decision on results. Below the arm's seed target: diagnose, fix a defect with
-        an erratum, replace. At it: the arm did not complete its seeds; only a fixed defect resumes it."""
-        count, target = self._same_cause_exclusions(spec.arm_id, cause), self.seed_target(spec)
-        if count >= target:
-            return (f"arm {spec.arm_id} has {count} exclusions with cause '{cause}', as many as its seed target "
-                    f"({target}): it did not complete its seeds ({cause}, {count}) and enters no comparison "
+        an erratum (bit-for-bit neutral for every configuration already run, or every completed run it affects is
+        rerun), replace. Once the arm's exclusions with one cause reach it (``_seed_target_stop``), whatever the
+        run's own cause, and for a blocked run of the arm too: the arm did not complete its seeds; only a fixed
+        defect resumes it."""
+        stop, target = self._seed_target_stop(spec), self.seed_target(spec)
+        neutral = ("a fix must be bit-for-bit neutral for every configuration already run (check it with the "
+                   "determinism check, scripts/determinism_check.py, on one completed configuration); if it is not, "
+                   "every completed run it affects is rerun on the corrected code (the scheduler has no action for "
+                   "that: raise it with the group before any affected result is used)")
+        if stop:
+            cause, count = stop
+            return (f"arm {spec.arm_id} has {count} exclusions with cause '{cause}', at least as many as its seed "
+                    f"target ({target}): it did not complete its seeds ({cause}, {count}) and enters no comparison "
                     f"(Part 4.1); a replacement follows only a fixed defect: `schedule resolve {run_id} replace "
-                    f"--defect-fixed ERRATUM_ID`, its entry in {ERRATA_PATH} committed at HEAD")
+                    f"--defect-fixed ERRATUM_ID`, its entry in {ERRATA_PATH} committed at HEAD; {neutral}")
         return ("diagnose from the failed runs' logs and tracebacks, never their costs or returns; fix a defect in the "
                 f"code or environment by a commit recorded as an erratum ({ERRATA_PATH}, Table 9.1; for a memory kill, "
-                f"fewer concurrent runs); then `schedule resolve {run_id} replace`")
+                f"fewer concurrent runs); {neutral}; then `schedule resolve {run_id} replace`")
 
     def _same_cause_exclusions(self, arm_id: str, cause: str) -> int:
         """Exclusions of the arm with this cause, not counting those applied by the 'exclude' interruption policy nor
@@ -1953,6 +2408,41 @@ class Scheduler:
             "AND run_id NOT IN (SELECT run_id FROM events WHERE event = ? AND run_id IS NOT NULL)",
             (arm_id, cause, AUXILIARY_EVENT),
         ).fetchone()[0]
+
+    def _seed_target_stop(self, spec: RunSpec) -> tuple[str, int] | None:
+        """(cause, count) once the exclusions of ``spec``'s arm with one cause (``_same_cause_exclusions``) reach its
+        seed target, else None. Table 9.1 (Q-exclusion-breaker): no further replacement is then added to that arm,
+        whatever the cause of a later exclusion and for a blocked run of the arm too, unless a fixed defect resumes it
+        (``resolve`` `replace` with ``defect_fixed``); the cause is the one with the most exclusions, as the analysis
+        reports an arm that did not complete its seeds (analysis.data, ``Dataset.did_not_complete``)."""
+        causes = [row[0] for row in self.db.execute(
+            "SELECT DISTINCT failure_cause FROM runs WHERE arm_id = ? AND status = 'excluded' "
+            "AND failure_cause IS NOT NULL", (spec.arm_id,)).fetchall()]
+        counts = {cause: self._same_cause_exclusions(spec.arm_id, cause) for cause in causes}
+        if not counts:
+            return None
+        cause, count = min(counts.items(), key=lambda item: (-item[1], item[0]))  # the most exclusions
+        return (cause, count) if count >= self.seed_target(spec) else None
+
+    def _paused_by(self, arm_id: str) -> str | None:
+        """An excluded run of the arm that waits for the operator under the circuit breaker, or None.
+
+        Table 9.1 (Q-exclusion-breaker): once the breaker pauses, the scheduler adds no replacement for that arm
+        until the operator acts, whatever the cause of a later exclusion. Such a run is one ``schedule status``
+        lists as an operational pause: excluded and left without a replacement, neither a continuation nor an
+        auxiliary run (AUXILIARY_EXCLUDED), and not deferred only for uncommitted or moved code
+        (CODE_PROBLEM_DECISION) or found in the ledger (RECORDED_DECISION). The operator's `schedule resolve
+        RUN replace` of each lifts the pause; an arm stopped at its seed target stays paused unless a fixed
+        defect resumes it (``_replace_rule``).
+        """
+        for row in self.rows("excluded"):
+            run_id = row["run_id"]
+            if (row["arm_id"] == arm_id and not row["replaced_by"]
+                    and RunSpec.from_json(row["spec"]).group not in CONTINUATION_GROUPS
+                    and not self.is_auxiliary(run_id)
+                    and not self._last_decision(run_id).startswith((CODE_PROBLEM_DECISION, RECORDED_DECISION))):
+                return run_id
+        return None
 
     def _policy_replacement_chain(self, run_id: str) -> int:
         """Replacements stopped by the interruption policy in a row, ending at ``run_id`` (counted as one).
@@ -2016,16 +2506,17 @@ class Scheduler:
         return [d for d in spec.depends_on if not self.exists(d)]
 
     def _add_auxiliary(self, run_id: str) -> list[str]:
-        """Queue the N = 0 runs a pending warm-started run depends on but this data root never queued.
+        """Queue the N = 0 runs a pending warm-started replacement depends on but this data root never queued.
 
         A warm-started replacement (``spec.with_seed``) depends on the N = 0 run of its own seed, which
-        exists only if the N = 0 arm received that seed (a surplus seed on SafetyPointGoal1-v0);
-        otherwise the replacement would wait forever, so it gets an auxiliary N = 0 run of that seed
-        (Table 9.1, Q-warm-start; ``manifest.AUXILIARY_NOTE``). The run queued is the N = 0 arm's
-        queued spec with the replacement's seed and the seed rule of Q-seed-collision (it trains
-        exactly as that arm's run of that seed), recorded by an AUXILIARY_EVENT so its ledger row
-        carries ``manifest.AUXILIARY_NOTE`` and is left out of its arm. Refused while Q-warm-start is
-        open.
+        exists only if the N = 0 arm received that seed (a surplus seed on SafetyPointGoal1-v0, or a
+        replacement of one of its own runs); otherwise the replacement would wait forever, so it gets
+        an auxiliary N = 0 run of that seed (Table 9.1, Q-warm-start; ``manifest.AUXILIARY_NOTE``).
+        The run queued is the N = 0 arm's queued spec with the replacement's seed and the seed rule of
+        Q-seed-collision (it trains exactly as that arm's run of that seed), recorded by an
+        AUXILIARY_EVENT so its ledger row carries ``manifest.AUXILIARY_NOTE`` and is left out of its
+        arm. Refused while Q-warm-start is open, and for a run that is not a replacement: the N = 0 run of a
+        registered seed is a run of the N = 0 arm (`schedule add --design main`), never an auxiliary run.
         """
         errors.require_answered(AUXILIARY_KEY, what=f"queueing an auxiliary N = 0 run ({AUXILIARY_KEY})")
         added: list[str] = []
@@ -2035,6 +2526,11 @@ class Scheduler:
             if row["status"] != "pending" or spec.controller_variant != "warm_started":
                 raise SchedulerError(f"{run_id} is {row['status']} ({spec.controller_variant or spec.group} run); "
                                      "only a pending warm-started run waits for an auxiliary N = 0 run")
+            if not row["replaces"]:
+                raise SchedulerError(f"{run_id} is not a replacement: the N = 0 run of its seed is a run of the N = 0 "
+                                     "arm, queued with its design (`schedule add --design main`), never an auxiliary "
+                                     f"run, which serves only a replacement seed the N = 0 arm never received "
+                                     f"({AUXILIARY_KEY})")
             missing = self._missing_dependencies(spec)
             if not missing:
                 raise SchedulerError(f"{run_id}: every dependency is queued; nothing to add")
@@ -2216,8 +2712,12 @@ class Scheduler:
         """The exclusion, its replacement and the dependents' new states (inside the caller's write transaction).
 
         The replacement is deferred to the operator (``needs_decision``: `schedule resolve RUN replace`, which
-        requires committed code) while ``_queueing_code_problem`` says this process may not compute it, and when
-        the circuit breaker pauses the arm (its rule: ``_replace_rule``)."""
+        requires committed code) while ``_queueing_code_problem`` says this process may not compute it, while
+        the circuit breaker pauses the arm: from this exclusion, or still from an earlier one (``_paused_by``: no
+        replacement is added for the arm, whatever the cause, until the operator acts; its rule: ``_replace_rule``),
+        and while the arm's exclusions with one cause, this one counted, reach its seed target (``_seed_target_stop``,
+        Table 9.1, Q-exclusion-breaker: no further replacement is added to the arm, whatever this run's cause, unless a
+        fixed defect resumes it, as `resolve RUN replace` refuses one without ``defect_fixed``)."""
         spec = self.spec(run_id)
         row = self.row(run_id)
         reason = breaker = ""
@@ -2235,6 +2735,10 @@ class Scheduler:
               and self._policy_replacement_chain(run_id) >= MAX_SAME_CAUSE_EXCLUSIONS):
             breaker = (f"{MAX_SAME_CAUSE_EXCLUSIONS} successive replacements stopped by the interruption policy "
                        "(likely systematic): ")
+        elif paused := self._paused_by(spec.arm_id):
+            breaker = (f"arm {spec.arm_id} is paused: {paused} waits for the operator, and no replacement is added "
+                       "for the arm, whatever the cause, until the operator acts (circuit breaker; Table 9.1, "
+                       "Q-exclusion-breaker): ")
         if not reason and not breaker:
             problem = self._queueing_code_problem()
             if problem:
@@ -2245,7 +2749,9 @@ class Scheduler:
         if by_policy:
             self._event_sql(run_id, "excluded_by_policy", "the interruption policy, applied to every run alike")
         if breaker:  # after the exclusion is set: the rule counts it
-            reason = breaker + self._replace_rule(run_id, spec, cause)
+            reason = breaker + self._replace_rule(run_id, spec)
+        elif not reason and self._seed_target_stop(spec):  # the arm's stop, whatever this run's cause (as `replace`)
+            reason = self._replace_rule(run_id, spec)
         # A replaced Study B parent's continuations are superseded inside _replacement_sql.
         replacement = None if reason else self._replacement_sql(run_id, spec, surplus=bool(row["surplus"]))
         for dependent in self.rows(("pending",)):
@@ -2268,6 +2774,12 @@ class Scheduler:
                 return f"the ledger writer's module {name} cannot be imported ({exc})"
         return ""
 
+    def _ledger_problem(self) -> str:
+        """``_ledger_code_problem`` without its event: '' when this process may write a ledger row now."""
+        if self._allow_dirty:
+            return ""
+        return self._load_ledger_code() or self._loaded_code_problem()
+
     def _ledger_code_problem(self, run_id: str) -> str:
         """Why this process may not write a registered ledger row or supplement record now ('' when it may).
 
@@ -2277,14 +2789,19 @@ class Scheduler:
         replacement (``_loaded_code_problem``): a clean tree, no uncommitted module loaded, and, if HEAD
         moved since this process loaded its code, no loaded module changed between the two commits (a
         commit of a report or a record leaves the loaded code the commit's; a commit of code needs a
-        restart). Otherwise the run waits, with nothing written (``ledger_waiting``, logged once per
-        process). Smoke data roots (``allow_dirty``) are exempt.
+        restart). Otherwise the run waits, with nothing written (``ledger_waiting``, logged again whenever
+        its reason changes, never on every pass; `schedule status` lists an evaluated run so waiting among its
+        decisions, with the reason of its last event, so the reason it waits for now). Smoke data roots
+        (``allow_dirty``) are exempt.
         """
-        if self._allow_dirty:
+        problem = self._ledger_problem()
+        if not problem:
+            self._ledger_waiting.pop(run_id, None)  # a later wait is logged again, whatever its reason
             return ""
-        problem = self._load_ledger_code() or self._loaded_code_problem()
-        if problem:
-            self._event_once(run_id, "ledger_waiting", f"the ledger is not written while {problem}")
+        detail = f"the ledger is not written while {problem}"
+        if self._ledger_waiting.get(run_id) != detail:
+            self._ledger_waiting[run_id] = detail
+            self._event(run_id, "ledger_waiting", detail)
         return problem
 
     def _record_exclusion(self, run_id: str, quiet: bool = False) -> str:
@@ -2351,8 +2868,9 @@ class Scheduler:
         A row already present (a scheduler stopped between the append and its own bookkeeping, or a
         row written before the supplement existed) gets its record if it is missing
         (``ensure_evaluation_supplement``, results/supplement_schema.py): the run must be the row's run, and its
-        evaluation the row's. Any error of either (LedgerWriteError, ContractError, an unreadable
-        file) ends the run ``ledger_failed`` until the operator retries.
+        evaluation the row's. A run recorded in the sidecar gets the seed sets its ``write_run`` left unwritten (the
+        run must be the sidecar's run, and its evaluation the recorded one). Any error of either (LedgerWriteError,
+        ContractError, an unreadable file) ends the run ``ledger_failed`` until the operator retries.
         """
         spec = self.spec(run_id)
         if self._ledger_code_problem(run_id):
@@ -2406,7 +2924,9 @@ class Scheduler:
                 self._record_exclusion(row["run_id"])
 
     def step(self) -> None:
-        """One pass: settle finished processes, write ledger rows, retry unrecorded exclusions, fill free slots."""
+        """One pass: settle finished processes, write ledger rows, retry unrecorded exclusions, fill free slots, and
+        block the pending runs it does not reach whose dependency was excluded, blocked or superseded
+        (``_block_unreached``)."""
         self._refresh_git()  # before the ledger writes, which are gated on it (_ledger_code_problem)
         for row in self.rows(ACTIVE):
             if not self._running(row):
@@ -2424,8 +2944,8 @@ class Scheduler:
                 free -= 1
         for row in self.rows("pending"):
             if free <= 0:
-                break
-            if self._start_training(row):
+                self._block_unreached(row)
+            elif self._start_training(row):
                 free -= 1
 
     def idle(self) -> bool:
@@ -2498,7 +3018,9 @@ class Scheduler:
         """Hold the data root's lock, check and fix the mode and policy, recover, then step until idle.
 
         ``once`` stops after one pass and ``max_passes`` after that many; otherwise the scheduler polls every
-        ``poll_seconds`` until nothing is running and nothing is left to launch.
+        ``poll_seconds`` until nothing is running and nothing is left that a pass can do without the operator
+        (``_launchable_left``: a ledger row that waits for committed code is left to the operator, as runs held by a
+        dirty tree are).
         """
         with self._exclusive():
             # every refusal before anything is fixed, as set_policy: a refused run (exit 3, or a policy that differs
@@ -2511,6 +3033,7 @@ class Scheduler:
                 self.db.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('run_flags', ?)", (json.dumps(
                     {"allow_dirty": self.cfg.allow_dirty, "allow_pending": self.cfg.allow_pending}),))
             self._event(None, "scheduler_start", f"max_concurrent={self.cfg.max_concurrent} smoke={self.cfg.smoke}")
+            self._serving = self._last_scheduler_start()
             self.recover()
             passes = 0
             while True:
@@ -2524,9 +3047,13 @@ class Scheduler:
                 time.sleep(self.cfg.poll_seconds)
 
     def _launchable_left(self) -> bool:
-        if self.rows("evaluated"):
-            return True
+        """True while a pass can still do something without the operator: write the ledger row of an evaluated run
+        (not while it waits for committed code, ``_ledger_problem``: a commit releases it, or a restart of the
+        scheduler once HEAD changed code it loaded, and `schedule status` lists it), evaluate a trained run or launch
+        a pending one."""
         self._refresh_git()
+        if self.rows("evaluated") and not self._ledger_problem():
+            return True
         if any(self._evaluation_blocker(r["run_id"]) is None for r in self.rows("trained")):
             return True
         return any(self._launch_blocker(row) is None for row in self.rows("pending"))
@@ -2581,6 +3108,11 @@ class Scheduler:
                                 "ORDER BY id DESC LIMIT 1", (run_id,)).fetchone()
         return (found["detail"] or "") if found is not None else ""
 
+    def _last_scheduler_start(self) -> int:
+        """The id of the latest scheduler_start event (0 before the first `schedule run`): the latest scheduler
+        process."""
+        return self.db.execute("SELECT MAX(id) FROM events WHERE event = 'scheduler_start'").fetchone()[0] or 0
+
     def _known_unavailable(self) -> tuple[set[str], set[str]]:
         """(plug-ins, evaluation-harness targets) that the latest scheduler process found missing
         (pilot.contracts.evaluator_target).
@@ -2593,7 +3125,7 @@ class Scheduler:
         this process's own sets.
         """
         plugins, targets = set(self._unavailable_plugins), set(self._unavailable_evaluators)
-        start = self.db.execute("SELECT MAX(id) FROM events WHERE event = 'scheduler_start'").fetchone()[0] or 0
+        start = self._last_scheduler_start()
         found = self.db.execute(
             "SELECT e.event, r.spec FROM events e JOIN runs r ON r.run_id = e.run_id WHERE e.id > ? "
             "AND e.event IN ('plugin_unavailable', 'evaluator_unavailable')", (start,))
@@ -2613,9 +3145,11 @@ class Scheduler:
         the launch gates apply in registered mode only, so a smoke data root shows none, and its open
         questions hold nothing when its runs are run with ``--allow-pending``. A registered data root
         is judged as registered; a smoke one with the flags its last ``schedule run`` recorded
-        (``run_flags``), or with both smoke flags before any run (scripts/smoke_run.py passes both).
+        (``run_flags``), or with both smoke flags before any run (scripts/smoke_run.py passes both),
+        whatever this command's own smoke flags. (None, None) before the data root's first run or
+        decision, and when those flags are this command's own.
         """
-        if stored_mode is None or stored_mode == self.cfg.mode:
+        if stored_mode is None or stored_mode == self.cfg.mode == "registered":
             return None, None
         if stored_mode == "registered":
             return (False, False), "judged as registered, the mode of its runs (not by this command's smoke flags)"
@@ -2623,39 +3157,64 @@ class Scheduler:
             recorded = json.loads(self.setting("run_flags") or "null")
             flags = (bool(recorded["allow_dirty"]), bool(recorded["allow_pending"]))
         except (ValueError, TypeError, KeyError):
-            return (True, True), "judged in smoke mode with --allow-dirty --allow-pending (no scheduler has run it yet)"
-        shown = " ".join(f for f, on in zip(("--allow-dirty", "--allow-pending"), flags) if on)
-        return flags, f"judged in smoke mode with the flags of its last `schedule run` ({shown})"
+            flags = (True, True)
+            note = "judged in smoke mode with --allow-dirty --allow-pending (no scheduler has run it yet)"
+        else:
+            shown = " ".join(f for f, on in zip(("--allow-dirty", "--allow-pending"), flags) if on)
+            note = f"judged in smoke mode with the flags of its last `schedule run` ({shown})"
+        if flags == (self.cfg.allow_dirty, self.cfg.allow_pending):
+            return None, None  # this command's own flags judge the runs alike
+        return flags, note
 
     def status_report(self) -> dict[str, Any]:
         """What ``python -m pilot schedule status`` shows (pilot.contracts.evaluator_target; pilot/manifest.py).
 
         * ``head``: HEAD now;
         * ``mode``: the data root's stored mode (``config_mode``: this command's); ``judged``: how its
-          runs are judged when the two differ (``_status_flags``; None: by this command's flags), and
-          ``judged_mode`` the mode they are judged in;
+          runs are judged when not by this command's flags (``_status_flags``: a registered data root as
+          registered, a smoke one by the flags of its last ``schedule run``; None: by this command's
+          flags), and ``judged_mode`` the mode they are judged in;
         * ``counts``: runs per status (``summary``), plus ``excluded_not_in_ledger``: excluded runs
           whose exclusion is not yet in the ledger;
         * ``gates``: every launch gate (LAUNCH_GATES) holding a pending run, with its reason and the
-          runs it holds (registered mode; each read from HEAD now);
+          runs it holds (registered mode; read now: from HEAD, and main_sweep_unfinished from this data
+          root's queue; search_record_missing also while the record checker as the running scheduler
+          loaded it is not HEAD's, ``_serving_checker_problem``: that scheduler holds every Study B run
+          until it is restarted);
         * ``evaluators_unavailable``: {evaluation harness target: trained runs waiting for it}: every
           trained run of a target the latest scheduler process found missing (``_known_unavailable``),
           as that process holds them all, not only the run that met the missing harness;
         * ``plugins_unavailable``: {plug-in: pending runs waiting for it}, likewise for every pending
           run of the plug-in;
-        * ``waiting``: {reason: runs} for every pending and trained run ("ready" when nothing holds
-          it; a trained run's reason is prefixed "evaluation: "). Reasons only a running scheduler
-          knows (a plug-in or harness found missing, a refusal) are read back from the event log
-          (``_known_unavailable``, then the run's last event);
+        * ``waiting``: {reason: runs} for every pending and trained run ("ready" when no launch
+          blocker holds it, a run included whose directory holds nothing but its spec while a live
+          launcher of it runs, which ``_start_training`` alone holds, looking for that launcher right
+          before a launch; a trained run's reason is prefixed "evaluation: "; "already_in_ledger" for a pending run
+          a ledger or the sidecar already records, which the scheduler settles before any launch blocker,
+          ``_settle_recorded``). Reasons only a running scheduler knows (a plug-in or harness found
+          missing, a refusal) are read back from the event log (``_known_unavailable``, then the run's
+          last event);
         * ``decisions``: [(run_id, what the group or the operator must decide)]: excluded runs left
           without a replacement (an excluded continuation: an amendment, Table 9.1; an excluded
           auxiliary run: ``AUXILIARY_EXCLUDED``; a replacement deferred only for uncommitted or moved
           code: the operator commits, then replaces; an exclusion found in the ledger: check whether
-          its replacement ran; any other: the rule of the circuit breaker, ``_replace_rule``), held
-          interrupted runs (one past Q-interrupted-run's cap: `set-policy restart` only), blocked runs,
-          failed evaluations and ledger writes, exclusions not yet in the ledger, and pending runs
-          whose dependency is not queued (queue it, or `schedule resolve RUN add-auxiliary` for a
-          warm-started replacement).
+          its replacement ran; these two with ``_replace_rule`` added once the arm stopped at its seed
+          target (``_seed_target_stop``); any other: the rule of the circuit breaker, or of the arm's stop,
+          ``_replace_rule``), held interrupted runs (one past Q-interrupted-run's cap: `set-policy restart`
+          only), blocked runs (in an arm stopped at its seed target, or a few-shot continuation whose parent's
+          arm stopped there: ``_replace_rule``), failed evaluations
+          and ledger writes, exclusions not yet in the ledger, pending runs whose dependency is not queued
+          (queue it, or `schedule resolve RUN add-auxiliary` for a warm-started replacement; the N = 0 run
+          of a warm-started run of a registered seed is queued with the main design), pending runs
+          whose restart waits for the group (restart_commit_mismatch: the interrupted attempt's commit,
+          HEAD and the files that differ; the scheduler has no action for it), these two never for a
+          pending run already_in_ledger (the scheduler settles it from the ledger first), pending runs
+          held by run_dir_holds_output whose directory a live launcher of the run uses (``_find_process``,
+          called for those runs alone; ``_run_dir_detail`` names the process: nothing is removed while it
+          runs, whereas the reason's remedy is to remove the output by hand), and evaluated runs whose
+          ledger row the scheduler's last pass did not write (``_ledger_code_problem``: the reason its
+          ``ledger_waiting`` event gives, read back from the run's last event, logged again whenever the
+          reason changes: commit the code, or restart the scheduler when HEAD changed code it loaded).
         Never depends on any result.
         """
         stored_mode = self.setting("mode")
@@ -2666,17 +3225,42 @@ class Scheduler:
         return {"mode": stored_mode, "config_mode": self.cfg.mode, "judged": judged, "judged_mode": judged_mode,
                 **report}
 
+    def _recorded_reader(self) -> Callable[[RunSpec], bool]:
+        """``recorded_anywhere(spec, self.paths)`` for the specs of one report, each ledger's run_ids read once: the
+        run's ledger (``LedgerPaths.for_spec``) holds its row, or the sidecar its record."""
+        ids: dict[Path, set[str]] = {}
+
+        def recorded(spec: RunSpec) -> bool:
+            ledger = Path(self.paths.for_spec(spec))
+            if ledger not in ids:
+                ids[ledger] = recorded_run_ids(ledger)
+            return spec.run_id in ids[ledger] or (self.paths.sidecar_dir / f"{spec.run_id}.json").exists()
+
+        return recorded
+
     def _status_report(self) -> dict[str, Any]:
         """``status_report`` apart from the modes, judged under the current flags (``_judged_as``)."""
         self._refresh_git()
+        if self._serving is None and self._head is not None:  # another process than the running scheduler
+            held = self._serving_checker_problem(self._head)
+            self._facts.pop("search", None)  # judged anew at every report
+            if held:  # the running scheduler holds every Study B run until it is restarted (Limits)
+                self._facts["search"] = (False, held)
         last = self._last_events()
         missing_plugins, missing_targets = self._known_unavailable()
         gates: dict[tuple[str, str], list[str]] = {}
         waiting: dict[str, list[str]] = {}
         plugins: dict[str, list[str]] = {}
         evaluators: dict[str, list[str]] = {}
+        recorded = self._recorded_reader()
+        settled: set[str] = set()  # pending runs a ledger or the sidecar records: settled from it, never launched
+        launchers: dict[str, str] = {}  # pending run -> the detail naming the live launcher that uses its directory
         for row in self.rows("pending"):
             run_id, spec = row["run_id"], RunSpec.from_json(row["spec"])
+            if recorded(spec):  # settled from the ledger before any launch blocker, as _start_training settles it
+                waiting.setdefault("already_in_ledger", []).append(run_id)
+                settled.add(run_id)
+                continue
             for gate in self.launch_gates(spec):
                 gates.setdefault(gate, []).append(run_id)
             # _launch_blocker's first reason, as the scheduler that found the plug-in missing sees it
@@ -2686,6 +3270,11 @@ class Scheduler:
                 reason = remembered
             if reason == "plugin_unavailable":
                 plugins.setdefault(spec.plugin, []).append(run_id)
+            # looked for only when the directory holds output, whose remedy is to remove it by hand: never while a live
+            # launcher of the run writes it (a pass names that process in its event once it reaches the run with a free
+            # slot, never while every slot is busy or before `schedule run` starts)
+            if reason == "run_dir_holds_output" and (live := self._find_process(run_id)) is not None:
+                launchers[run_id] = self._run_dir_detail(run_id, live)
             waiting.setdefault(reason or "ready", []).append(run_id)
         for row in self.rows("trained"):
             run_id = row["run_id"]
@@ -2702,14 +3291,19 @@ class Scheduler:
         for row in self.rows():
             run_id, status = row["run_id"], row["status"]
             spec = RunSpec.from_json(row["spec"])
+            # a pending run already in a ledger is settled from it before any launch blocker (_start_training), so
+            # neither pending-run decision below (a dependency not queued, a restart held) applies to it
+            unrecorded_pending = status == "pending" and run_id not in settled
             if status == "excluded" and not row["replaced_by"]:
                 deferred = self._last_decision(run_id)
+                if deferred.startswith((CODE_PROBLEM_DECISION, RECORDED_DECISION)) and self._seed_target_stop(spec):
+                    deferred += f"; {self._replace_rule(run_id, spec)}"  # `replace` now needs a fixed defect too
                 decisions.append((run_id, "an excluded continuation: the group decides by an amendment (Table 9.1)"
                                   if spec.group in CONTINUATION_GROUPS else
                                   f"an excluded auxiliary run: {AUXILIARY_EXCLUDED}" if self.is_auxiliary(run_id) else
                                   deferred if deferred.startswith((CODE_PROBLEM_DECISION, RECORDED_DECISION)) else
                                   "excluded without a replacement (an operational pause, Q-exclusion-breaker): "
-                                  + self._replace_rule(run_id, spec, row["failure_cause"])))
+                                  + self._replace_rule(run_id, spec)))
             if status == "excluded" and not row["ledger_written"]:
                 decisions.append((run_id, "the exclusion is not in the ledger yet "
                                           f"(`schedule resolve {run_id} retry-ledger`)"))
@@ -2724,7 +3318,15 @@ class Scheduler:
                                           f"`schedule resolve {run_id} restart`"))
             elif status == "blocked":  # a continuation takes neither `replace` nor `unblock`
                 decisions.append((run_id, "a dependency was excluded, blocked or superseded: " + (
-                    self._continuation_hint(spec) if spec.group in CONTINUATION_GROUPS
+                    # a few-shot continuation is repeated by replacing its parent, which needs a fixed defect once the
+                    # parent's arm stopped at its seed target (Table 9.1, Q-exclusion-breaker; ``resolve``)
+                    self._continuation_hint(spec) + self._parent_rule(spec) if spec.group in CONTINUATION_GROUPS
+                    # Table 9.1 (Q-exclusion-breaker): an arm stopped at its seed target gets no further replacement,
+                    # a superseding seed included, unless a fixed defect resumes it (``resolve``)
+                    else self._replace_rule(run_id, spec) + (
+                        "" if spec.controller_variant == "warm_started"
+                        else f"; or `schedule resolve {run_id} unblock` once its dependencies are fine again")
+                    if self._seed_target_stop(spec)
                     # Table 9.1 (Q-warm-start): no value is taken from an excluded N = 0 run; the warm-started run
                     # never trained, so it is not excluded but superseded by its arm's next unused seed
                     else f"`schedule resolve {run_id} replace` (Q-warm-start: no value is taken from an excluded "
@@ -2737,10 +3339,28 @@ class Scheduler:
             elif status == "ledger_failed":
                 decisions.append((run_id, f"fix the cause, then `schedule resolve {run_id} retry-ledger` (or "
                                           "`reevaluate` when the cause is its evaluation.json)"))
-            elif status == "pending" and (missing := self._missing_dependencies(spec)):
+            elif unrecorded_pending and (missing := self._missing_dependencies(spec)):
+                # Q-warm-start: an auxiliary N = 0 run serves only a replacement seed (``_add_auxiliary``)
                 decisions.append((run_id, f"dependency {', '.join(missing)} not queued on this data root: " + (
                     f"queue its auxiliary N = 0 run: `schedule resolve {run_id} add-auxiliary` ({AUXILIARY_KEY})"
-                    if spec.controller_variant == "warm_started" else "queue it (`schedule add`)")))
+                    if spec.controller_variant == "warm_started" and row["replaces"] else
+                    "queue it (`schedule add --design main`: the N = 0 arm a warm-started run of a registered seed "
+                    "starts from)" if spec.controller_variant == "warm_started" else "queue it (`schedule add`)")))
+            elif status == "evaluated" and last.get(run_id, ("", ""))[0] == "ledger_waiting":
+                # the scheduler's last pass did not write its row (_ledger_code_problem: uncommitted code, or code it
+                # loaded that HEAD changed), a reason it logs when it changes, never on every pass: read back from the
+                # run's last event
+                decisions.append((run_id, f"evaluated, but {last[run_id][1]}"))
+            if unrecorded_pending and (changed := self._restart_mismatch(row)):
+                files = ", ".join(changed[:10]) + (", ..." if len(changed) > 10 else "")
+                decisions.append((run_id, "its restart waits (restart_commit_mismatch): the interrupted attempt ran "
+                                          f"on {row['launch_commit']}, and HEAD {self._head} changes {files}, "
+                                          f"{'a file' if len(changed) == 1 else 'files'} a run may read; the "
+                                          "scheduler has no action for it: raise it with the group (Table 9.1, "
+                                          "Q-interrupted-run, Since the decision: on the attempt's commit in a "
+                                          "separate checkout, or at HEAD under a bit-for-bit neutral change)"))
+            if run_id in launchers:  # remove nothing while it runs (_run_dir_detail)
+                decisions.append((run_id, launchers[run_id]))
         return {
             "head": self._head,
             "counts": self.summary(),
@@ -2795,6 +3415,15 @@ class Scheduler:
             return f"`schedule resolve {spec.depends_on[0]} replace` replaces its parent, which supersedes it"
         return "a battery continuation follows its parent's checkpoint; the group decides by an amendment (Table 9.1)"
 
+    def _parent_rule(self, spec: RunSpec) -> str:
+        """'; ' and its parent's ``_replace_rule`` for a few-shot continuation whose parent's arm stopped at its seed
+        target (``_seed_target_stop``: the parent's `replace`, which repeats the continuation, then needs a fixed
+        defect, Table 9.1, Q-exclusion-breaker), else '' (``resolve`` refusals and ``schedule status``)."""
+        if spec.group != "study_b_fewshot" or not spec.depends_on or not self.exists(spec.depends_on[0]):
+            return ""
+        parent = self.spec(spec.depends_on[0])
+        return f"; {self._replace_rule(parent.run_id, parent)}" if self._seed_target_stop(parent) else ""
+
     def resolve(self, run_id: str, action: str, *, defect_fixed: str | None = None) -> None:
         """Operator actions that never depend on a run's results.
 
@@ -2811,10 +3440,14 @@ class Scheduler:
                       without a replacement (circuit breaker, found in the ledger, or deferred for
                       uncommitted or moved code), or a blocked run whose dependency was excluded (for
                       a warm-started run, Table 9.1's rule, Q-warm-start). Once
-                      the arm's exclusions with the run's cause reach its seed target (``seed_target``),
-                      refused unless ``defect_fixed`` names the erratum of the defect found and fixed,
-                      an entry of analysis/ERRATA.json committed at HEAD
-                      (Table 9.1, Q-exclusion-breaker); the erratum is logged with the decision. Refused for
+                      the arm's exclusions with one cause reach its seed target (``_seed_target_stop``),
+                      refused for every run of the arm, whatever its own cause and a blocked run too,
+                      unless ``defect_fixed`` names the erratum of the defect found and fixed,
+                      an entry of analysis/ERRATA.json committed at HEAD with every field the log
+                      documents, in a log analysis.records.load_errata accepts (``erratum_problem``;
+                      Table 9.1, Q-exclusion-breaker: no further replacement is added, the
+                      scheduler's own included); the erratum is logged with
+                      the decision. Refused for
                       a continuation (few-shot or battery): it follows its parent's seed, so a
                       blocked few-shot continuation is repeated by replacing its parent (which
                       supersedes the parent's pending and blocked continuations); an excluded
@@ -2823,7 +3456,8 @@ class Scheduler:
                       a seed of the N = 0 arm, which serves no warm-started run.
         add-auxiliary a pending warm-started run (a replacement) whose N = 0 dependency of its seed is
                       not queued: queues that N = 0 run as an auxiliary run (``_add_auxiliary``;
-                      Table 9.1, Q-warm-start; refused while that key is open).
+                      Table 9.1, Q-warm-start; refused while that key is open, and for a run that
+                      is not a replacement, whose N = 0 run is queued with the main design).
         requeue       a pending or blocked run that never trained (attempt 1, no output): its stored
                       spec is replaced by the one the committed code builds now (``current_spec``),
                       after a run gate or an answer changed (the command line requires a clean,
@@ -2910,7 +3544,7 @@ class Scheduler:
                     raise SchedulerError(f"{run_id} is {row['status']} (replaced_by={row['replaced_by']}); "
                                          "only a blocked run without a replacement can be unblocked")
                 if self._dependencies_state(spec) == "blocked":
-                    hint = (self._continuation_hint(spec) if spec.group in CONTINUATION_GROUPS
+                    hint = (self._continuation_hint(spec) + self._parent_rule(spec) if spec.group in CONTINUATION_GROUPS
                             else "`replace` queues the arm's next unused seed instead")
                     raise SchedulerError(f"{run_id}: a dependency is still excluded, blocked or superseded; {hint}")
                 self._set_sql(run_id, status="pending")
@@ -2924,22 +3558,23 @@ class Scheduler:
                 repeat = status == "blocked" and spec.group == "study_b_fewshot"
                 raise SchedulerError(f"{run_id} is a continuation; it follows its parent's seed, not a new one"
                                      + (f"; to repeat it, `schedule resolve {spec.depends_on[0]} replace`"
+                                        + self._parent_rule(spec)
                                         if repeat else "; the group decides by an amendment (Table 9.1)"))
             if self.is_auxiliary(run_id):
                 raise SchedulerError(f"{run_id}: {AUXILIARY_EXCLUDED}")
-            if defect_fixed is not None and not committed_log_entry(self._head, ERRATA_PATH, "errata", defect_fixed,
-                                                                    self.cfg.repo_root):
-                raise SchedulerError(f"--defect-fixed {defect_fixed!r} names no entry of {ERRATA_PATH} committed at "
-                                     f"HEAD ({self._head}); record the fix as an erratum (Table 9.1) and commit it")
+            problem = "" if defect_fixed is None else erratum_problem(self._head, defect_fixed, self.cfg.repo_root)
+            if problem:
+                raise SchedulerError(f"--defect-fixed {defect_fixed!r} {problem}; record the fix as an erratum (Table "
+                                     f"9.1) with every field {ERRATA_PATH} documents and commit it")
             with self._write_txn():  # checked inside the write lock: two decisions never queue two seeds
                 row = self.row(run_id)
                 status = row["status"]
                 if status not in ("excluded", "blocked") or row["replaced_by"]:
                     raise SchedulerError(f"{run_id} is {status} (replaced_by={row['replaced_by']}); "
                                          "only an excluded or blocked run without a replacement can be replaced")
-                if (status == "excluded" and defect_fixed is None
-                        and self._same_cause_exclusions(spec.arm_id, row["failure_cause"]) >= self.seed_target(spec)):
-                    raise SchedulerError(f"{run_id}: {self._replace_rule(run_id, spec, row['failure_cause'])}")
+                # the arm's stop, whatever this run's cause (a blocked run's included): no further replacement
+                if defect_fixed is None and self._seed_target_stop(spec):
+                    raise SchedulerError(f"{run_id}: {self._replace_rule(run_id, spec)}")
                 replacement = self._replacement_sql(run_id, spec, surplus=bool(row["surplus"]))
                 self._event_sql(run_id, "replace", f"operator: {replacement.run_id}" + (
                     f"; defect fixed, erratum {defect_fixed} ({ERRATA_PATH} at {self._head})" if defect_fixed else ""))

@@ -184,6 +184,11 @@ def test_refusals_happen_before_the_claim_and_leave_nothing(tmp_path, monkeypatc
     assert launch.main(argv) == launch.EXIT_REFUSED
     assert "Q-rounding" in capsys.readouterr().err
     assert sorted(p.name for p in run_dir.iterdir()) == ["spec.json"]
+    # a task the installed OmniSafe does not support (a hand-written spec) is a refusal, not a crash
+    (run_dir / "spec.json").write_text(RunSpec.from_dict({**spec.to_dict(), "task": "SafetyPointGoal9-v0"}).to_json())
+    assert launch.main(argv) == launch.EXIT_REFUSED
+    assert "SafetyPointGoal9-v0 is not supported by the installed OmniSafe" in capsys.readouterr().err
+    assert sorted(p.name for p in run_dir.iterdir()) == ["spec.json"]
     # a directory another process has claimed is refused, and its claim is left in place
     (run_dir / "spec.json").write_text(spec.to_json())
     (run_dir / launch.CLAIM_FILE).write_text("12345\n")
@@ -267,7 +272,9 @@ def test_selection_window_and_required_checkpoints() -> None:
     grid = list(range(0, 10_000_001, 200_000))
     assert selection_window(grid, 10_000_000) == list(range(8_200_000, 10_000_001, 200_000))
     off_grid = list(range(0, 11_000_001, 200_000)) + [11_120_000]  # constrained-steps N = 0.10 total
-    with pytest.raises(ContractError, match="Q-selection-window"):
+    # Q-selection-window answered (Table 9.1; the open key's refusal: tests/test_core_contracts.py): the grid alone
+    # lacks the end-relative window total - k x 200,000
+    with pytest.raises(ContractError, match=r"\(Q-selection-window\) lacks the checkpoints at steps \[9320000"):
         selection_window(off_grid, 11_120_000)
     spec = RunSpec(run_id="X-s0", study="A", task=R.PRIMARY_TASK, arm="N0.25-abrupt-total", seed=0, total_steps=10_000_000,
                    base_algo="PPOLag", plugin="study_a", group="main", N=0.25, onset_step=2_500_000)
@@ -453,6 +460,67 @@ def test_a_signal_while_the_result_is_written_is_deferred_even_with_another_thre
     result = json.loads((run_dir / "train_result.json").read_text())
     assert code == launch.EXIT_COMPLETED and result["status"] == "completed"
     assert received == [signal.SIGTERM]  # re-delivered once, after the result was written
+
+
+@pytest.mark.omnisafe
+@pytest.mark.parametrize("where", ["factory", "learn"])
+def test_an_error_in_the_factory_or_during_training_is_a_crash(where, tmp_path, monkeypatch) -> None:
+    """Part 5.6: "A run is excluded only if it crashes": an ordinary exception of the plug-in's factory or of
+    learn() is a run outcome (train_result.json status 'failed', failure_cause 'crash'; EXIT_FAILED), not an
+    exception that escapes the launcher."""
+    import pilot.algorithms as algorithms
+    from pilot import launch
+
+    def learn(run_dir: Path) -> None:
+        raise RuntimeError("boom in learn")
+
+    spec, run_dir = _fake_run(tmp_path, monkeypatch, learn)
+    if where == "factory":
+
+        def factory(task, cfgs, s):
+            raise RuntimeError("boom in the factory")
+
+        monkeypatch.setattr(algorithms, "load_plugin", lambda key: factory)
+    assert launch.train(spec, run_dir, allow_dirty=True) == launch.EXIT_FAILED
+    result = json.loads((run_dir / "train_result.json").read_text())
+    assert (result["status"], result["failure_cause"]) == ("failed", "crash")
+    assert f"RuntimeError: boom in {'the factory' if where == 'factory' else 'learn'}" in result["detail"]
+
+
+@pytest.mark.omnisafe
+def test_a_signal_after_the_last_epoch_and_the_final_checkpoint_keeps_the_run(tmp_path, monkeypatch) -> None:
+    """Part 5.6: "A run that completes is kept whatever its numbers": a SIGTERM inside learn() after every epoch is
+    logged and the final checkpoint saved (while OmniSafe closes its logger) is not an interruption; the run is
+    kept and nothing is re-delivered to the caller's handler."""
+    import signal
+
+    torch = pytest.importorskip("torch")
+    from pilot import launch
+
+    def learn(run_dir: Path) -> None:
+        omni = _omnisafe_dir(run_dir)
+        (omni / "progress.csv").write_text(f"TotalEnvSteps,Loss/Loss_pi\n{R.STEPS_PER_EPOCH},0.1\n")
+        (omni / "torch_save").mkdir()
+        torch.save({"pi": {"w": torch.zeros(1)}}, omni / "torch_save" / "epoch-1.pt")
+        os.kill(os.getpid(), signal.SIGTERM)
+        for _ in range(1000):
+            pass
+
+    spec, run_dir = _fake_run(tmp_path, monkeypatch, learn)
+    received: list[int] = []
+    previous = _recording_handlers(received)
+    try:
+        ours = {sig: signal.getsignal(sig) for sig in (signal.SIGTERM, signal.SIGINT)}
+        code = launch.train(spec, run_dir, allow_dirty=True)
+        assert {sig: signal.getsignal(sig) for sig in ours} == ours  # the caller's handlers are back
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+    result = json.loads((run_dir / "train_result.json").read_text())
+    assert code == launch.EXIT_COMPLETED
+    assert (result["status"], result["failure_cause"]) == ("completed", None)
+    assert result["detail"] == f"signal after the last epoch (run kept): signal {int(signal.SIGTERM)}"
+    assert received == []  # the one signal ended learn(); nothing was recorded for re-delivery
 
 
 @pytest.mark.omnisafe

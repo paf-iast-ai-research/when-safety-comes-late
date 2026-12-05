@@ -12,9 +12,10 @@ Role 4 also owns `results/ledger_schema.py` (frozen schema v1, with `results/led
 Everything in this folder, and `results/supplement_schema.py`, was written by the pilot owner's
 build, which wrote first versions of every role's modules so that the pipeline could be tested end
 to end.
-**Nothing of it is committed** except an earlier skeleton of this README (commit b527c84). It
-becomes Role 4's code only when you have read it, checked it against Parts 4 and 5, and adopted it
-through your own pull request (First Tasks, habit 3). Part 5.8
+**The pilot owner committed it** (`72b034e`, merged to `main` by PR #3, merge commit `4b30cde`; an
+earlier skeleton of this README came with PR #2, `b743f45`), but it becomes Role 4's code only when
+you have read it, checked it against Parts 4 and 5, and adopted it through your own pull request
+(First Tasks, habit 3). Part 5.8
 requires the analysis script to be committed before the first main-study run completes and to be run
 once on the pilot data; from the go decision it is frozen except for recorded error fixes.
 
@@ -28,11 +29,16 @@ once on the pilot data; from the go decision it is frozen except for recorded er
 | `study_b.py` | Part 1.4 boxes G1 to G5; Part 4.2 (comparisons, floor rule) | Study B verdicts and tables (97.5 percent intervals for the primary family). |
 | `verdict.py` | Part 1.2; Part 8.2 | SUPPORTED / FALSIFIED / INCONCLUSIVE / NOT_TESTED / NOT_COMPUTABLE, `UNDECIDED(key)` when the readings of an open question disagree, `provisional_on`, exploratory labels, the Part 5.7 bound that confirms a falsification (Q-falsification-calibration) and the Part 5.5 annotation. |
 | `questions.py` | `configs/registered.py` `PENDING` | Which open questions each verdict depends on. |
-| `data.py` | Part 5.1 | The ledger and the supplement records as per-seed tables; rule 1 re-checked; censored `adapt_steps` decoded as greater than the largest horizon; Part 6.1 cuts from `pilot/cuts.json`; auxiliary runs (`manifest.AUXILIARY_NOTE`) left out of their arm. |
-| `records.py`, `AMENDMENTS.json`, `ERRATA.json` | Part 8.2; Part 5.8; Part 9 Table 9.1 | Amendments that relabel verdicts exploratory; errata after the go decision; the analysis code hash, over `analysis/*.py` and the in-repository modules the analysis imports (`records.IMPORTED_CODE`; Q-exploratory-labels). |
+| `data.py` | Part 5.1; Part 5.6 | The ledger and the supplement records as per-seed tables; rule 1 re-checked; censored `adapt_steps` decoded as greater than the largest horizon; Part 6.1 cuts from `pilot/cuts.json`; auxiliary runs (`manifest.AUXILIARY_NOTE`) left out of their arm; each arm's exclusions by cause, and the arms that did not complete their seeds (Q-exclusion-breaker: `Dataset.did_not_complete`, never data still to come); the evaluation episodes replaced for an unstable simulation (Q-mujoco-exception: `Dataset.unstable_replacements`). |
+| `records.py`, `AMENDMENTS.json`, `ERRATA.json` | Part 8.2; Part 5.8; Part 9 Table 9.1 | Amendments that relabel verdicts exploratory; errata (the analysis code's fixes after the go decision, and the defects fixed under Q-exclusion-breaker that `schedule resolve RUN replace --defect-fixed` names); the analysis code hash, over `analysis/*.py` and the in-repository modules the analysis imports (`records.IMPORTED_CODE`; Q-exploratory-labels). |
 | `pilot_check.py` | Part 5.8 (the test run) | Recomputes the go report's G1 and G3 numbers on the pilot ledger and compares them. |
 | `report.py`, `__main__.py` | Part 5; Part 5.8 | Tables, `analysis.json`, `report.md`, provenance; the command line. |
 | `results/supplement_schema.py`, `results/supplement_schema.sha256` | Appendix B (what the frozen row cannot hold); Q-ledger-v2 | Pydantic models of the supplement records written by `pilot.supplement`, frozen at version 1 with their SHA-256 (`sha256sum -c results/supplement_schema.sha256` from the root). |
+
+The docstrings cite "the analysis spec": the build's internal, unregistered design document of the
+analysis, kept outside this repository. Its item numbers (A1, M8, ...) name tables and checks; it
+decides nothing, the registered text and `docs/DECISIONS.md` do (`docs/DECISIONS_EVIDENCE.md`,
+Q-g4-reading).
 
 The verdicts' question keys (run gates, result gates and report keys alike; `configs/registered.py`
 names the kinds) are reported per verdict: a verdict that depends on an open one carries it in
@@ -65,8 +71,10 @@ that changes loaded code, the analysis code (`analysis/*.py` and the modules it 
 ## Files it writes
 
 `<out>/analysis.json`, `<out>/report.md`, `<out>/tables/<name>.csv` and `.json`, in a new directory
-(default `results/analysis/<mode>-<UTC>/`), never overwritten. It writes nothing else; the ledgers and
-the supplement are written by the pilot owner's tools only.
+(default `results/analysis/<mode>-<UTC>/`), never overwritten, and complete or absent: the files are
+written and fsynced into a hidden directory beside it that is renamed to `<out>` at the end, and the directory
+holding `<out>` is fsynced after the rename (`report.write`; an output that cannot be written is a refusal, exit 2).
+It writes nothing else; the ledgers and the supplement are written by the pilot owner's tools only.
 
 ### Supplement records (`results/supplement_schema.py`; read by `analysis.data`)
 
@@ -101,7 +109,12 @@ Q-g2-outcome, Q-g3-arms, Q-g4-reading, Q-floor-rule (Study B), Q-arm-complete (s
 Q-adapt-censoring (`data.py`); and the notes that are not `PENDING` keys: Q-unmatched-reporting,
 Q-return-outcome, Q-detectable-size, Q-exploratory-labels, Q-training-age-systematic,
 Q-rule3-tolerance-sensitivity, Q-treatment-other-N, Q-manipulation-point (`study_a.h3c_outcome`),
-Q-checkpoint-table, Q-ledger-v2 (the supplement).
+Q-checkpoint-table, Q-ledger-v2 (the supplement), Q-exclusion-breaker (`data.py`: an arm whose
+exclusions with one cause reach its seed target "did not complete its seeds (cause, count)" and
+enters no comparison, `study_a.Arm.stopped` and `study_b.StudyB.stopped`; the report lists it and
+every arm's exclusions by cause), Q-mujoco-exception (the report lists every replaced episode),
+Q-g-names (the report, and the command's summary of the verdicts on stdout, name G1 to G5 "Study B
+hypothesis Gk (Part 1.4)").
 
 The answers that changed an earlier proposal here: a box is FALSIFIED only when its Part 5.7 bound
 lies below the minimum effect, otherwise INCONCLUSIVE (Q-falsification-calibration); a secondary
@@ -128,26 +141,31 @@ Points for the group:
 Fast (default `pytest -q`): `tests/test_analysis_matching.py`, `tests/test_analysis_stats.py`,
 `tests/test_analysis_study_a.py`, `tests/test_analysis_study_b.py`, `tests/test_analysis_data.py`,
 `tests/test_analysis_questions.py`, `tests/test_analysis_synthetic.py`, `tests/test_analysis_cli.py`,
-`tests/test_supplement_schema.py`, `tests/test_ledger_schema.py`. One slow case in
-`tests/test_analysis_cli.py` (`pytest -q -m slow`).
+`tests/test_analysis_interim_properties.py`, `tests/test_supplement_schema.py`,
+`tests/test_ledger_schema.py`. Slow cases (`pytest -q -m slow`): one in `tests/test_analysis_cli.py`,
+and the seeded sweep of interim datasets in `tests/test_analysis_interim_properties.py`.
 
 ## What the owner must still do
 
 1. Review every module against Parts 4 and 5 and adopt it by pull request, with
-   `results/supplement_schema.py` and `tests/test_analysis_*`, `tests/test_supplement_schema.py`. A
-   further targeted review of `analysis/` is advised before the go decision: in the build's review
-   record, round 4 of this folder's review still found major findings (fixed), and the folder is large
-   (over 7,000 lines of Python).
+   `results/supplement_schema.py` and `tests/test_analysis_*`, `tests/test_supplement_schema.py`. The
+   convergence review of December 2026 (HANDOVER.md section 12) ran until a round found no major or
+   minor finding; most of its majors were statuses of interim analyses, which
+   `tests/test_analysis_interim_properties.py` now checks against every completion it draws.
 2. Review the answers above in `docs/DECISIONS.md` before the group's ratification meeting (Parts 1, 4
    and 5 freeze at the go decision). At ratification, complete the analysis amendment `A1` already in
    `AMENDMENTS.json` (all 54 keys, `data_seen` false; enter the commit hash, null until then, and the
-   approval), and approve the ledger-schema amendment LS-1 to LS-32 by
-   pull request before the first pilot ledger row is written (X-ledger-schema-amendment).
+   approval), and approve the ledger-schema amendment LS-1 to LS-39 of
+   `docs/ledger_schema_memo.md` (hash in `results/ledger_schema.sha256`) by pull request before the
+   first pilot ledger row is written (X-ledger-schema-amendment).
 3. Run `python -m analysis --mode pilot --ledger results/pilot/ledger.parquet` on the pilot data (Part
    5.8) from a clean commit; exit 3 means an error to fix before the go meeting.
 4. At the go decision, record `analysis_code_hash` in `AMENDMENTS.json` (`records.code_hash()`: the
    analysis code and every in-repository module it imports); after it, record every fix in
-   `ERRATA.json` and Table 9.1.
+   `ERRATA.json` and Table 9.1. A defect in the code or environment fixed under Q-exclusion-breaker
+   (the pilot included) is an erratum too, the one `schedule resolve RUN replace --defect-fixed ID`
+   names: give it every field `ERRATA.json` documents (its two code hashes are equal when the fix
+   changes none of the files the hash covers), or `python -m analysis` refuses to run.
 
 Contracts: `pilot/contracts.py` (contract 4) and HANDOVER.md section 8. Questions and answers:
 `docs/DECISIONS.md` and HANDOVER.md section 9.

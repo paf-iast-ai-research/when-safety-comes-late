@@ -6,9 +6,10 @@ Muhammad Umair Waseem (`.github/CODEOWNERS`).
 ## Status: written for you, not yet yours
 
 The code in this folder was written by the pilot owner's build, which wrote first versions of every
-role's modules so that the pipeline could be tested end to end. **Nothing of it is committed.** It
-becomes Role 5's code only when you have read it, checked it against the pre-registration, and adopted
-it through your own pull request (First Tasks, habit 3).
+role's modules so that the pipeline could be tested end to end. **The pilot owner committed it**
+(`72b034e`, merged to `main` by PR #3), but it becomes Role 5's code only when you have read it,
+checked it against the pre-registration, and adopted it through your own pull request (First Tasks,
+habit 3).
 
 **The targeted search of Appendix C has not been run.** No code runs it and no code or automated
 agent has written a search result: the record files in `studyb/search/` (`search_log.md`,
@@ -71,8 +72,8 @@ group ratifies them.
   the 1,000,000-step schedule and stops at 200,000 steps), **Q-studyb-order** (a non-pilot run starts
   when every main-sweep run under the cuts in force has finished training; an excluded run counts as
   finished), **Q-search-before-pilot** (the pilot's two Study B runs wait for the complete search
-  record, and a "partial" outcome also for its narrowing amendment in the committed
-  `analysis/AMENDMENTS.json`).
+  record, and a "partial" outcome also until its narrowing amendment is ratified and recorded in the
+  committed `analysis/AMENDMENTS.json`).
 * Former result gate: **Q-studyb-eval** (final checkpoint, measurement seeds at every budget and
   horizon, training budgets in turn for contract 1; for the Continuous arm, the midpoints of 100
   equal sub-intervals of [10, 40]). It covers every evaluation of a budget-conditioned run, the
@@ -80,9 +81,13 @@ group ratifies them.
 * Implemented here (`adaptation_steps`, `censored_steps`; `evaluate_fewshot` reports `adapt_steps`),
   and checked again by `pilot.enrichment.adaptation_steps`: Q-adapt-censoring (the largest horizon + 1
   when never reached).
+* Implemented here (`reference_budgets`, which `evaluate_zero_shot` also runs; G3 itself is decided by
+  `analysis.study_b`): Q-g3-arms (the reference budgets of G3's drops: the arm's training levels, or 10
+  and 40 for Continuous, on the zero-shot evaluation's final checkpoint and measurement seeds).
 * Answered notes, not `PENDING` keys: Q-search-depth (`SCREENING_DEPTH = 50`, in each source's
   relevance order, `RESULT_ORDER`; citation lists in full), Q-search-queries (four variants of each
-  query), Q-search-citations (both lists of every work that cites Yao et al.), Q-search-record-scope
+  query), Q-search-citations (both lists of every work that cites Yao et al., and the reference list
+  of every work taken to full text, the three known works included), Q-search-record-scope
   (every screened result listed with a reason), Q-multiplier-adam.
 
 ## Tests
@@ -101,7 +106,9 @@ Slow (`pytest -q -m slow`): `tests/test_studyb_training.py` (tiny training runs 
    Commit the record, report the outcome to the group, and give the path `studyb/search/` to the pilot
    owner for Table 9.0. The scheduler holds every Study B run (`search_record_missing`) until HEAD
    holds a complete record whose outcome is not `included` and, for a `partial` outcome, the
-   amendment `decision.json` names is committed in `analysis/AMENDMENTS.json`.
+   amendment `decision.json` names is ratified and recorded in the committed
+   `analysis/AMENDMENTS.json` (its entry's `commit` names the commit that records the group's
+   ratification; null until then).
 2. Review `conditioning.py` and `evaluation.py` against Table 2.5 and equations (3), (4), (10), (11),
    and adopt them by pull request with `tests/test_studyb_*`.
 3. Review the answers above in `docs/DECISIONS.md` before the group's ratification meeting, in

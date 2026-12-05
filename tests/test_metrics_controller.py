@@ -2,6 +2,8 @@
 
 Pure functions at epoch resolution, gated by the result gate Q-controller-quantities (whose answer in
 Table 9.1 they implement). The key is answered; the gate test pins it open (``pin_open``, tests/conftest.py).
+Also the rate clip's share of the rate-limited arm (Q-rate-limit; no gate of its own) and the name of its
+Onset/MultiplierProposed column.
 """
 
 from __future__ import annotations
@@ -139,7 +141,7 @@ def test_controller_input_checks() -> None:
 # ---------------------------------------------------------------------------------------------
 
 
-def test_rate_limit_clip_share_counts_the_constrained_epochs_in_which_the_clip_bound() -> None:
+def test_rate_limit_clip_share_counts_the_constrained_epochs_in_which_the_clip_bound(pin_open) -> None:
     """Q-rate-limit (Table 9.1): "the report gives the share of constrained epochs in which the clip bound": the
     epochs from onset whose Onset/MultiplierProposed (before the clip) is not the logged multiplier."""
     lam = [HELD] * 4 + [0.011, 0.0216, 0.0327, 0.5, 0.5, 0.5]
@@ -147,6 +149,7 @@ def test_rate_limit_clip_share_counts_the_constrained_epochs_in_which_the_clip_b
     kw = dict(onset_step=4 * E, steps_per_epoch=E, total_steps=10 * E)
     assert metrics.controller.rate_limit_clip_share(list(range(10)), lam, proposed, **kw) == 3 / 6
     assert metrics.controller.rate_limit_clip_share(list(range(10)), lam, lam[:4] + lam[4:], **kw) == 0.0
+    pin_open(*R.PENDING)  # every key open, so that a gate of its own would refuse below
     with allow_pending(False):  # descriptive, no gate of its own: Q-rate-limit gates the rate-limited runs
         assert metrics.controller.rate_limit_clip_share(list(range(10)), lam, [-1.0] * 4 + lam[4:], **kw) == 0.0
     for bad_proposed in ([math.nan] * 5 + lam[5:], [math.nan] * 4 + [-0.1] + lam[5:], proposed[:-1]):
@@ -193,6 +196,9 @@ def test_recovery_never_nan_epochs_and_onset_zero() -> None:
 
 
 def test_recovery_input_checks() -> None:
+    # first a valid call: the gate does not hold, so each ValueError below is an input check's, not the gate's
+    # PendingQuestionError (a ValueError too)
+    assert recovery_steps(range(3), [1.0] * 3, onset_step=0, steps_per_epoch=E) == E
     with pytest.raises(ValueError):
         recovery_steps(range(3), [1.0, 1.0], onset_step=0, steps_per_epoch=E)
     with pytest.raises(ValueError):
@@ -239,7 +245,7 @@ def test_the_docstring_quotes_the_registered_answer_verbatim() -> None:
         return re.sub(r"[\s-]+", " ", text)  # line breaks and list dashes alike
 
     doc = norm(metrics.controller.__doc__)
-    quoted = doc[doc.index('"Controller quantities') + 1:]
+    quoted = doc[doc.index('"controller quantities') + 1:]
     quoted = quoted[:quoted.index(' ..."')]
     assert "If the final value is 0, this means the multiplier stays exactly 0 from e* on." in quoted
     assert not R.is_open("Q-controller-quantities")  # answered (docs/DECISIONS.md, 2026-10-02)

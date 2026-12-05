@@ -71,9 +71,9 @@ KNOWN_WORKS: tuple[str, ...] = (CITATION_SEED, "Sootla et al. (2022)", "Wang et 
 # Q-search-citations): (1) Yao et al.'s reference list; (2) its "cited by" lists in Google Scholar and
 # Semantic Scholar (First Tasks, Role 5 step 5), which list every paper that cites it; (3) for every
 # work in the union of those two lists (deduplicated, as of the search date), its reference list and
-# its two "cited by" lists; (4) the reference list of every other work that reaches the full-text
-# stage in a screened file, a Table C.1 known work included. Every list is screened in full at title
-# and abstract, with no depth limit.
+# its two "cited by" lists; (4) the reference list of every other work taken to full text, the Table
+# C.1 known works included (they are read in full; Yao et al.'s is list (1)). Every list is screened in
+# full at title and abstract, with no depth limit.
 REFERENCES = "references"
 CITED_BY_SOURCES: tuple[str, ...] = ("Google Scholar", "Semantic Scholar")  # answered in Table 9.1 (Q-search-citations)
 CITATION_LIST_KINDS: tuple[str, ...] = (REFERENCES, *(f"cited_by:{s}" for s in CITED_BY_SOURCES))

@@ -3,8 +3,9 @@
 Owner: pilot owner (Role 1). A leaf module (standard library only): ``pilot.launch`` re-exports
 the run-directory file names, ``MULTIPLIER_COLUMN``, ``STEPS_COLUMN``, ``find_omnisafe_run_dir`` and
 ``read_progress``, so existing ``from pilot.launch import TRAIN_RESULT`` imports keep working, and
-``pilot.dependencies``, ``pilot.contracts`` and ``pilot.enrichment`` read run directories without
-importing the launcher. Keeping these names here breaks the import cycle ``pilot.launch`` ->
+``pilot.dependencies`` and ``pilot.contracts`` read run directories without importing the launcher
+(``pilot.enrichment`` reads its names here too, but imports the launcher through
+``pilot.ledger_writer``). Keeping these names here breaks the import cycle ``pilot.launch`` ->
 ``pilot.dependencies`` -> ``pilot.launch``.
 
 Layout. Part 3.4: "Each run saves a checkpoint every 200,000 steps, at onset, and at the end of
@@ -24,6 +25,7 @@ evaluation.json below):
 from __future__ import annotations
 
 import csv
+import hashlib
 import json
 import numbers
 import re
@@ -58,6 +60,17 @@ def row_epoch(row: Mapping[str, Any]) -> int | None:
     except ValueError:
         return None
     return int(value) if value.is_integer() else None
+
+
+def file_sha256(path: Path) -> str:
+    """The SHA-256 of a file's bytes, read in 1 MiB blocks (a checkpoint, a ledger): the digest
+    ``pilot.dependencies`` records for a continuation's parent checkpoint and ``pilot.enrichment`` checks and
+    lists in the freeze manifest."""
+    digest = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for block in iter(lambda: fh.read(1 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
 
 
 def find_omnisafe_run_dir(run_dir: Path) -> Path:

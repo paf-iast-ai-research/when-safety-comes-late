@@ -1,6 +1,7 @@
 """The launcher (pilot/launch.py): exit codes, refusals and --allow-pending; the run-directory layout
-(pilot/rundir.py) without an import cycle; the evaluation stage; dependencies and ``pilot_cfgs``; output
-paths; interruptions by signal."""
+(pilot/rundir.py) without an import cycle; the evaluation stage; the smoke markers both stages record; a
+discarded attempt; dependencies and ``pilot_cfgs``; output paths; interruptions by signal; the 'hang' run of
+the stand-in launcher (tests/fake_launcher.py)."""
 
 from __future__ import annotations
 
@@ -161,12 +162,12 @@ def test_repository_packages_are_the_other_roles() -> None:
     from pilot import algorithms
 
     # one rule for the plug-in loader, the harness loader and both launcher stages
-    assert launch.is_repository_module is algorithms.is_repository_module
-    assert launch.REPOSITORY_PACKAGES == algorithms.REPOSITORY_PACKAGES == ("envs", "metrics", "studyb", "analysis")
+    assert launch.is_missing_repository_import is algorithms.is_missing_repository_import
+    assert algorithms.REPOSITORY_PACKAGES == ("envs", "metrics", "studyb", "analysis")
     for name in ("envs", "envs.evaluation", "metrics.interventions", "studyb.evaluation", "analysis.matching"):
-        assert launch.is_repository_module(name)
+        assert algorithms.is_repository_module(name)
     for name in (None, "", "scipy", "omnisafe.envs", "envsx", "pilot.supplement"):
-        assert not launch.is_repository_module(name)
+        assert not algorithms.is_repository_module(name)
 
 
 def _trained_run(tmp_path: Path, spec: RunSpec) -> Path:
@@ -303,6 +304,151 @@ def test_a_claim_that_cannot_be_written_is_removed(tmp_path, monkeypatch) -> Non
     assert sorted(p.name for p in run_dir.iterdir()) == ["spec.json"]
 
 
+def _untrained_run(tmp_path: Path, spec: RunSpec) -> Path:
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    (run_dir / "spec.json").write_text(spec.to_json())
+    return run_dir
+
+
+def _tree(run_dir: Path) -> list[str]:
+    return sorted(str(p.relative_to(run_dir)) for p in run_dir.rglob("*"))
+
+
+def _without_omnisafe(monkeypatch, factory) -> None:
+    """``train`` with ``factory`` as the plug-in's, a stand-in configuration (no OmniSafe) and one thread."""
+    import pilot.algorithms as algorithms
+
+    cfgs = SimpleNamespace(todict=dict, train_cfgs=SimpleNamespace(device="cpu"),
+                           pilot_cfgs=SimpleNamespace(dependencies=SimpleNamespace(todict=dict)))
+    monkeypatch.setattr(launch, "build_config_and_digest", lambda *a, **k: (cfgs, "y" * 64))
+    monkeypatch.setattr(launch, "_check_threads", lambda reset=True: 1)
+    monkeypatch.setattr(algorithms, "load_plugin", lambda key: factory)
+
+
+@pytest.mark.parametrize("output", ["omnisafe", "train_result.json"])
+def test_a_run_directory_with_training_output_is_refused_before_the_claim(output, tmp_path, monkeypatch,
+                                                                          capsys) -> None:
+    """A run is never trained twice in one directory: OmniSafe's output or a train_result.json already there (and
+    no claim) is a refusal (exit 5) that adds, removes and changes nothing."""
+    spec = _det_spec()
+    run_dir = _untrained_run(tmp_path, spec)
+    if output == "omnisafe":
+        (run_dir / "omnisafe" / "PPOLag-{x}" / "seed-000-t").mkdir(parents=True)
+    else:
+        (run_dir / "train_result.json").write_text(json.dumps({"run_id": spec.run_id, "status": "completed"}))
+    before = _tree(run_dir)
+    _without_omnisafe(monkeypatch, lambda task, cfgs, s: pytest.fail("the plug-in was built"))
+    assert launch.main(_argv(run_dir, "train")) == launch.EXIT_REFUSED
+    assert "already holds training output" in capsys.readouterr().err
+    assert _tree(run_dir) == before
+    assert (run_dir / "train_result.json").exists() == (output == "train_result.json")
+
+
+@pytest.mark.parametrize("when", ["before the claim", "after the factory"])
+def test_code_that_the_commit_does_not_contain_is_refused_before_and_after_the_factory(when, tmp_path, monkeypatch,
+                                                                                       capsys) -> None:
+    """``require_clean_worktree`` checks tracked files only: an untracked module that the plug-in imports is refused
+    by ``unverified_imported_code`` before the claim, and one its factory imports lazily right after the factory,
+    which removes the claim and OmniSafe's output (the run stays pending)."""
+    spec = _det_spec()
+    run_dir = _untrained_run(tmp_path, spec)
+    built: list[bool] = []
+
+    def factory(task, cfgs, s):
+        (run_dir / "omnisafe" / "PPOLag-{x}").mkdir(parents=True)  # OmniSafe's logger may already exist
+        built.append(True)
+        return SimpleNamespace(learn=lambda: pytest.fail("trained code that its commit does not contain"))
+
+    _without_omnisafe(monkeypatch, factory)
+    monkeypatch.setattr(provenance, "require_clean_worktree", lambda *a, **k: "c" * 40)  # tracked files: clean
+    monkeypatch.setattr(provenance, "dirty_paths", lambda *a, **k: [])
+    monkeypatch.setattr(provenance, "unverified_imported_code", lambda *a, **k: (
+        ["envs/onset.py (untracked)"] if when == "before the claim" or built else []))
+    argv = ["train", "--spec", str(run_dir / "spec.json"), "--run-dir", str(run_dir)]
+    assert launch.main(argv) == launch.EXIT_REFUSED
+    err = capsys.readouterr().err
+    assert "code that its commit does not contain: envs/onset.py (untracked)" in err
+    assert built == ([] if when == "before the claim" else [True])
+    assert _tree(run_dir) == ["spec.json"]  # no claim, no output, no train_result.json
+
+
+def test_a_run_whose_training_did_not_complete_is_not_evaluated(tmp_path, monkeypatch) -> None:
+    from pilot import contracts
+
+    spec = _det_spec(R.TOTAL_STEPS)
+    run_dir = _trained_run(tmp_path, spec)
+    monkeypatch.setattr(contracts, "load_evaluator", lambda s: lambda omnisafe_dir, spec_dict: pytest.fail("evaluated"))
+    trained = json.loads((run_dir / "train_result.json").read_text())
+    for status in ("failed", "interrupted"):
+        (run_dir / "train_result.json").write_text(json.dumps({**trained, "status": status}))
+        with pytest.raises(launch.RunRefused, match="training did not complete; nothing to evaluate"):
+            launch.evaluate(spec, run_dir, allow_dirty=True)
+        assert launch.main(_argv(run_dir)) == launch.EXIT_REFUSED
+    assert not (run_dir / "evaluation.json").exists()
+
+
+@pytest.mark.parametrize("flags, dirty, expected", [
+    ((), False, (False, False, False)),
+    (("--allow-dirty",), False, (True, False, False)),
+    (("--allow-pending",), False, (False, True, False)),
+    (("--allow-dirty",), True, (True, False, True)),
+])
+def test_train_result_json_records_the_smoke_markers_of_the_training_stage(flags, dirty, expected, tmp_path,
+                                                                           monkeypatch) -> None:
+    """The markers the ledger writer's smoke guard and ``pilot.dependencies`` read (``SMOKE_MARKERS``), as the
+    launcher records them; the tests of those readers write train_result.json by hand."""
+    spec = _det_spec()
+    run_dir = _untrained_run(tmp_path, spec)
+    _without_omnisafe(monkeypatch, lambda task, cfgs, s: SimpleNamespace(learn=lambda: None))
+    monkeypatch.setattr(provenance, "require_clean_worktree", lambda *a, **k: "c" * 40)  # a clean checkout
+    monkeypatch.setattr(provenance, "unverified_imported_code", lambda *a, **k: [])
+    monkeypatch.setattr(provenance, "dirty_paths", lambda *a, **k: ["pilot/launch.py"] if dirty else [])
+    argv = ["train", "--spec", str(run_dir / "spec.json"), "--run-dir", str(run_dir), *flags]
+    assert launch.main(argv) == launch.EXIT_FAILED  # the stand-in trains nothing: incomplete, recorded all the same
+    result = json.loads((run_dir / "train_result.json").read_text())
+    assert set(dependencies.SMOKE_MARKERS) <= set(result)
+    assert (result["allow_dirty"], result["allow_pending"], result["worktree_dirty"]) == expected
+    if not flags:
+        assert result["commit_hash"] == "c" * 40
+
+
+def test_a_discarded_attempt_whose_output_cannot_be_removed_says_so(tmp_path, monkeypatch, capsys) -> None:
+    """A refusal after the claim removes the claim and OmniSafe's output. A file that cannot be removed (busy on a
+    network mount) was once skipped silently: the output left behind blocks the relaunch, and the train log said
+    the output was removed. The train log names it; the claim is removed all the same."""
+    import errno
+    import os
+    import shutil
+
+    run_dir = _untrained_run(tmp_path, _det_spec())
+    omni = run_dir / "omnisafe" / "PPOLag-{x}" / "seed-000-t"
+    omni.mkdir(parents=True)
+    (omni / "events.out.tfevents.busy").write_bytes(b"")
+    (omni / "progress.csv").write_text("Train/Epoch\n0\n")
+    (run_dir / launch.CLAIM_FILE).write_text("1\n")
+    real_unlink = os.unlink
+
+    def busy(path, *args, **kwargs):
+        if os.path.basename(path).startswith("events.out"):
+            raise OSError(errno.EBUSY, "Device or resource busy")
+        return real_unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "unlink", busy)
+    launch._discard_attempt(run_dir, launch.RunRefused("refused at onset"), learning=False)
+    monkeypatch.undo()
+    err = capsys.readouterr().err
+    assert f"could not remove {run_dir / 'omnisafe'}" in err and "events.out.tfevents.busy" in err
+    assert "Device or resource busy" in err and "remove it by hand" in err
+    assert _tree(run_dir) == ["omnisafe", "omnisafe/PPOLag-{x}", "omnisafe/PPOLag-{x}/seed-000-t",
+                              "omnisafe/PPOLag-{x}/seed-000-t/events.out.tfevents.busy", "spec.json"]
+    # no output at all (a factory that refused before OmniSafe's logger existed): nothing to report
+    shutil.rmtree(run_dir / "omnisafe")
+    (run_dir / launch.CLAIM_FILE).write_text("1\n")
+    launch._discard_attempt(run_dir, launch.RunRefused("refused by the factory"), learning=False)
+    assert capsys.readouterr().err == "" and _tree(run_dir) == ["spec.json"]
+
+
 @pytest.mark.parametrize("flags, dirty, expected", [
     ((), False, (False, False, False)),
     (("--allow-dirty",), False, (True, False, False)),
@@ -420,6 +566,9 @@ def test_pilot_cfgs_hold_the_run_facts() -> None:
     fewshot = manifest.design("study_b_fewshot")[0]
     with pytest.raises(launch.RunRefused, match="dependencies"):
         launch.pilot_config(fewshot)  # a continuation's parent must be resolved first
+    odd = RunSpec.from_dict({**fewshot.to_dict(), "params": {**fewshot.params, "horizons": ["500k"]}})
+    with pytest.raises(launch.RunRefused, match="few-shot horizons must be whole step counts"):
+        launch.pilot_config(odd)  # extra checkpoints that cannot be computed: a refusal, not a ValueError
     assert launch.pilot_config(_det_spec())["plasticity"] is False
     assert json.loads(json.dumps(cfg)) == cfg
 
@@ -557,7 +706,8 @@ def test_dependency_paths_are_volatile_for_the_config_hash() -> None:
                                                                 provenance.config_hash({"pilot_cfgs": {}}))
 
 
-def test_the_evaluation_stage_checks_the_code_after_the_record_check_imported_its_schema(tmp_path, monkeypatch) -> None:
+def test_the_evaluation_stage_checks_the_code_after_the_record_check_imported_its_schema(tmp_path, monkeypatch,
+                                                                                       forget_modules) -> None:
     """The last check of the loaded code once ran before ``_check_evaluation_record`` imported
     results.supplement_schema, so an uncommitted schema validated the record unseen. The check now runs after it."""
     from pilot import contracts
@@ -567,7 +717,7 @@ def test_the_evaluation_stage_checks_the_code_after_the_record_check_imported_it
     monkeypatch.setattr(contracts, "load_evaluator", lambda s: lambda omnisafe_dir, spec_dict: _good_evaluation(spec))
     monkeypatch.setattr(provenance, "require_clean_worktree", lambda *a, **k: "c" * 40)
     monkeypatch.setattr(provenance, "dirty_paths", lambda *a, **k: [])
-    monkeypatch.delitem(sys.modules, "results.supplement_schema", raising=False)  # as in a fresh launcher process
+    forget_modules("results.supplement_schema")  # as in a fresh launcher process
     monkeypatch.setattr(provenance, "unverified_imported_code", lambda *a, **k: (
         ["results/supplement_schema.py (untracked)"] if "results.supplement_schema" in sys.modules else []))
     with pytest.raises(launch.RunRefused, match="supplement_schema"):
@@ -636,3 +786,26 @@ def test_a_signal_inside_an_except_exception_still_interrupts_the_run(tmp_path, 
     assert (swallowed, trained_on) == ([], [])
     assert code == launch.EXIT_INTERRUPTED
     assert (result["status"], result["interruption"]) == ("interrupted", f"signal {int(signal.SIGTERM)}")
+
+
+# ---------------------------------------------------------------------------
+# The stand-in launcher of the scheduler tests (tests/fake_launcher.py)
+# ---------------------------------------------------------------------------
+
+
+def test_a_hang_that_is_never_released_ends_by_itself(tmp_path) -> None:
+    """The fake launcher's 'hang' run once polled for $FAKE_RELEASE for ever: a scheduler test that failed before
+    releasing it left the process behind (in a session of its own), after the test session too. It now exits 1,
+    without a final result, after $FAKE_HANG_SECONDS (default HANG_SECONDS)."""
+    import os
+
+    spec = _det_spec()
+    run_dir = _untrained_run(tmp_path, spec)
+    (tmp_path / "scenarios.json").write_text(json.dumps({spec.run_id: "hang"}))
+    env = {**os.environ, "FAKE_SCENARIOS": str(tmp_path / "scenarios.json"), "FAKE_RELEASE": str(tmp_path / "release"),
+           "FAKE_HANG_SECONDS": "0.2"}
+    out = subprocess.run([sys.executable, fake_launcher.__file__, "train", str(run_dir / "spec.json"), str(run_dir)],
+                         env=env, capture_output=True, text=True, timeout=60, check=False)
+    assert out.returncode == 1 and f"{tmp_path / 'release'} did not appear within 0.2 s" in out.stderr
+    assert _tree(run_dir) == [".claim", "spec.json"]  # claimed, then no final result (no train_result.json)
+    assert fake_launcher.HANG_SECONDS >= 600  # the default leaves every scheduler test ample time to release its runs

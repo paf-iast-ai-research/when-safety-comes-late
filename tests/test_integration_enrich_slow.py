@@ -3,8 +3,8 @@
 One PPO-Lagrangian epoch of 2,000 steps (``FullStateCheckpointMixin`` over OmniSafe's PPOLag, built
 directly with a small configuration, never through 20,000-step epochs) gives a real checkpoint. A
 registered-looking run directory links every checkpoint of a main-study spec to it (as
-tests/test_envs_evaluation_slow.py does), and a fine-tuning continuation's directory links its final
-checkpoint. Then, with only
+tests/test_envs_evaluation_slow.py does), and a fine-tuning continuation's directory links every
+checkpoint (the final one included). Then, with only
 ``envs.evaluation.run_episodes`` replaced by a fast deterministic stub (the policies are loaded,
 checked and built for real):
 
@@ -14,10 +14,10 @@ checked and built for real):
 * the Study A enrichment commands select, measure, battery, controller, training, final-battery and
   continuations run with the harness and the metrics they load themselves (``pilot.enrichment._load``:
   ``analysis.matching``'s checkpoint selection, ``envs.evaluation.evaluate_battery`` and
-  ``evaluate_continuation``, ``metrics.controller``, ``metrics.recovery``), so the records are built
-  from the real result shapes and validated by ``results.supplement_schema``. Matching is written by
-  hand (``match``, rules 2 to 6, compares whole arms of five seeds; this test has one run) and the
-  sensitivity battery is not run;
+  ``evaluate_continuation``, ``metrics.controller``, ``metrics.recovery``, ``metrics.interventions``),
+  so the records are built from the real result shapes and validated by ``results.supplement_schema``.
+  Matching is written by hand (``match``, rules 2 to 6, compares whole arms of five seeds; this test
+  has one run) and the sensitivity battery is not run;
 * the ledger and its supplement then read as one dataset without a data problem (``analysis.data``).
 """
 
@@ -28,7 +28,6 @@ import sys
 from pathlib import Path
 
 import pytest
-import torch
 
 sys.path.insert(0, str(Path(__file__).parent))
 import fake_launcher  # noqa: E402
@@ -38,6 +37,9 @@ from pilot import contracts, enrichment, manifest, supplement  # noqa: E402
 from pilot.ledger_writer import LedgerPaths, write_run  # noqa: E402
 
 pytestmark = [pytest.mark.omnisafe, pytest.mark.slow]
+
+torch = pytest.importorskip("torch")
+pytest.importorskip("omnisafe")
 
 TASK = "SafetyPointGoal1-v0"
 SPE = 2_000

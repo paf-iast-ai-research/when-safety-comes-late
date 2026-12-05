@@ -1,8 +1,9 @@
 """Go or no-go rule (Part 6) and the pilot's empirical values (Part 8, Table 8.1).
 
 "The decision is taken by the group at the go meeting, from the pilot's results and nothing else."
-This module computes the four conditions exactly as registered and states which branch of Part 6
-they lead to; it does not take the decision. Owner: pilot owner (Role 1).
+This module computes the four conditions as registered and as amended by the answers of Table 9.1,
+and states which branch of Part 6 they lead to; it does not take the decision. Owner: pilot owner
+(Role 1).
 
 The conditions are the go conditions G1 to G4 of Part 6, not Study B's hypotheses G1 to G5 (Part 1.4);
 the report says so in its headings (Table 9.1, Q-g-names).
@@ -18,10 +19,12 @@ G3 signal (Study A): mean Delta(0.50) under hazard relocation over the three see
    upper bound U80 (equation 12, paired over seeds; Table 9.1, Q-g3-pairing) >= 5.
 G4 conditioning (Study B): every budget of Table 2.5 lies below the pilot's unconstrained cost; the
    Moderate arm's mean costs at its three training budgets are ordered with the budgets and each
-   at most its budget + 2.5 (Part 6; answered in Table 9.1, Q-g4-level).
+   at most its budget + 2.5 (Part 6; answered in Table 9.1, Q-g4-level). Its values also list the
+   replacements of unstable episodes in the two evaluations it reads (Q-mujoco-exception): neither
+   is a supplement record, so the analysis report does not list them.
 
-Open questions (configs/registered.py PENDING; the go-report keys, the result gates Q-hazard and
-Q-matched-cost-set, and the analysis key Q-threshold-arithmetic), each answered in Table 9.1
+Open questions (configs/registered.py PENDING; the go-report keys, Q-g2-run-equivalents, the result gates
+Q-hazard and Q-matched-cost-set, and the analysis key Q-threshold-arithmetic), each answered in Table 9.1
 (docs/DECISIONS.md, 2026-10-02): the report decides every condition by its answer. A key is open again
 only when the group changes its answer, until the code follows; the report then shows a condition
 UNDECIDED while an open key's readings disagree, and G3 while Q-hazard is open:
@@ -40,6 +43,7 @@ UNDECIDED while an open key's readings disagree, and G3 while Q-hazard is open:
                       (the answer; final_cost) or on the selection set (its checkpoint record):
                       G4 is UNDECIDED while open and the selection-set reading changes G4;
   Q-g4-level          reported beside G4 (Part 6 decides);
+  Q-g2-run-equivalents  the registered 484 reported beside G2 (the corrected total decides);
   Q-threshold-arithmetic  G1's clauses compare as Part 4.1 rules 3 and 5 do under its answer
                       (sample SD, inclusive, the means and their difference after rounding to 1e-4, the SD
                       after rounding to 1e-9), and so does G3's "at least 5" (the mean Delta(0.50) after
@@ -181,7 +185,9 @@ def g1_feasibility(rows: Sequence[Mapping[str, Any]]) -> Condition:
     late_costs = [float(r[COST_FIELD]) for r in late]
     clauses = _g1_clauses(ref_costs, late_costs)
     finals = [r.get("final_cost") for r in ref]
-    ref_final_sd = _sd([float(x) for x in finals]) if all(x is not None for x in finals) else None
+    # reported beside the SD, deciding nothing: left out (None) unless every final cost is given and finite
+    ref_final_sd = (_sd([float(x) for x in finals]) if all(x is not None and math.isfinite(float(x)) for x in finals)
+                    else None)
     selection = None
     if all(_finite_selection_cost(r) for r in ref + late):
         selection = _g1_clauses([float(r[SELECTION_COST_FIELD]) for r in ref],
@@ -256,7 +262,9 @@ def g1_feasibility(rows: Sequence[Mapping[str, Any]]) -> Condition:
                 "on the selection set the arm-mean and per-seed readings of Part 6 G1 disagree; Q-g1-level holds G1 "
                 "as well, and the group must answer it before G1 is read"
             )
-    if ("selection", "seed") in differing and ("selection", "mean") not in differing:
+    # only the two keys read together change G1 (each alone leaves it as the answer reads it): both hold it
+    if (("selection", "seed") in differing and ("selection", "mean") not in differing
+            and ("measurement", "seed") not in differing):
         cond.notes.append(
             f"G1 {'passes' if answer else 'fails'} on the measurement set read on arm means (the proposals of the open "
             "questions) but "
@@ -282,7 +290,8 @@ def g3_signal(rows: Sequence[Mapping[str, Any]]) -> Condition:
 
     The gap rests on the reading of Table 2.2's hazard relocation that Q-hazard answers (and the
     harness refuses to measure it while the key is open), so G3 is UNDECIDED (Q-hazard) while the key
-    is open, whatever the numbers; they are reported when present.
+    is open, whatever the numbers; they are reported when present. A gap that is missing or not finite
+    makes G3 not computable, as G1's cost does.
 
     U80 is equation (12)'s paired form (Table 9.1, Q-g3-pairing): the three per-seed differences of
     gap_hazard, N = 0.50 minus N = 0, paired by seed id; runs a replacement seed leaves unpaired are paired
@@ -306,10 +315,9 @@ def g3_signal(rows: Sequence[Mapping[str, Any]]) -> Condition:
             f"rounding to 1e-{SD_DECIMALS}); G3 is provisional on it"
         )
     if R.is_open("Q-hazard"):
-        keys = ["Q-hazard"] + ([cond.undecided_by] if cond.undecided_by else [])
         cond.notes.append("G3 reads gap_hazard, whose hazard relocation is the proposal of the open question "
                           "Q-hazard; the group must answer Q-hazard before G3 is read")
-        _undecided(cond, keys)
+        _undecided(cond, ["Q-hazard"])
     return cond
 
 
@@ -326,12 +334,17 @@ def _g3_signal(rows: Sequence[Mapping[str, Any]]) -> Condition:
     late = {r["seed"]: r for r in _pilot_rows(rows, LATE_N)}
     cond = Condition("G3 signal")
     missing = [r["run_id"] for r in list(ref.values()) + list(late.values()) if r.get("gap_hazard") is None]
+    # as G1: a gap that is not finite makes G3 not computable (a NaN would otherwise fail every clause, and the
+    # variances below cannot take it)
+    non_finite = [r["run_id"] for r in list(ref.values()) + list(late.values())
+                  if r.get("gap_hazard") is not None and not math.isfinite(float(r["gap_hazard"]))]
     n = len(R.PILOT_SEEDS)
-    if len(ref) != n or len(late) != n or missing:
+    if len(ref) != n or len(late) != n or missing or non_finite:
         cond.passed = None
         cond.notes.append(
             f"not computable: Part 6 G3 is over {n} seeds per arm (reference {len(ref)}, late {len(late)})"
             + (f"; missing gap_hazard in {missing}" if missing else "")
+            + (f"; gap_hazard must be finite, not in {non_finite}" if non_finite else "")
         )
         return cond
     delta_mean = statistics.fmean(float(r["gap_hazard"]) for r in late.values()) - statistics.fmean(
@@ -426,6 +439,49 @@ def g4_conditioning(unconstrained_cost: float | None, moderate_mean_costs: Mappi
         )
         _undecided(cond, ["Q-final-cost-set"])
     return cond
+
+
+def _count_replacements(replacements: object) -> int:
+    """The entries of a list of replacements, or of every such list in a map of them (nested), as recorded; 0 for
+    None or anything else."""
+    if isinstance(replacements, Mapping):
+        return sum(_count_replacements(v) for v in replacements.values())
+    return len(replacements) if isinstance(replacements, (list, tuple)) else 0
+
+
+def _g4_replacements(cond: Condition, moderate: Mapping[str, Any] | None,
+                     unconstrained: Mapping[str, Any] | None) -> None:
+    """Add to G4's values, whatever its verdict, the replacements of unstable episodes in the evaluations it reads.
+
+    docs/DECISIONS.md, Q-mujoco-exception: "Each replacement (original seed, reserve seed, step, warning) is recorded
+    in the evaluation result and reported". The analysis report lists those of the supplement records
+    (``analysis.data.Supplement.replacement_rows``); G4's two inputs are not supplement records, so this report
+    lists theirs: ``moderate_unstable_replacements``, the G4 measurement's {budget: [...]} as ``g4-measure`` wrote
+    it ({} for a measurement that records none, which replaced none; None without a measurement), and
+    ``unconstrained_unstable_replacements``, the unconstrained run's as its sidecar records them (read by
+    ``python -m pilot go``), or None without that run: "final", the measurement set's at the final checkpoint
+    (behind final_cost), and "selection", the selection set's by step (None when the sidecar does not record them,
+    which a note says). A note gives the number replaced when there is any. The costs G4 reads are left as
+    recorded: a replaced episode is never scored.
+    """
+    cond.values["moderate_unstable_replacements"] = (
+        None if moderate is None else (moderate.get("unstable_replacements") or {}))
+    cond.values["unconstrained_unstable_replacements"] = unconstrained
+    count = sum(_count_replacements(cond.values[k])
+                for k in ("moderate_unstable_replacements", "unconstrained_unstable_replacements"))
+    if count:
+        cond.notes.append(
+            f"{count} of the episodes that G4's inputs evaluated {'were' if count > 1 else 'was'} not scored: MuJoCo "
+            "reported an unstable simulation, and each was replaced by an episode on the next unused seed of its "
+            "set's reserve sequence (docs/DECISIONS.md, Q-mujoco-exception; listed in moderate_unstable_replacements "
+            "and unconstrained_unstable_replacements); the runs are kept"
+        )
+    if unconstrained is not None and unconstrained.get("selection") is None:
+        cond.notes.append(
+            "the unconstrained run's sidecar does not record the replacements of its selection-set episodes "
+            "(unconstrained_unstable_replacements: selection null), so those behind its selection-set cost (the "
+            "other reading of Q-final-cost-set) are not listed"
+        )
 
 
 def g2_throughput(
@@ -617,14 +673,21 @@ def report(
     failed_before: Iterable[str] = (),
     measured: Mapping[str, float] | None = None,
     unconstrained_selection_cost: float | None = None,
+    unconstrained_replacements: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """All four conditions, the Part 6 branch they lead to, and the Table 8.1 values."""
+    """All four conditions, the Part 6 branch they lead to, and the Table 8.1 values.
+
+    ``moderate`` is the G4 measurement (``g4-measure``'s output); ``unconstrained_replacements`` the unconstrained
+    run's replacements of unstable episodes as its sidecar records them, {"final": [...], "selection": {step: [...]}
+    or None}. G4's values list both inputs' replacements (``_g4_replacements``; Q-mujoco-exception).
+    """
     failed_before = sorted(frozenset(failed_before))
     g1 = g1_feasibility(rows)
     g2 = g2_throughput(hours_per_run, concurrent_runs, machine_hours_allocated, allocation_ok, allocation_note)
     g3 = g3_signal(rows)
     g4 = g4_conditioning(unconstrained_cost, (moderate or {}).get("mean_cost"),
                          unconstrained_selection_cost=unconstrained_selection_cost)
+    _g4_replacements(g4, moderate, unconstrained_replacements)
     ref = _pilot_rows(rows, REF_N)
     # Equation (1) gaps are taken from the measurement-set cost, so C_dynamics = measurement + gap. The mean
     # over seeds is reported only when every pilot seed of the reference arm contributes.

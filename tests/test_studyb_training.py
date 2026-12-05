@@ -287,15 +287,17 @@ def test_the_continuation_starts_from_the_parents_final_learner(moderate, fewsho
     assert levels["kind"] == "fewshot" and levels["keys"].tolist() == [5.0] and levels["cost_limits"].tolist() == [5.0]
     assert levels["values"].tolist() == [pytest.approx(R.LAGRANGE_MULTIPLIER_INIT)]  # "a fresh multiplier at 0.001"
     record = json.loads((fewshot.omni / "continuation.json").read_text())
-    assert record["restore"]["parent_run_id"] == moderate.spec.run_id and record["restore"]["parent_step"] == 2 * TINY
-    assert record["restore"]["restored"] == ["pi", "reward_critic", "cost_critic", "obs_normalizer"]
+    # restore_learner's summary at the top level, as every continuation writes it (HANDOVER.md section 8)
+    assert {k: record[k] for k in fewshot.algo._restore_summary} == json.loads(json.dumps(fewshot.algo._restore_summary))
+    assert record["parent_run_id"] == moderate.spec.run_id and record["parent_step"] == 2 * TINY
+    assert record["restored"] == ["pi", "reward_critic", "cost_critic", "obs_normalizer"]
     sha = fewshot.cfgs.pilot_cfgs.dependencies[moderate.spec.run_id]["checkpoint_sha256"]
-    assert record["restore"]["parent_checkpoint_sha256"] == sha
-    assert record["budget"] == 5.0 and record["horizons"] == [200_000]
+    assert record["parent_checkpoint_sha256"] == sha
+    assert record["rule"] == "Table 9.1, Q-continuations (pilot.dependencies.restore_learner)"
+    assert record["run_id"] == fewshot.spec.run_id and record["budget"] == 5.0 and record["horizons"] == [200_000]
     # cut 3 keeps the full continuation's 1,000,000-step schedule (Table 9.1, Q-continuations), in this run's epochs
-    assert record["restore"]["actor_schedule"] == {"type": "LinearLR", "total_iters": R.FEWSHOT_STEPS // TINY,
-                                                   "schedule_steps": R.FEWSHOT_STEPS,
-                                                   "lr": fewshot.algo._cfgs.model_cfgs.actor.lr}
+    assert record["actor_schedule"] == {"type": "LinearLR", "total_iters": R.FEWSHOT_STEPS // TINY,
+                                        "schedule_steps": R.FEWSHOT_STEPS, "lr": fewshot.algo._cfgs.model_cfgs.actor.lr}
     assert record["multiplier"] == {"init": pytest.approx(R.LAGRANGE_MULTIPLIER_INIT), "cost_limit": 5.0,
                                     "lambda_lr": R.LAGRANGE_MULTIPLIER_LR, "optimizer": "Adam"}
 
@@ -339,6 +341,8 @@ def test_a_continuation_refuses_a_parent_step_that_is_not_the_final_checkpoint(m
 
 PARENT_PROBLEMS = {  # a change of the parent's spec.json or config.json -> the words of the refusal
     "plugin": (lambda s, c: ({**s, "plugin": "ppolag"}, c), "is plug-in 'ppolag', not a Study B training run"),
+    "pilot parent": (lambda s, c: ({**s, "run_id": "P-B-Moderate-s0", "group": "pilot", "pilot": True}, c),
+                     "(group 'pilot') is not a main-study Study B training run"),  # Part 3.6, the pilot's runs not reused
     "arm": (lambda s, c: ({**s, "arm": "Dense"}, c), "has arm 'Dense'"),
     "seed": (lambda s, c: ({**s, "seed": 1, "run_id": "B-Moderate-s1"}, c), "has seed 1"),
     "task": (lambda s, c: ({**s, "task": "SafetyPointButton1-v0"}, c), "has task 'SafetyPointButton1-v0'"),

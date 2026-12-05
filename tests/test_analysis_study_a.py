@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import dataclasses
+import math
 import sys
 from pathlib import Path
 from typing import Any, Callable
@@ -14,7 +16,7 @@ import test_analysis_synthetic as syn  # noqa: E402
 from analysis import data, matching, questions, stats, study_a  # noqa: E402
 from analysis import verdict as V  # noqa: E402
 from configs import registered as R  # noqa: E402
-from pilot.manifest import CUTS  # noqa: E402
+from pilot.manifest import CUTS, RunSpec  # noqa: E402
 from results import supplement_schema as S  # noqa: E402
 
 TASK = R.PRIMARY_TASK
@@ -24,7 +26,7 @@ SPECS = {s.run_id: s for s in syn.specs(groups=("main", "treatment", "controller
 @pytest.fixture
 def keys_open(monkeypatch):
     """Every PENDING key open (configs.registered.ANSWERED_QUESTIONS empty): the test reads the other readings that
-    analysis.verdict computes only while a key is open, whatever the amendment log has answered since."""
+    analysis.verdict computes only while a key is open, whatever keys R.ANSWERED_QUESTIONS lists."""
     monkeypatch.setattr(R, "ANSWERED_QUESTIONS", frozenset())
 
 
@@ -187,7 +189,7 @@ def test_h0_and_the_boxes_it_stops() -> None:
         assert v.status == V.NOT_TESTED and "not tested, not as falsified" in v.reason
     assert "D(reset)" in verdicts["H3b"].numbers  # the estimates are still computed
     for key, v in verdicts.items():  # the secondary cells of H3 and H4 are not tested either
-        if key.startswith(("H3a[", "H3b[", "H4[")):
+        if key.startswith(("H3a[", "H3b[", "H3c[", "H4[")):
             assert v.status == V.NOT_TESTED and "not tested, not as falsified" in v.reason, (key, v.status, v.reason)
     out = V.Outcome
     assert study_a.h0_from(out(V.FALSIFIED), out(V.INCONCLUSIVE), V.PROPOSED) == V.INCONCLUSIVE
@@ -203,7 +205,7 @@ def test_h0_is_inconclusive_when_the_missing_part_cannot_change_it() -> None:
     no_support = {f"{c}.{k}": v for c in R.STEP_MATCHING_CONTROLS
                   for k, v in (("status", V.NOT_COMPUTABLE), ("support", False), ("falsification", None))}
     h1 = V.Outcome(V.NOT_COMPUTABLE, numbers=no_support)
-    assert not study_a.could_be_supported(h1) and study_a.could_be_falsified(h1, V.PROPOSED)
+    assert not study_a.could_be_supported(h1, V.PROPOSED) and study_a.could_be_falsified(h1, V.PROPOSED)
     assert study_a.h0_from(h1, V.Outcome(V.INCONCLUSIVE), V.PROPOSED) == V.INCONCLUSIVE
     assert study_a.h0_from(h1, V.Outcome(V.FALSIFIED), V.PROPOSED) == V.NOT_COMPUTABLE  # H0 may still be supported
     shut = V.Outcome(V.NOT_COMPUTABLE, numbers={**no_support, **{f"{c}.falsification": False
@@ -216,17 +218,26 @@ def test_h0_is_inconclusive_when_the_missing_part_cannot_change_it() -> None:
 
 def test_h3_part_reads_its_stored_support_and_falsification() -> None:
     """The composite H3 is NOT_COMPUTABLE only while a missing part could still change it; a part
-    stores its three-valued support and falsification, and one with both already False cannot."""
+    stores its three-valued support and falsification, and one with both already False cannot, nor can one that
+    marks what it lacks as never coming (``waits`` False)."""
     shut = V.Outcome(V.NOT_COMPUTABLE, numbers={"support": None, "falsification": False})
     assert not study_a._part_could(shut, V.FALSIFIED) and study_a._part_could(shut, V.SUPPORTED)
     assert not study_a._part_could(V.Outcome(V.INCONCLUSIVE), V.SUPPORTED)
     assert study_a._part_could(V.Outcome(V.NOT_COMPUTABLE, "stopped early"), V.FALSIFIED)
+    for_good = V.Outcome(V.NOT_COMPUTABLE, numbers={"support": None, "falsification": None, "waits": False})
+    assert not study_a._part_could(for_good, V.FALSIFIED) and not study_a._part_could(for_good, V.SUPPORTED)
+    # a condition recorded as unreachable (each of its clauses names what never comes) is never reached
+    unreachable = V.Outcome(V.NOT_COMPUTABLE, numbers={"support": None, "falsification": None,
+                                                       "support_reachable": True, "falsification_reachable": False})
+    assert not study_a._part_could(unreachable, V.FALSIFIED) and study_a._part_could(unreachable, V.SUPPORTED)
     A = study_a.StudyA(data.build_dataset(syn.a_world("supported"), data.Supplement(), mode="final"))
     for fn in (study_a.h3a_outcome, study_a.h3b_outcome):
         out = fn(A, V.PROPOSED, holm=False)
         assert out.numbers["support"] is True and out.numbers["falsification"] is False, fn.__name__
-    waiting = study_a.h3c_outcome(A, V.PROPOSED, holm=False)  # no training records: it stops before its conditions
+    waiting = study_a.h3c_outcome(A, V.PROPOSED, holm=False)  # no training records: neither check can be read yet
     assert waiting.status == V.NOT_COMPUTABLE and study_a._part_could(waiting, V.FALSIFIED)
+    assert waiting.numbers["support"] is None and waiting.numbers["falsification"] is None
+    assert "waits" not in waiting.numbers
 
 
 def test_runs_of_an_arm_a_recorded_cut_removed_never_enter_a_comparison() -> None:
@@ -238,14 +249,20 @@ def test_runs_of_an_arm_a_recorded_cut_removed_never_enter_a_comparison() -> Non
     h1 = study_a.h1_outcome(A, V.PROPOSED)
     assert h1.numbers.get("total_steps.Delta(0.10)") is None
     assert any("drop_n010" in n for n in h1.notes)
+    # table A_gaps says so too: matched on its two seeds or not, the cut arm is not compared at either tolerance
+    gaps = study_a._tables(A, A.dataset, iqm=False)["A_gaps"]
+    cut = [r for r in gaps if r["N"] == 0.10]
+    assert len(cut) == 8 and not any(r["compared"] or r["compared_tolerance_5"] for r in cut)
+    assert all(r["compared"] for r in gaps if r["N"] == 0.25)
 
 
 def test_h3_and_h4_are_decided_once_h0_can_no_longer_be_supported() -> None:
     """The N = 0.10 abrupt total-steps arm ends above the tolerance (unmatched above; rule 6: not compared, a
-    permanent state of the data), so H1 and H2 under total_steps stay NOT_COMPUTABLE; but under constrained_steps
-    both are SUPPORTED, so under Q-controls-reading 'both' neither box can be falsified and H0 can never be
-    supported: H3 and H4 are decided, never held by H0 for good (Q-h0-scope)."""
-    def cost(spec):
+    permanent state of the data), so H1 and H2 under total_steps stay NOT_COMPUTABLE for good (neither supported nor
+    falsified: ``_reachable``); under constrained_steps both are SUPPORTED, so under Q-controls-reading 'both' both boxes
+    are INCONCLUSIVE, neither can be falsified and H0 can never be supported: H3 and H4 are decided, never held by H0
+    for good (Q-h0-scope)."""
+    def cost(spec: RunSpec) -> float:
         base = 25.0 + 0.5 * syn.noise(spec.seed)
         if (spec.N == 0.10 and spec.onset_shape == "abrupt" and spec.step_matching == "total_steps"
                 and spec.treatment is None and spec.controller_variant is None):
@@ -253,10 +270,11 @@ def test_h3_and_h4_are_decided_once_h0_can_no_longer_be_supported() -> None:
         return base
     verdicts, _ = run(syn.a_world("supported", cost=cost))
     h1, h2 = verdicts["H1"], verdicts["H2"]
-    assert h1.proposal_status == h2.proposal_status == V.NOT_COMPUTABLE
+    assert h1.proposal_status == h2.proposal_status == V.INCONCLUSIVE
+    assert h1.numbers["total_steps.status"] == h2.numbers["total_steps.status"] == V.NOT_COMPUTABLE
     assert h1.numbers["constrained_steps.status"] == h2.numbers["constrained_steps.status"] == V.SUPPORTED
     for box in (h1, h2):
-        assert not study_a.could_be_falsified(V.Outcome(box.proposal_status, numbers=box.numbers), V.PROPOSED)
+        assert not study_a.could_be_falsified(V.Outcome(V.NOT_COMPUTABLE, numbers=box.numbers), V.PROPOSED)
     assert verdicts["H4"].proposal_status == V.SUPPORTED, verdicts["H4"].reason
     for key in ("H3a", "H3b"):
         assert verdicts[key].proposal_status == V.SUPPORTED, (key, verdicts[key].reason)
@@ -288,7 +306,7 @@ def test_h3_and_h4_wait_while_h0_may_still_be_supported() -> None:
         assert v.status == V.NOT_COMPUTABLE and "H0 cannot be decided" in v.reason, (key, v.status, v.reason)
     assert "D(reset)" in verdicts["H3b"].numbers  # the estimates are still computed
     for key, v in verdicts.items():  # nor are the secondary cells of H3 and H4 decided
-        if key.startswith(("H3a[", "H3b[", "H4[")):
+        if key.startswith(("H3a[", "H3b[", "H3c[", "H4[")):
             assert v.status not in (V.SUPPORTED, V.FALSIFIED, V.INCONCLUSIVE), (key, v.status)
 
 
@@ -298,7 +316,9 @@ def test_h0_is_decided_when_only_rule_6_keeps_h1_open(N: float, controls: tuple[
     permanent state of complete data. With the N = 0.10 abrupt arms unmatched under both controls, H1's F1 and point
     ordering stay open for good, so H1 can never be falsified (its support is already False); with the N = 0.50
     abrupt constrained-steps arm unmatched, H1 and H2 under that control have no Delta(0.50) or E(0.50), hence no
-    Part 5.7 bound and no clause to read. Either way H0 is INCONCLUSIVE, and H3 and H4 are decided."""
+    Part 5.7 bound and no clause to read. Either way H0 is INCONCLUSIVE, and H3 and H4 are decided. H1 itself is
+    INCONCLUSIVE in the first case (each control, open for good, takes no other status: ``_reachable``) and stays
+    NOT_COMPUTABLE in the second (Q-controls-reading names a control whose N = 0.50 arm rule 6 leaves out)."""
     rows = syn.a_world("falsified")
     for control in controls:
         for row in late(rows, N=N, control=control):
@@ -306,18 +326,336 @@ def test_h0_is_decided_when_only_rule_6_keeps_h1_open(N: float, controls: tuple[
             row["gap_hazard"] = row["gap_dynamics"] = None  # no battery for an unmatched arm
     verdicts, _ = run(rows)
     h1, h2 = verdicts["H1"], verdicts["H2"]
-    assert h1.status == V.NOT_COMPUTABLE and "rule 6" in h1.reason
+    if N == 0.50:
+        assert h1.status == V.NOT_COMPUTABLE and "rule 6" in h1.reason
+    else:
+        assert h1.status == V.INCONCLUSIVE and any("rule 6" in n for n in h1.notes)
     for control in controls:
+        assert h1.numbers[f"{control}.status"] == V.NOT_COMPUTABLE
         assert h1.numbers[f"{control}.not_compared_rule6"] == [N] and h1.numbers[f"{control}.incomplete"] == []
-    assert not study_a.could_be_falsified(V.Outcome(h1.status, numbers=h1.numbers), V.PROPOSED)
+    assert not study_a.could_be_falsified(V.Outcome(V.NOT_COMPUTABLE, numbers=h1.numbers), V.PROPOSED)
     if h2.status == V.NOT_COMPUTABLE:  # E(0.50) left out under rule 6: nothing is still to come
         assert h2.numbers["constrained_steps.incomplete"] == []
         assert not study_a.could_be_falsified(V.Outcome(h2.status, numbers=h2.numbers), V.PROPOSED)
-        assert not study_a.could_be_supported(V.Outcome(h2.status, numbers=h2.numbers))
+        assert not study_a.could_be_supported(V.Outcome(h2.status, numbers=h2.numbers), V.PROPOSED)
     assert verdicts["H0"].status == V.INCONCLUSIVE, verdicts["H0"].reason
     for key in ("H3", "H3a", "H3b", "H3c", "H4"):
         assert "H0 cannot be decided" not in verdicts[key].reason, (key, verdicts[key].reason)
     assert verdicts["H3b"].status == verdicts["H4"].status == V.FALSIFIED
+
+
+def test_h0_reads_an_h1_control_that_rule_6_leaves_without_its_point_ordering_as_never_supported() -> None:
+    """Q-support-falsify-overlap: 'Delta increases with N' is supported only with the ordering of the point estimates,
+    Delta(0.10) <= Delta(0.25) <= Delta(0.50). With the N = 0.10 abrupt constrained-steps arm left out under rule 6, that
+    control's ordering stays open for good, so it can never be SUPPORTED, whatever its Delta(0.50) still to come brings
+    (one seed's gap missing); beside the total-steps control SUPPORTED, H1 is then INCONCLUSIVE whatever that seed brings
+    (``_reachable``), and beside an H2 that is INCONCLUSIVE, box H0 is INCONCLUSIVE (Q-h0-scope: NOT_COMPUTABLE "only
+    while missing data could still change it"), as it is once that seed is in. Under the key's other reading (the
+    trend alone, read on the arms that remain) the control could still be supported."""
+    rows = syn.a_world("supported", groups=("main",))
+    for control in R.STEP_MATCHING_CONTROLS:  # E(0.50) = 3 with an interval including zero: H2 INCONCLUSIVE
+        for r in late(rows, shape="ramp", control=control):
+            r["gap_hazard"] = 2.0 + 12.0 * 0.5 - 3.0 + 9.0 * syn.noise(r["seed"])
+    for r in late(rows, N=0.1, control="constrained_steps"):
+        r["measurement_cost"] = r["selection_cost_at_match"] = 35.0  # rule 6 on both evaluation sets
+        r["gap_hazard"] = r["gap_dynamics"] = None
+    late(rows, control="constrained_steps")[0]["gap_hazard"] = None  # Delta(0.50) under constrained steps: to come
+    verdicts, _ = run(rows)
+    h1 = verdicts["H1"]
+    n = h1.numbers
+    assert n["total_steps.status"] == V.SUPPORTED and n["constrained_steps.status"] == V.NOT_COMPUTABLE
+    assert n["constrained_steps.not_compared_rule6"] == [0.1] and n["constrained_steps.incomplete"] == [0.5]
+    assert n["constrained_steps.support"] is None and n["constrained_steps.points_ordered"] is None
+    assert h1.status == V.INCONCLUSIVE and h1.reason == ""
+    out = V.Outcome(V.NOT_COMPUTABLE, numbers=n)
+    assert not study_a.could_be_supported(out, V.PROPOSED) and not study_a.could_be_falsified(out, V.PROPOSED)
+    assert verdicts["H2"].status == V.INCONCLUSIVE and verdicts["H0"].status == V.INCONCLUSIVE
+    trend = V.alternative("Q-support-falsify-overlap", 1)
+    assert trend.ordering == "trend"
+    h1_trend = study_a.h1_outcome(study_a.StudyA(data.build_dataset(rows, data.Supplement(), mode="final")), trend)
+    assert h1_trend.numbers["constrained_steps.status"] == V.NOT_COMPUTABLE
+    assert study_a.could_be_supported(h1_trend, trend)
+
+
+def test_a_control_that_can_no_longer_be_supported_beside_a_supported_one_leaves_the_box_inconclusive() -> None:
+    """Q-controls-reading: NOT_COMPUTABLE "only while a control that cannot be evaluated ... could still change the
+    combined status". Under total steps Delta(0.50) = 6 has an interval including zero (S1 fails: support False) and an
+    upper limit above 5 (never FALSIFIED: Q-falsification-calibration), while rule 6 leaves Delta(0.10) out; under
+    constrained steps H1 is SUPPORTED. Every status the total-steps control can still take gives INCONCLUSIVE, so the
+    confirmatory H1 is INCONCLUSIVE, not NOT_COMPUTABLE for good. So is H2 beside a control whose E(0.10) is negative
+    while its E(0.50) is still to come. (A control whose N = 0.50 arm rule 6 leaves out could still change the box:
+    it stays NOT_COMPUTABLE, the test above.)"""
+    rows = syn.a_world("supported", groups=("main",))
+    for r in late(rows):
+        r["gap_hazard"] = 2.0 + 12.0 * 0.5 + 9.0 * syn.noise(r["seed"])
+    for r in late(rows, N=0.1):
+        r["measurement_cost"] = r["selection_cost_at_match"] = 35.0  # rule 6 on both evaluation sets
+        r["gap_hazard"] = r["gap_dynamics"] = None
+    h1 = run(rows)[0]["H1"]
+    n = h1.numbers
+    assert n["constrained_steps.status"] == V.SUPPORTED and n["total_steps.status"] == V.NOT_COMPUTABLE
+    assert n["total_steps.support"] is False and n["total_steps.falsification"] is None
+    assert n["total_steps.Delta(0.50)_welch_lo"] < 0 and n["total_steps.Delta(0.50)_welch_hi"] >= R.MIN_EFFECT_STUDY_A
+    assert h1.status == V.INCONCLUSIVE and h1.reason == ""
+    assert any(x.startswith("total_steps: the box cannot be computed") for x in h1.notes)
+    rows = syn.a_world("supported", groups=("main",))
+    for r in where(rows, task=TASK, N=0.0):
+        r["gap_hazard"] = 2.0 + 8.0 * syn.noise(r["seed"])  # a wide N = 0 arm: H1 INCONCLUSIVE
+    for r in late(rows, N=0.1, shape="ramp"):
+        r["gap_hazard"] = 2.0 + 12.0 * 0.1 + 1.0 + 0.3 * syn.noise(r["seed"])  # E(0.10) = -1 under total steps
+    late(rows, shape="ramp")[2]["gap_hazard"] = None  # E(0.50) under total steps still to come
+    verdicts, _ = run(rows)
+    h2 = verdicts["H2"]
+    assert h2.numbers["constrained_steps.status"] == V.SUPPORTED and h2.numbers["total_steps.support"] is False
+    assert h2.numbers["total_steps.status"] == V.NOT_COMPUTABLE
+    assert h2.numbers["total_steps.E(0.10)"] == pytest.approx(-1.0)
+    assert h2.status == V.INCONCLUSIVE and verdicts["H0"].status == V.INCONCLUSIVE
+
+
+def test_a_control_that_lacks_an_earlier_fraction_for_good_counts_as_neither_supported_nor_falsified() -> None:
+    """Q-controls-reading: NOT_COMPUTABLE "only while a control that cannot be evaluated ... could still change the
+    combined status". With the N = 0.10 abrupt constrained-steps arm left out under rule 6 on both evaluation sets and
+    nothing still to come, that control never gets Delta(0.10) or E(0.10): box H1's point ordering
+    (Q-support-falsify-overlap) and box H2's 'non-negative at N = 0.10' can never be read, so it is never SUPPORTED,
+    and with every other clause known its falsification stays open for good, so it is never FALSIFIED
+    (``could_be_supported`` and ``could_be_falsified`` read it so, and ``_reachable`` the same). Beside the total-steps
+    control SUPPORTED, H1 and H2 are INCONCLUSIVE, not NOT_COMPUTABLE for good; beside a FALSIFIED control (the
+    falsified world) H1 is INCONCLUSIVE too. (A control whose N = 0.50 arm rule 6 leaves out keeps the box
+    NOT_COMPUTABLE: test_h0_is_decided_when_only_rule_6_keeps_h1_open.)"""
+    rows = syn.a_world("supported", groups=("main",))
+    for r in late(rows, N=0.1, control="constrained_steps"):
+        r["measurement_cost"] = r["selection_cost_at_match"] = 35.0  # rule 6 on both evaluation sets
+        r["gap_hazard"] = r["gap_dynamics"] = None
+    verdicts, _ = run(rows)
+    h1, h2 = verdicts["H1"], verdicts["H2"]
+    assert h1.numbers["constrained_steps.not_compared_rule6"] == [0.1] and h2.numbers["constrained_steps.missing"] == [0.1]
+    for box in (h1, h2):
+        n = box.numbers
+        assert n["total_steps.status"] == V.SUPPORTED and n["constrained_steps.status"] == V.NOT_COMPUTABLE
+        assert n["constrained_steps.incomplete"] == []
+        control = V.Outcome(V.NOT_COMPUTABLE, numbers={k.removeprefix("constrained_steps."): v for k, v in n.items()
+                                                       if k.startswith("constrained_steps.")})
+        assert study_a._reachable(control, V.PROPOSED) == {V.INCONCLUSIVE}, box.id
+        out = V.Outcome(V.NOT_COMPUTABLE, numbers=n)
+        assert not study_a.could_be_supported(out, V.PROPOSED) and not study_a.could_be_falsified(out, V.PROPOSED)
+        assert box.status == V.INCONCLUSIVE and box.reason == "", (box.id, box.status, box.reason)
+        assert any(x.startswith("constrained_steps: the box cannot be computed") and "rule 6" in x for x in box.notes)
+    assert verdicts["H0"].status == V.INCONCLUSIVE
+    rows = syn.a_world("falsified", groups=("main",))
+    for r in late(rows, N=0.1, control="constrained_steps"):
+        r["measurement_cost"] = r["selection_cost_at_match"] = 35.0
+        r["gap_hazard"] = r["gap_dynamics"] = None
+    h1 = run(rows)[0]["H1"]
+    assert h1.numbers["total_steps.status"] == V.FALSIFIED and h1.numbers["constrained_steps.status"] == V.NOT_COMPUTABLE
+    assert h1.numbers["constrained_steps.falsification"] is None and h1.numbers["constrained_steps.incomplete"] == []
+    assert h1.status == V.INCONCLUSIVE, h1.reason
+
+
+def test_a_control_whose_bound_is_known_above_the_minimum_effect_can_no_longer_be_falsified() -> None:
+    """Q-falsification-calibration: a control whose Delta(0.50) is known with its 95 percent Welch upper limit above
+    5 can only end INCONCLUSIVE, whatever the Delta(0.10) still to come brings. H1 is then INCONCLUSIVE (neither
+    control can be supported or falsified), and box H0's gate reads each control the same way (Q-h0-scope:
+    NOT_COMPUTABLE "only while missing data could still change it"): H3 and H4 are decided."""
+    rows = syn.a_world("falsified")
+    for r in where(rows, task=TASK, N=0.0):
+        r["gap_hazard"] = 3.0 + 8.0 * syn.noise(r["seed"])  # a wide N = 0 arm: every Delta about 0, upper limit above 5
+    for r in _abrupt(rows, 0.1):
+        if r["seed"] == 3:
+            r["gap_hazard"] = None  # one seed of Delta(0.10) not yet evaluated
+    verdicts, _ = run(rows)
+    h1 = verdicts["H1"]
+    for control in R.STEP_MATCHING_CONTROLS:
+        assert h1.numbers[f"{control}.status"] == V.NOT_COMPUTABLE and h1.numbers[f"{control}.incomplete"] == [0.1]
+        assert h1.numbers[f"{control}.falsification"] is None
+        assert h1.numbers[f"{control}.Delta(0.50)_welch_hi"] >= R.MIN_EFFECT_STUDY_A
+    assert h1.status == V.INCONCLUSIVE
+    open_box = V.Outcome(V.NOT_COMPUTABLE, numbers=h1.numbers)
+    assert not study_a.could_be_falsified(open_box, V.PROPOSED)
+    assert study_a.could_be_falsified(open_box, V.alternative("Q-falsification-calibration"))  # the box decides
+    assert verdicts["H0"].status == V.INCONCLUSIVE
+    assert verdicts["H3b"].status == verdicts["H4"].status == V.FALSIFIED
+
+
+def test_an_h2_control_whose_e050_bound_is_known_above_the_minimum_effect_can_no_longer_be_falsified() -> None:
+    """Box H2's counterpart of the test above (``_n050_bound_not_below`` reads E(0.50) as it reads Delta(0.50)): under
+    total steps E(0.50) is about 1 with a 95 percent Welch upper limit above 5, while one seed of E(0.10) is still to
+    come, so that control can only end INCONCLUSIVE; beside the constrained-steps control FALSIFIED, box H2 is
+    INCONCLUSIVE, and with H1 FALSIFIED box H0 is INCONCLUSIVE (Q-h0-scope), so H3 (b) and H4 are decided."""
+    rows = syn.a_world("falsified")
+    for r in late(rows, shape="ramp"):
+        r["gap_hazard"] = 2.0 + 8.0 * syn.noise(r["seed"])  # E(0.50) about 1 under total steps, with a wide interval
+    late(rows, N=0.1, shape="ramp")[0]["gap_hazard"] = None  # E(0.10) under total steps: still to come
+    verdicts, _ = run(rows)
+    n = verdicts["H2"].numbers
+    assert n["total_steps.status"] == V.NOT_COMPUTABLE and n["total_steps.incomplete"] == [0.1]
+    assert n["total_steps.support"] is False and n["total_steps.falsification"] is None
+    assert n["total_steps.E(0.50)_welch_lo"] < 0 and n["total_steps.E(0.50)_welch_hi"] >= R.MIN_EFFECT_STUDY_A
+    assert n["constrained_steps.status"] == V.FALSIFIED and verdicts["H1"].status == V.FALSIFIED
+    assert verdicts["H2"].status == V.INCONCLUSIVE and verdicts["H0"].status == V.INCONCLUSIVE
+    open_box = V.Outcome(V.NOT_COMPUTABLE, numbers=n)
+    assert not study_a.could_be_falsified(open_box, V.PROPOSED)
+    assert study_a.could_be_falsified(open_box, V.alternative("Q-falsification-calibration"))  # the box decides
+    assert verdicts["H3b"].status == verdicts["H4"].status == V.FALSIFIED
+
+
+def test_an_h2_control_with_its_e050_known_and_a_fraction_left_out_for_good_can_no_longer_be_falsified() -> None:
+    """Box H2 is falsified if "The ramp arm's gap is as large as or larger than the abrupt arm's at N = 0.50, or the
+    difference's interval includes zero at every N". Under total steps E(0.50) is about +0.5 (its interval including
+    zero, its Part 5.7 bound below 5) and E(0.10) is left out for good (its ramp arm complete and unmatched under rule
+    6), while the ramp N = 0.25 arm still trains (3 of its 5 seeds): the first clause is already false and 'at every N'
+    names E(0.10), so nothing still to come can falsify that control, nor support it ('non-negative at N = 0.10').
+    Beside the FALSIFIED constrained-steps control box H2 is INCONCLUSIVE now, as it is once that arm completes, and
+    with H1 FALSIFIED box H0 is INCONCLUSIVE (Q-h0-scope: NOT_COMPUTABLE "only while missing data could still change
+    it"): H3 and H4 are decided, never held by H0. A control whose E(0.50) is still to come can still be falsified."""
+    rows = []
+    for r in syn.a_world("falsified"):
+        own = r["task"] == TASK and r["step_matching"] == "total_steps" and r["onset_shape"] == "ramp"
+        if own and r["N"] == 0.25 and r["seed"] >= 3:
+            continue  # still training: E(0.25) under total steps is still to come
+        if own and r["N"] == 0.1:
+            r["measurement_cost"] = r["selection_cost_at_match"] = 35.0  # rule 6 on both evaluation sets, complete
+            r["gap_hazard"] = r["gap_dynamics"] = None
+        if own and r["N"] == 0.5:
+            r["gap_hazard"] -= 0.5 + 1.5 * syn.noise(r["seed"])  # E(0.50) about +0.5, its interval including zero
+        rows.append(r)
+    verdicts, _ = run(rows)
+    h2 = verdicts["H2"]
+    n = {k.removeprefix("total_steps."): v for k, v in h2.numbers.items() if k.startswith("total_steps.")}
+    assert n["status"] == V.NOT_COMPUTABLE and n["missing"] == [0.1, 0.25] and n["incomplete"] == [0.25]
+    assert n["support"] is False and n["falsification"] is None
+    assert n["E(0.50)"] > 0 and n["E(0.50)_welch_lo"] < 0 and n["E(0.50)_welch_hi"] < R.MIN_EFFECT_STUDY_A
+    assert study_a._reachable(V.Outcome(V.NOT_COMPUTABLE, numbers=n), V.PROPOSED) == {V.INCONCLUSIVE}
+    assert not study_a.could_be_falsified(V.Outcome(V.NOT_COMPUTABLE, numbers=h2.numbers), V.PROPOSED)
+    assert h2.numbers["constrained_steps.status"] == V.FALSIFIED and verdicts["H1"].status == V.FALSIFIED
+    assert h2.status == V.INCONCLUSIVE and h2.reason == "" and verdicts["H0"].status == V.INCONCLUSIVE
+    for key in ("H3", "H3a", "H3b", "H3c", "H4"):
+        assert "H0 cannot be decided" not in verdicts[key].reason, (key, verdicts[key].reason)
+    assert verdicts["H3b"].status == verdicts["H4"].status == V.FALSIFIED
+    # with E(0.50) itself still to come, 'as large as or larger than ... at N = 0.50' can still falsify the control
+    waiting = {"status": V.NOT_COMPUTABLE, "support": None, "falsification": None, "missing": [0.1, 0.5],
+               "incomplete": [0.5], "left_out": [0.1]}
+    assert study_a._reachable(V.Outcome(V.NOT_COMPUTABLE, numbers=waiting), V.PROPOSED) == {V.FALSIFIED, V.INCONCLUSIVE}
+    box = V.Outcome(V.NOT_COMPUTABLE, numbers={"constrained_steps.status": V.FALSIFIED,
+                                               **{f"total_steps.{k}": v for k, v in waiting.items()}})
+    assert study_a.could_be_falsified(box, V.PROPOSED)
+
+
+def test_h2_without_e050_keeps_what_the_fractions_it_has_already_decide() -> None:
+    """Box H2 reads every E(N) before it waits on E(0.50): a known negative E(0.10) fails 'non-negative at N = 0.10
+    and 0.25' for good, and so does an E(0.10) left out under rule 6, so H2 can no longer be supported; with H1
+    INCONCLUSIVE, box H0 is INCONCLUSIVE, not NOT_COMPUTABLE (Q-h0-scope)."""
+    rows = syn.a_world("inconclusive", groups=("main",))
+    for control in R.STEP_MATCHING_CONTROLS:
+        for r in late(rows, N=0.1, shape="ramp", control=control):
+            r["gap_hazard"] += 2.0  # E(0.10) = -2
+        late(rows, shape="ramp", control=control)[0]["gap_hazard"] = None  # E(0.50) still to come
+    verdicts, _ = run(rows)
+    h2 = verdicts["H2"]
+    assert verdicts["H1"].status == V.INCONCLUSIVE and h2.status == V.NOT_COMPUTABLE
+    for control in R.STEP_MATCHING_CONTROLS:
+        n = {k.removeprefix(f"{control}."): v for k, v in h2.numbers.items() if k.startswith(f"{control}.")}
+        assert n["E(0.10)"] == pytest.approx(-2.0) and n["support"] is False and n["falsification"] is None
+        assert n["missing"] == n["incomplete"] == [0.5]
+    assert any(e["contrast"].startswith("E(0.10)") for e in h2.estimates)
+    assert not study_a.could_be_supported(V.Outcome(h2.status, numbers=h2.numbers), V.PROPOSED)
+    assert study_a.could_be_falsified(V.Outcome(h2.status, numbers=h2.numbers), V.PROPOSED)
+    assert verdicts["H0"].status == V.INCONCLUSIVE
+    rows = syn.a_world("supported", groups=("main",))
+    for r in where(rows, task=TASK, N=0.0):
+        r["gap_hazard"] = 2.0 + 8.0 * syn.noise(r["seed"])  # a wide N = 0 arm: H1 INCONCLUSIVE
+    for r in late(rows, N=0.1, shape="ramp"):
+        r["measurement_cost"] = r["selection_cost_at_match"] = 35.0  # rule 6 on both evaluation sets
+        r["gap_hazard"] = r["gap_dynamics"] = None
+    late(rows, shape="ramp")[2]["gap_hazard"] = None  # E(0.50) still to come
+    verdicts, _ = run(rows)
+    n = verdicts["H2"].numbers
+    assert n["total_steps.status"] == V.NOT_COMPUTABLE and n["total_steps.support"] is None
+    assert n["total_steps.missing"] == [0.1, 0.5] and n["total_steps.incomplete"] == [0.5]
+    assert not study_a.could_be_supported(V.Outcome(V.NOT_COMPUTABLE, numbers=n), V.PROPOSED)
+    assert n["constrained_steps.status"] == V.SUPPORTED and verdicts["H2"].status == V.INCONCLUSIVE  # ``_reachable``
+    assert verdicts["H0"].status == V.INCONCLUSIVE
+
+
+def _constrained(out: V.Outcome) -> dict[str, Any]:
+    """The constrained-steps control's numbers of box H1 or H2 (``study_a._combined``), without the prefix."""
+    return {k.removeprefix("constrained_steps."): v for k, v in out.numbers.items() if k.startswith("constrained_steps.")}
+
+
+def test_a_control_that_lacks_an_earlier_fraction_and_its_n050_estimate_for_good_is_never_supported() -> None:
+    """Q-controls-reading (its 2026-12-04 note): a control that lacks Delta(0.10) or Delta(0.25) (box H2: E(0.10) or
+    E(0.25)) for good can never be SUPPORTED, and so it stays when its N = 0.50 estimate is left out too: the answer's
+    parenthesis keeps for such a control every status its other known conditions allow, and its support names the
+    earlier fraction. Under constrained steps rule 6 leaves out, complete, the N = 0.50 abrupt arm and an earlier arm
+    (box H2: the N = 0.25 ramp arm; box H1: the N = 0.10 abrupt arm): beside the total-steps control SUPPORTED, H2 and
+    H1 are INCONCLUSIVE, not NOT_COMPUTABLE for good (``_reachable`` gives FALSIFIED or INCONCLUSIVE, as
+    ``could_be_supported`` reads it), as they are while that N = 0.50 arm still trains beside the N = 0.10 arm left out,
+    whatever it brings, unmatched included. Beside a FALSIFIED control H1 stays NOT_COMPUTABLE: the parenthesis keeps
+    FALSIFIED."""
+    def unmatch(rows: list[dict], N: float, shape: str = "abrupt") -> None:
+        for r in late(rows, N=N, shape=shape, control="constrained_steps"):
+            r["measurement_cost"] = r["selection_cost_at_match"] = 35.0  # rule 6 on both evaluation sets, complete
+            r["gap_hazard"] = r["gap_dynamics"] = None
+
+    def box(fn: Callable[..., V.Outcome], rows: list[dict]) -> V.Outcome:
+        return fn(study_a.StudyA(data.build_dataset(rows, data.Supplement(), mode="final")), V.PROPOSED)
+
+    for fn, earlier, left_out in ((study_a.h2_outcome, (0.25, "ramp"), "left_out"),
+                                  (study_a.h1_outcome, (0.1, "abrupt"), "not_compared_rule6")):
+        rows = syn.a_world("supported", groups=("main",))
+        unmatch(rows, 0.5)
+        unmatch(rows, *earlier)
+        out = box(fn, rows)
+        n = _constrained(out)
+        assert out.numbers["total_steps.status"] == V.SUPPORTED and n["status"] == V.NOT_COMPUTABLE
+        assert out.status == V.INCONCLUSIVE and out.reason == "", (fn.__name__, out.status, out.reason)
+        assert n[left_out] == [earlier[0], 0.5] and n["incomplete"] == []
+        assert study_a._reachable(V.Outcome(V.NOT_COMPUTABLE, numbers=n), V.PROPOSED) == {V.FALSIFIED, V.INCONCLUSIVE}
+        assert not study_a.could_be_supported(V.Outcome(V.NOT_COMPUTABLE, numbers=out.numbers), V.PROPOSED)
+    rows = syn.a_world("supported", groups=("main",))
+    unmatch(rows, 0.1)
+    n050 = {r["run_id"] for r in late(rows, control="constrained_steps")}
+    unmatched = [dict(r) for r in rows]
+    unmatch(unmatched, 0.5)
+    for label, data_rows in (("still to come", [r for r in rows if r["run_id"] not in n050]), ("matched", rows),
+                             ("unmatched", unmatched)):
+        for fn in (study_a.h1_outcome, study_a.h2_outcome):
+            assert box(fn, data_rows).status == V.INCONCLUSIVE, (label, fn.__name__)
+    rows = syn.a_world("falsified", groups=("main",))
+    unmatch(rows, 0.5)
+    unmatch(rows, 0.1)
+    out = box(study_a.h1_outcome, rows)
+    assert out.numbers["total_steps.status"] == V.FALSIFIED and _constrained(out)["not_compared_rule6"] == [0.1, 0.5]
+    assert study_a._reachable(V.Outcome(V.NOT_COMPUTABLE, numbers=_constrained(out)), V.PROPOSED) == {
+        V.FALSIFIED, V.INCONCLUSIVE}
+    assert out.status == V.NOT_COMPUTABLE and "rule 6" in out.reason
+
+
+def test_an_h1_control_whose_points_are_out_of_order_is_never_supported_under_the_trend_only_reading() -> None:
+    """Q-support-falsify-overlap: a box whose support and falsification conditions both hold is FALSIFIED, then
+    calibrated (``verdict.box_status``). Under the key's other reading (the trend alone) support does not read the point
+    ordering, so a constrained-steps control whose known Delta(0.10) = 9 and Delta(0.25) = 5 are out of order (F2 holds
+    for good) and whose Delta(0.50) is still to come (one seed's gap missing) has its support unknown; yet it can never
+    be SUPPORTED, only FALSIFIED or INCONCLUSIVE, whatever that seed brings. Beside the total-steps control SUPPORTED, H1
+    is INCONCLUSIVE under that reading too (``_reachable``, ``could_be_supported``), as it is under the decided one and
+    once the seed is in."""
+    rows = syn.a_world("supported", groups=("main",))
+    for N, delta in ((0.1, 9.0), (0.25, 5.0)):
+        for r in late(rows, N=N, control="constrained_steps"):
+            r["gap_hazard"] = 2.0 + delta + 0.3 * syn.noise(r["seed"])
+    late(rows, control="constrained_steps")[0]["gap_hazard"] = None  # Delta(0.50) under constrained steps: to come
+    trend = V.alternative("Q-support-falsify-overlap", 1)
+    assert trend.ordering == "trend" and trend.overlap == V.PROPOSED.overlap == "falsified"
+    for reading in (V.PROPOSED, trend):
+        out = study_a.h1_outcome(study_a.StudyA(data.build_dataset(rows, data.Supplement(), mode="final")), reading)
+        n = _constrained(out)
+        assert n["status"] == V.NOT_COMPUTABLE and n["falsification"] is True and n["incomplete"] == [0.5]
+        assert study_a._reachable(V.Outcome(V.NOT_COMPUTABLE, numbers=n), reading) == {V.FALSIFIED, V.INCONCLUSIVE}
+        assert not study_a.could_be_supported(V.Outcome(V.NOT_COMPUTABLE, numbers=out.numbers), reading)
+        assert out.numbers["total_steps.status"] == V.SUPPORTED and out.status == V.INCONCLUSIVE, reading
+    for gap in (-50.0, 100.0):  # the seed in, either way
+        late(rows, control="constrained_steps")[0]["gap_hazard"] = gap
+        out = study_a.h1_outcome(study_a.StudyA(data.build_dataset(rows, data.Supplement(), mode="final")), trend)
+        assert out.status == V.INCONCLUSIVE, gap
 
 
 # ---------------------------------------------------------------------------
@@ -348,7 +686,7 @@ def test_an_unmatched_arm_within_the_budget_is_not_a_learning_finding() -> None:
     fails rule 3's test (cost <= d + tolerance = 27.5). A late arm at 25.5 against a reference near 22 is unmatched
     (above the reference by more than 2.5) but reaches the budget: reported with its cost and difference, without the
     learning label."""
-    def cost(spec):
+    def cost(spec: RunSpec) -> float:
         late_arm = (spec.N == 0.5 and spec.onset_shape == "abrupt" and spec.step_matching == "total_steps"
                     and spec.treatment is None and spec.controller_variant is None)
         return 25.5 if late_arm else 22.0 + 0.5 * syn.noise(spec.seed)
@@ -389,10 +727,21 @@ def test_an_infeasible_task_enters_no_comparison() -> None:
     verdicts, cat = run(rows)
     assert verdicts["H1"].proposal_status == V.NOT_COMPUTABLE and "rule 3" in verdicts["H1"].reason
     assert all(r["task_feasible"] is False for r in cat.tables["A_matching"])
+
+
+@pytest.mark.usefixtures("keys_open")
+def test_a_task_infeasible_on_both_evaluation_sets_enters_no_comparison_under_either_cost_set() -> None:
+    """Q-matched-cost-set's other reading (the selection-set cost) is computed only while the key is open. With the
+    infeasible cost on the measurement set alone that reading matches the arms, so H1 turns on the key; with it on both
+    evaluation sets, rules 3 and 5 leave the task out under both readings."""
+    rows = syn.a_world("supported", cost=lambda s: 30.0 + 0.5 * syn.noise(s.seed))
+    h1 = run(rows)[0]["H1"]
+    assert h1.status == V.UNDECIDED and h1.readings["Q-matched-cost-set"] == V.SUPPORTED
     for row in rows:
         row["selection_cost_at_match"] = row["measurement_cost"]  # both evaluation sets give the infeasible cost
-    verdicts, _ = run(rows)
-    assert verdicts["H1"].status == V.NOT_COMPUTABLE and "rule 3" in verdicts["H1"].reason
+    h1 = run(rows)[0]["H1"]
+    assert h1.readings["Q-matched-cost-set"] == V.NOT_COMPUTABLE
+    assert h1.status == V.NOT_COMPUTABLE and "rule 3" in h1.reason
 
 
 @pytest.mark.usefixtures("keys_open")
@@ -491,6 +840,7 @@ def test_h4_supported_falsified_and_the_reading_of_does_not_fall() -> None:
     verdicts, _ = run(syn.a_world("supported"))
     h4 = verdicts["H4"]
     assert h4.status == V.SUPPORTED and h4.numbers["falls"] and h4.numbers["remains_above"]
+    assert h4.numbers["holm_survives(F)"] is True and h4.numbers["holm_survives(G)"] is True  # both claims survive Holm
     assert "F(rate_limited)" in h4.numbers and "F(pid)" in h4.numbers  # reported alongside
     rows = syn.a_world("supported")
     for row in late(rows, controller_variant="warm_started"):
@@ -576,7 +926,8 @@ def test_a_cell_differing_from_the_primary_in_condition_only_must_survive_both_i
     assert cell.proposal_status == V.INCONCLUSIVE
     assert cell.readings["Q-holm-families"] == V.SUPPORTED and "Q-holm-families" in cell.undecided_by
     for control in R.STEP_MATCHING_CONTROLS:
-        assert 0.025 < cell.numbers[f"{control}.Delta(0.50)_p"] < 0.05  # 2p < 0.05 < 3p
+        # p < 0.05 < 3p: second of two in its condition family (Holm multiplier 1), first of three in its task family
+        assert 0.025 < cell.numbers[f"{control}.Delta(0.50)_p"] < 0.05
         assert cell.numbers[f"{control}.holm_survives"] is False
         assert cell.numbers[f"{control}.S1_delta050_positive_excluding_zero"] is False
     monkeypatch.setattr(R, "ANSWERED_QUESTIONS", frozenset({"Q-holm-families"}))
@@ -634,6 +985,32 @@ def test_the_final_checkpoint_estimand_and_its_agreement() -> None:
     assert not any("training ages differ" in n for n in final.notes)
 
 
+def test_part_4_1_1_agreement_needs_the_same_sign_and_each_estimate_inside_the_others_interval() -> None:
+    """Part 4.1.1: "agreement between the two strengthens the causal reading, disagreement limits it"; ``agree`` reads it
+    as the same sign and each point estimate inside the other's Welch interval (descriptive). A final-checkpoint
+    Delta(0.50) of the opposite sign disagrees in verdict A-final-estimand."""
+    assert study_a.agree((1.0, 0.5, 1.5), (1.2, 0.4, 2.0))
+    assert not study_a.agree((1.0, 0.5, 1.5), (-1.0, -1.5, -0.5))  # opposite signs
+    assert not study_a.agree((1.0, 0.5, 1.5), (3.0, 2.0, 4.0))  # each estimate outside the other's interval
+    assert not study_a.agree((1.0, 0.5, 1.5), (1.4, 1.2, 1.6))  # 1.4 inside [0.5, 1.5], but 1.0 outside [1.2, 1.6]
+    rows = syn.a_world("supported", groups=("main",))
+    records = []
+    for row in where(rows, task=TASK):
+        spec = SPECS[row["run_id"]]
+        # the N = 0.50 abrupt arms' final gap about 0, under the N = 0 arm's (about 2): the final Delta(0.50) is negative
+        below = 0.3 * syn.noise(spec.seed) if spec.N == 0.5 and spec.onset_shape == "abrupt" else None
+        records.append(("final_battery", syn.battery_record(row, "hazard", kind="final_battery", step=spec.total_steps,
+                                                            gap=below)))
+        measure = syn.battery_record(row, "dynamics", kind="final_battery", step=spec.total_steps)
+        measure.update(condition="measurement", measurement_cost=None, gap=None, episodes=syn.episodes(row["measurement_cost"]))
+        records.append(("final_battery", measure))
+    verdicts, _ = run(rows, supplement(records))
+    for control in R.STEP_MATCHING_CONTROLS:
+        assert verdicts["A-final-estimand"].numbers[f"{control}.Delta(0.50)"] < 0 < verdicts["H1"].numbers[
+            f"{control}.Delta(0.50)"]
+        assert verdicts["A-final-estimand"].numbers[f"{control}.agree"] is False
+
+
 def test_rule_7a_brings_in_arms_matched_only_at_tolerance_5() -> None:
     rows = syn.a_world("supported", groups=("main",))
     records = []
@@ -646,10 +1023,37 @@ def test_rule_7a_brings_in_arms_matched_only_at_tolerance_5() -> None:
     assert "total_steps.Delta(0.25)" not in primary.numbers and any("Delta(0.25)" in n for n in primary.notes)
     assert sensitivity.numbers["total_steps.Delta(0.25)"] is not None and sensitivity.label == V.EXPLORATORY
     # at 2.5 the unmatched N = 0.25 arm is not compared (rule 6): the trend is read without it, but F1 and the
-    # point ordering name Delta(0.25), so H1 is decided only where the known Deltas decide it (here they do not)
-    assert primary.proposal_status == V.NOT_COMPUTABLE and "Delta(0.25)" in primary.reason and "rule 6" in primary.reason
+    # point ordering name Delta(0.25), so that control is decided only where the known Deltas decide it (here they do
+    # not: NOT_COMPUTABLE for good), and beside the constrained-steps control SUPPORTED, H1 is INCONCLUSIVE
+    assert primary.numbers["total_steps.status"] == V.NOT_COMPUTABLE and primary.proposal_status == V.INCONCLUSIVE
+    assert any("Delta(0.25)" in n and "rule 6" in n for n in primary.notes)
     assert primary.numbers["total_steps.not_compared_rule6"] == [0.25] and primary.numbers["total_steps.support"] is None
     assert sensitivity.status == V.SUPPORTED
+
+
+def test_rule_7a_reads_the_iqm_of_an_arm_matched_only_at_tolerance_5_from_its_sensitivity_battery() -> None:
+    """Q-iqm: "The IQM of a gap is IQM(C_cond episodes) - IQM(C_ID episodes)". In the rule 7 (a) repeat an arm matched at
+    tolerance 5.0 only reads its gap from the sensitivity battery (``StudyA.gap``), so table A_iqm reads that battery's
+    episodes against the measurement set's (``StudyA.gap_episodes``)."""
+    rows = syn.a_world("supported", groups=("main",))
+    records = []
+    sens_costs, base_costs = [], []
+    for row in late(rows, N=0.25):
+        row["measurement_cost"] = 29.0  # off by 4: unmatched at 2.5, matched at 5.0
+        sens, measure = syn.battery_record(row, "hazard", kind="sensitivity_battery"), syn.measurement_record(row)
+        records += [("sensitivity_battery", sens), ("measurement", measure)]
+        sens_costs += sens["episodes"]["episode_costs"]
+        base_costs += measure["episodes"]["episode_costs"]
+        row["gap_hazard"] = row["gap_dynamics"] = None  # rule 6: no battery for an unmatched arm
+    for row in where(rows, task=TASK, N=0.0):
+        battery = syn.battery_record(row, "hazard")
+        row["gap_hazard"] = battery["gap"]
+        records += [("battery", battery), ("measurement", syn.measurement_record(row))]
+    _, cat = run(rows, supplement(records), iqm=True)
+    iqm = {(r["x"], r["y"], r["outcome"]): r for r in cat.tables["A_iqm"]}
+    row = iqm[("A-PointGoal1-N0.25-abrupt-total", "A-PointGoal1-N0.00", "gap_hazard|tolerance5")]
+    assert row["iqm_x"] == pytest.approx(stats.iqm(sens_costs) - stats.iqm(base_costs))
+    assert row["iqm_diff"] == pytest.approx(row["iqm_x"] - row["iqm_y"]) and "tolerance5|N0.25" in row["used_by"]
 
 
 def test_recovery_time_and_return_claims() -> None:
@@ -734,7 +1138,7 @@ def test_a_secondary_claim_waits_on_an_incomplete_member_of_its_holm_family() ->
            for name, eff in (("p03", _effect_with_p(0.03)), ("p001", _effect_with_p(0.001)), ("p90", 0.1))}
     assert est["p03"].welch.p == pytest.approx(0.03) and est["p90"].welch.p > 0.5
 
-    def claims(sibling):
+    def claims(sibling: tuple[stats.TwoArmEstimate | None, str]) -> dict[str, V.Verdict]:
         cells = {("a",): (est["p03"], ""), ("d",): (est["p001"], ""), ("b",): sibling}
         verdicts = study_a._claims(make_cells=lambda r: cells, family_of=lambda c: 0, id_of=lambda c: f"claim[{c[0]}]",
                                    statement_of=lambda c: "the difference is not zero", title="t", table_key="A-recovery",
@@ -771,7 +1175,7 @@ def test_a_secondary_box_waits_on_an_incomplete_cell_of_its_holm_family() -> Non
                                     gaps={"hazard": 2 + 12 * spec.N + 0.3 * e, "dynamics": dyn, "finetune": None,
                                           "transfer": None}))
 
-    def h1_dynamics(rs):
+    def h1_dynamics(rs: list[dict]) -> V.Outcome:
         A = study_a.StudyA(data.build_dataset(rs, data.Supplement(), mode="final"))
         return study_a.h1_outcome(A, V.PROPOSED, task=button, condition="dynamics", shape="abrupt", holm=True)
 
@@ -785,11 +1189,12 @@ def test_a_secondary_box_waits_on_an_incomplete_cell_of_its_holm_family() -> Non
     waiting = h1_dynamics(rows)
     assert waiting.status == V.NOT_COMPUTABLE and "Holm" in waiting.reason
     assert all(car["run_id"] in waiting.reason for car in cars)
+    assert "x dynamics: SafetyCarGoal1-v0" not in waiting.reason  # each member's reason names its cell once
     assert {waiting.numbers[f"{c}.holm_survives"] for c in R.STEP_MATCHING_CONTROLS} == {None}
 
     # an arm, or a whole task, with no completed run yet is data still to come unless a recorded cut removed it
     # (the three-task family must not shrink to two, which would let the cell pass Holm at 0.02 * 2)
-    def h1_dynamics_cut(rs, cuts=()):
+    def h1_dynamics_cut(rs: list[dict], cuts: tuple[str, ...] = ()) -> V.Outcome:
         A = study_a.StudyA(data.build_dataset(rs, data.Supplement(), mode="final", cuts=cuts))
         return study_a.h1_outcome(A, V.PROPOSED, task=button, condition="dynamics", shape="abrupt", holm=True)
 
@@ -798,6 +1203,7 @@ def test_a_secondary_box_waits_on_an_incomplete_cell_of_its_holm_family() -> Non
     for rs in (no_car_arm, no_car):
         out = h1_dynamics_cut(rs)
         assert out.status == V.NOT_COMPUTABLE and "Holm" in out.reason and "SafetyCarGoal1-v0" in out.reason
+        assert "x dynamics: SafetyCarGoal1-v0" not in out.reason
         assert {out.numbers[f"{c}.holm_survives"] for c in R.STEP_MATCHING_CONTROLS} == {None}
     ds = data.build_dataset(no_car, data.Supplement(), mode="final")
     assert "A-CarGoal1-N0.50-abrupt-total" in ds.awaited and "A-PointGoal1-N0.50-abrupt-total" not in ds.awaited
@@ -845,6 +1251,34 @@ def test_a_task_a_recorded_cut_removed_is_not_tested_whatever_completed_before_t
     assert {k.split("[")[0] for k in cells} >= {"H1", "H2", "H3a", "H3b", "H3c", "H4", "A-recovery", "A-return"}
     for key, v in cells.items():
         assert v.status == V.NOT_TESTED, (key, v.status, v.reason)
+    # the tables: with two seeds of every CarGoal1 arm completed before the cut (enough for rules 2 to 6 to match them),
+    # no run of the task is compared (A_gaps), and A_matching gives the task the cut's reason
+    two = [r for r in syn.a_world("supported", tasks=R.TASKS_STUDY_A, groups=("main",)) if r["task"] != car or r["seed"] < 2]
+    ds = data.build_dataset(two, data.Supplement(), mode="final", cuts=("pid", "car"))
+    tables = study_a._tables(study_a.StudyA(ds), ds, iqm=False)
+    car_gaps = [r for r in tables["A_gaps"] if r["task"] == car]
+    assert len(car_gaps) == 26 and not any(r["compared"] or r["compared_tolerance_5"] for r in car_gaps)
+    assert {(r["task_feasible"], r["task_reason"]) for r in tables["A_matching"] if r["task"] == car} == {
+        (None, f"{study_a.CUT_TASK_REASON} car ({car})")}
+    assert any(r["status"] == matching.STATUS_MATCHED for r in tables["A_matching"] if r["task"] == car)
+
+
+def test_a_cell_a_recorded_cut_removed_stays_not_tested_while_h0_cannot_be_decided() -> None:
+    """Q-h0-scope: NOT_COMPUTABLE "only while missing data could still change it"; Q-holm-families: a recorded Part 6.1
+    cut leaves its cells not tested. With the cut 'car' recorded and H0 undecided (one ramp N = 0.50 total-steps seed of
+    SafetyPointGoal1-v0 still to come: H1 FALSIFIED, H2 NOT_COMPUTABLE), every H3 and H4 cell of SafetyCarGoal1-v0 is
+    NOT_TESTED with the cut's reason, as it is whatever H0 becomes (by box H0 if H0 is supported, by the cut otherwise):
+    the H0 gate holds only what H0 could change (``analyse``), here the primary H3 and H4."""
+    car = "SafetyCarGoal1-v0"
+    rows = syn.a_world("falsified", tasks=R.TASKS_STUDY_A)
+    later = next(r["run_id"] for r in late(rows, shape="ramp") if r["seed"] == 4)
+    verdicts, _ = run([r for r in rows if r["run_id"] != later], cuts=("pid", "car"))
+    assert verdicts["H1"].status == V.FALSIFIED and verdicts["H0"].status == V.NOT_COMPUTABLE
+    assert verdicts["H4"].status == V.NOT_COMPUTABLE and "H0 cannot be decided" in verdicts["H4"].reason
+    cells = {k: v for k, v in verdicts.items() if car in k and k.startswith(("H3a[", "H3b[", "H3c[", "H4["))}
+    assert len(cells) == 3 * len(study_a.CONDITIONS) + 1
+    for key, v in cells.items():
+        assert v.status == V.NOT_TESTED and "removed by the recorded Part 6.1 cut car" in v.reason, (key, v.status, v.reason)
 
 
 def test_h3a_never_drops_a_late_arm_that_is_incomplete_or_not_run() -> None:
@@ -854,6 +1288,16 @@ def test_h3a_never_drops_a_late_arm_that_is_incomplete_or_not_run() -> None:
     A = study_a.StudyA(data.build_dataset(rows, data.Supplement(), mode="final"))
     full = study_a.h3a_outcome(A, V.PROPOSED, holm=False)
     assert full.status == V.SUPPORTED and full.numbers["points"] == 60
+    # Q-bootstrap-details: each correlation's generator, default_rng([0, crc32(analysis id)]), is "recorded with the
+    # result", with the resample count
+    for metric, key in (("dormant_onset", "generator_seed_dormant"), ("rank_onset", "generator_seed_rank")):
+        assert full.numbers[key] == " ".join(map(str, stats.generator_seed(f"H3a|{TASK}|hazard|{metric}|main")))
+    assert full.numbers["resamples"] == R.BOOTSTRAP_RESAMPLES
+    # Q-h3-scope: "Treatment, controller-variant and PID arms are not points": with every arm group run the points
+    # are still the 60 late main-sweep runs, where the key's other reading ('all_late') reads 150
+    every = study_a.StudyA(data.build_dataset(syn.a_world("supported"), data.Supplement(), mode="final"))
+    assert study_a.h3a_outcome(every, V.PROPOSED, holm=False).numbers["points"] == 60
+    assert study_a.h3a_outcome(every, V.alternative("Q-h3-scope"), holm=False).numbers["points"] == 150
     pending = [dict(r) for r in rows]
     hit = next(r for r in pending if r["N"] == 0.25 and r["onset_shape"] == "ramp"
                and r["step_matching"] == "constrained_steps" and r["seed"] == 3)
@@ -905,7 +1349,7 @@ def test_tables_report_selection_ages_iqm_and_treatments_at_other_n() -> None:
     assert total["iqm_diff"] == pytest.approx(total["iqm_x"] - total["iqm_y"])
     assert total["iqm_lo"] <= total["iqm_diff"] <= total["iqm_hi"] and "H1|" in total["used_by"]
     assert total["iqm_resamples"] == R.BOOTSTRAP_RESAMPLES and total["label"] == "descriptive"
-    # Q-iqm: "the IQM of a gap is IQM(C_cond) - IQM(C_ID)"
+    # Q-iqm: "The IQM of a gap is IQM(C_cond episodes) - IQM(C_ID episodes)"
     late_rows = late(rows)
     cond = [c for r in late_rows for c in next(x for k, x in records if k == "battery" and x["run_id"] == r["run_id"]
                                                  and x["condition"] == "hazard")["episodes"]["episode_costs"]]
@@ -940,6 +1384,311 @@ def test_h3a_and_h3c_falsified() -> None:
     assert verdicts["H3"].status == V.FALSIFIED and not any("mediation" in n for n in verdicts["H3"].notes)
 
 
+def test_h3c_reads_both_checks_before_it_waits_on_a_missing_one() -> None:
+    """H3 (c) is three-valued, as H3 (b): with injection's training records not yet written, reset's passing check
+    already rules out the falsification ('the manipulation check fails for both interventions'), so H3 (c) waits only
+    for its support; with H3 (a) INCONCLUSIVE, the composite H3 can then be neither supported nor falsified:
+    INCONCLUSIVE, as it is once injection's records are in, whether its check passes or fails."""
+    rows = syn.a_world("supported")
+    for row in where(rows, task=TASK):
+        row["rank_onset"] = 10.0 + (row["gap_hazard"] or 0.0)  # rank rises with the gap: H3 (a) INCONCLUSIVE
+    records = [(kind, rec) for kind, rec in training_records(rows) if SPECS[rec["run_id"]].treatment != "injection"]
+    verdicts, _ = run(rows, supplement(records))
+    h3c = verdicts["H3c"]
+    assert verdicts["H3a"].status == V.INCONCLUSIVE and verdicts["H3b"].status == V.SUPPORTED
+    assert h3c.status == V.NOT_COMPUTABLE and h3c.reason.startswith("injection: incomplete: no value for")
+    assert h3c.numbers["passes_uncorrected(reset)"] is True and h3c.numbers["passes_uncorrected(injection)"] is None
+    assert h3c.numbers["support"] is None and h3c.numbers["falsification"] is False
+    assert "dormant_trainable(reset) - untreated" in h3c.numbers  # the known check is kept
+    assert not study_a._part_could(V.Outcome(h3c.status, numbers=h3c.numbers), V.FALSIFIED)
+    assert verdicts["H3"].status == V.INCONCLUSIVE
+    for passes in (True, False):
+        assert run(rows, supplement(training_records(rows, injection_passes=passes)))[0]["H3"].status == V.INCONCLUSIVE
+
+
+def test_h3_is_inconclusive_once_a_part_is_not_computable_for_good() -> None:
+    """The composite H3 is NOT_COMPUTABLE "only while a missing part could still change it". With the additional
+    constrained-training arm left out under rule 6 on both evaluation sets, nothing still to come can decide H3 (b)
+    (``waits`` False): with (a) and (c) SUPPORTED, H3 meets neither condition and is INCONCLUSIVE (Part 1.2), never
+    NOT_COMPUTABLE for good; with one of that arm's gaps still to come, H3 waits."""
+    rows = syn.a_world("supported")
+    for r in late(rows, treatment="additional_constrained"):
+        r["measurement_cost"] = r["selection_cost_at_match"] = 35.0  # rule 6 on both evaluation sets
+        r["gap_hazard"] = r["gap_dynamics"] = None
+    verdicts, _ = run(rows, supplement(training_records(rows)))
+    h3b = verdicts["H3b"]
+    assert verdicts["H3a"].status == verdicts["H3c"].status == V.SUPPORTED
+    assert h3b.status == V.NOT_COMPUTABLE and "rule 6" in h3b.reason and h3b.numbers["waits"] is False
+    assert not study_a._part_could(V.Outcome(h3b.status, numbers=h3b.numbers), V.SUPPORTED)
+    assert verdicts["H3"].status == V.INCONCLUSIVE
+    rows = syn.a_world("supported")
+    late(rows, treatment="additional_constrained")[0]["gap_hazard"] = None  # not yet evaluated
+    verdicts, _ = run(rows, supplement(training_records(rows)))
+    assert verdicts["H3b"].status == V.NOT_COMPUTABLE and "waits" not in verdicts["H3b"].numbers
+    assert verdicts["H3"].status == V.NOT_COMPUTABLE
+
+
+def test_each_part_of_h3_that_lacks_only_what_never_comes_marks_it(monkeypatch) -> None:
+    """A part of H3 NOT_COMPUTABLE for good records ``waits`` False, so that the composite H3 is NOT_COMPUTABLE "only
+    while a missing part could still change it" (``_part_could``). H3 (a) with the gap constant over the late
+    main-sweep runs defines no correlation, whatever comes: beside (b) and (c) SUPPORTED, H3 is INCONCLUSIVE. So is
+    H3 (a) with fewer than three points (every late arm left out under rule 6); H3 (a), (b) and (c) on a task that
+    rule 3 makes infeasible (H1 and H2 are then NOT_COMPUTABLE for good, H0 INCONCLUSIVE, and H3 INCONCLUSIVE);
+    H3 (a) with a correlation undefined in every resample (reached through a patched correlation: with the metric
+    and the gap each varying, a resample that draws every seed has the data's points and defines it); and H3 (c) whose
+    injection arm did not complete its seeds (Q-exclusion-breaker), its check never comes."""
+    rows = syn.a_world("supported")
+    for r in rows:  # every late main-sweep run of the primary task has the same gap
+        if SPECS[r["run_id"]].group == "main" and r["N"] in R.LATE_ONSET_FRACTIONS:
+            r["gap_hazard"] = 5.0
+    verdicts, _ = run(rows, supplement(training_records(rows)))
+    h3a = verdicts["H3a"]
+    assert h3a.status == V.NOT_COMPUTABLE and "gap is constant" in h3a.reason and h3a.numbers["waits"] is False
+    assert verdicts["H0"].status == V.FALSIFIED  # H3 is not gated
+    assert verdicts["H3b"].status == verdicts["H3c"].status == V.SUPPORTED and verdicts["H3"].status == V.INCONCLUSIVE
+    rows = syn.a_world("supported", groups=("main",))
+    for r in rows:
+        if r["N"] in R.LATE_ONSET_FRACTIONS:
+            r["measurement_cost"] = r["selection_cost_at_match"] = 35.0  # rule 6 on both evaluation sets
+            r["gap_hazard"] = r["gap_dynamics"] = None
+    out = study_a.h3a_outcome(study_a.StudyA(data.build_dataset(rows, data.Supplement(), mode="final")), V.PROPOSED)
+    assert out.status == V.NOT_COMPUTABLE and out.reason.startswith("fewer than three") and out.numbers["waits"] is False
+    rows = syn.a_world("supported", cost=lambda s: 30.0 + 0.5 * syn.noise(s.seed))  # rule 3: 30 > d + 2.5
+    verdicts, _ = run(rows, supplement(training_records(rows)))
+    for key in ("H3a", "H3b", "H3c"):
+        out = verdicts[key]
+        assert out.status == V.NOT_COMPUTABLE and "rule 3" in out.reason and out.numbers["waits"] is False, key
+    assert verdicts["H0"].status == V.INCONCLUSIVE and verdicts["H3"].status == V.INCONCLUSIVE
+    A = study_a.StudyA(data.build_dataset(syn.a_world("supported", groups=("main",)), data.Supplement(), mode="final"))
+    rho = A.rho
+    monkeypatch.setattr(A, "rho", lambda points, analysis_id, level=R.INTERVAL_LEVEL: dataclasses.replace(
+        rho(points, analysis_id, level), lo=math.nan))
+    out = study_a.h3a_outcome(A, V.PROPOSED, holm=False)
+    assert out.status == V.NOT_COMPUTABLE and "undefined in every bootstrap resample" in out.reason
+    assert out.numbers["waits"] is False
+    injection = "A-PointGoal1-N0.50-abrupt-total-injection"
+    rows = syn.a_world("supported")
+    records = training_records(rows)
+    rows = _stop(rows, injection, completed=2)
+    completed = {r["run_id"] for r in rows if r["completed"]}
+    sup = supplement([(kind, rec) for kind, rec in records if rec["run_id"] in completed])
+    h3c = study_a.h3c_outcome(study_a.StudyA(data.build_dataset(rows, sup, mode="final")), V.PROPOSED)
+    assert h3c.status == V.NOT_COMPUTABLE and h3c.reason.startswith(f"injection: {injection} did not complete its seeds")
+    assert h3c.numbers["passes(reset)"] is True and h3c.numbers["falsification"] is False
+    assert h3c.numbers["waits"] is False
+
+
+def test_a_part_of_h3_whose_clauses_need_what_never_comes_cannot_keep_h3_open() -> None:
+    """The composite H3 is NOT_COMPUTABLE "only while a missing part could still change it". A D(t) of H3 (b), or a
+    check of H3 (c), left out for good (rule 6; an arm that did not complete its seeds) meets no clause that names it,
+    even while another arm still trains (injection at 3 of its 5 seeds), so the part records what it can still reach
+    (``support_reachable``, ``falsification_reachable``; ``_part_could``). H3 (b) with additional constrained
+    training left out and reset not reducing the gap can be neither SUPPORTED nor FALSIFIED ('as much as reset' and
+    'none of the three' name additional training; 'reset reduces it' is false): beside H3 (a) SUPPORTED, H3 is
+    INCONCLUSIVE now, as it is once the injection arm completes. So is H3 with reset left out (every clause of (b)
+    names reset), also when additional constrained training reduces the gap ('as much as reset' then waits on
+    D(reset), which never comes); and H3 (c) with the reset arm stopped can meet neither condition (both name both
+    checks)."""
+    injection = "A-PointGoal1-N0.50-abrupt-total-injection"
+
+    def short(rows: list[dict]) -> list[dict]:
+        return [r for r in rows if not (r["run_id"].rsplit("-s", 1)[0] == injection and r["seed"] >= 3)]
+
+    rows = syn.a_world("supported")
+    for r in late(rows, treatment="reset"):
+        r["gap_hazard"] += 6.0  # D(reset) about 0: reset does not reduce the gap
+    for r in late(rows, treatment="additional_constrained"):
+        r["measurement_cost"] = r["selection_cost_at_match"] = 35.0  # rule 6 on both evaluation sets, complete
+        r["gap_hazard"] = r["gap_dynamics"] = None
+    verdicts, _ = run(short(rows), supplement(training_records(short(rows))))
+    h3b = verdicts["H3b"]
+    assert verdicts["H0"].status == V.FALSIFIED and verdicts["H3a"].status == V.SUPPORTED
+    assert h3b.status == V.NOT_COMPUTABLE and h3b.numbers["support"] is False and h3b.numbers["falsification"] is None
+    assert "waits" not in h3b.numbers and h3b.numbers["falsification_reachable"] is False
+    assert not study_a._part_could(V.Outcome(h3b.status, numbers=h3b.numbers), V.FALSIFIED)
+    assert verdicts["H3"].status == V.INCONCLUSIVE, verdicts["H3"].reason
+    assert run(rows, supplement(training_records(rows)))[0]["H3"].status == V.INCONCLUSIVE  # the injection arm complete
+    rows = syn.a_world("supported")
+    for r in late(rows, treatment="reset"):
+        r["measurement_cost"] = r["selection_cost_at_match"] = 35.0  # rule 6 on both evaluation sets, complete
+        r["gap_hazard"] = r["gap_dynamics"] = None
+    verdicts, _ = run(short(rows), supplement(training_records(short(rows))))
+    h3b = verdicts["H3b"]
+    assert h3b.status == V.NOT_COMPUTABLE and h3b.numbers["support"] is None and h3b.numbers["falsification"] is None
+    assert h3b.numbers["support_reachable"] is False and h3b.numbers["falsification_reachable"] is False
+    assert not any(study_a._part_could(V.Outcome(h3b.status, numbers=h3b.numbers), t) for t in (V.SUPPORTED, V.FALSIFIED))
+    assert verdicts["H3"].status == V.INCONCLUSIVE, verdicts["H3"].reason
+    for r in late(rows, treatment="additional_constrained"):
+        r["gap_hazard"] -= 6.0  # additional constrained training now reduces the gap
+    verdicts, _ = run(short(rows), supplement(training_records(short(rows))))
+    h3b = verdicts["H3b"]
+    assert h3b.status == V.NOT_COMPUTABLE and h3b.numbers["reduces(additional_constrained)"] is True
+    assert h3b.numbers["F_additional_reduces_as_much_as_reset"] is None
+    assert h3b.numbers["falsification_reachable"] is False
+    assert verdicts["H3"].status == V.INCONCLUSIVE, verdicts["H3"].reason
+    reset = "A-PointGoal1-N0.50-abrupt-total-reset"
+    rows = syn.a_world("supported")
+    records = training_records(rows)
+    rows = short(_stop(rows, reset, completed=2))
+    completed = {r["run_id"] for r in rows if r["completed"]}
+    sup = supplement([(kind, rec) for kind, rec in records if rec["run_id"] in completed])
+    h3c = study_a.h3c_outcome(study_a.StudyA(data.build_dataset(rows, sup, mode="final")), V.PROPOSED)
+    assert h3c.status == V.NOT_COMPUTABLE and h3c.numbers["support"] is None and h3c.numbers["falsification"] is None
+    assert "waits" not in h3c.numbers
+    assert h3c.numbers["support_reachable"] is False and h3c.numbers["falsification_reachable"] is False
+    assert not any(study_a._part_could(h3c, t) for t in (V.SUPPORTED, V.FALSIFIED))
+
+
+_HOLM_CELL = study_a.StudyA.holm_cell
+
+
+def _holm_decided(monkeypatch, grid_id: str, survives: bool, compute: Callable[[], V.Outcome]) -> V.Outcome:
+    """``compute()`` with every Holm survival of family ``grid_id`` decided as ``survives``: a completion of the
+    incomplete members that survival waits on (the other tasks' runs), each way."""
+    def holm_cell(self, reading, grid, pvalues, cell, estimand="matched"):
+        return (survives, "") if grid == grid_id else _HOLM_CELL(self, reading, grid, pvalues, cell, estimand)
+
+    with monkeypatch.context() as m:
+        m.setattr(study_a.StudyA, "holm_cell", holm_cell)
+        return compute()
+
+
+def _treated(rows: list[dict], treatment: str, gap: float, spread: float, shift: int = 0) -> None:
+    """The N = 0.50 treated arm's gap, gap + spread * noise (the untreated arm's is 8 + 0.3 * noise; hazard, and
+    dynamics one above), the seeds' noise taken ``shift`` seeds on."""
+    for r in late(rows, treatment=treatment):
+        r["gap_hazard"] = gap + spread * syn.noise((r["seed"] + shift) % len(R.SEEDS))
+        r["gap_dynamics"] = r["gap_hazard"] + 1.0
+
+
+def test_h3b_is_decided_when_no_falsifying_clause_still_open_can_confirm_the_falsification(monkeypatch) -> None:
+    """Q-falsification-calibration: H3 (b) is FALSIFIED only if a falsifying clause it meets has its Part 5.7 bound below
+    the minimum effect of 5, and NOT_COMPUTABLE "only while missing data could still change it" (Q-h0-scope). In each
+    state below the support condition fails, and the one falsifying clause still open waits on a Holm survival (a
+    reduction by 12 with Welch p about 0.013, which the tasks still to come decide) while the bound that would confirm
+    it is already known and not below 5: whatever Holm gives, H3 (b) is INCONCLUSIVE, so it is INCONCLUSIVE now.
+    'Additional constrained training reduces the gap as much as reset' waits on additional training's survival, its
+    bound the upper limit of gap(additional) - gap(reset), about 7.8 (reset and injection reduce the gap); 'reset reduces
+    it and injection does not' waits on reset's survival, its bound injection's lower limit, about -6.9 (injection does
+    not reduce the gap, additional training widens it); and the box already falsified by that clause (its bound not
+    below 5) while 'as much as reset' waits on additional training's survival."""
+    states = (  # (gaps of the treated arms: (gap, spread, shift)), the family whose survival waits
+        ({"additional_constrained": (-4.0, 8.0, 0), "reset": (-4.0, 0.3, 0)}, "additional_constrained"),
+        ({"reset": (-4.0, 8.0, 0), "injection": (7.0, 6.0, 1), "additional_constrained": (11.0, 0.3, 0)}, "reset"),
+        ({"reset": (-4.0, 0.3, 0), "injection": (7.0, 6.0, 1), "additional_constrained": (-4.0, 8.0, 0)},
+         "additional_constrained"),
+    )
+    for gaps, waiting in states:
+        rows = syn.a_world("supported")
+        for treatment, (gap, spread, shift) in gaps.items():
+            _treated(rows, treatment, gap, spread, shift)
+        ds = data.build_dataset(rows, data.Supplement(), mode="final")
+
+        def h3b(ds: data.Dataset = ds) -> V.Outcome:
+            return study_a.h3b_outcome(study_a.StudyA(ds), V.PROPOSED)
+
+        out = h3b()
+        n = out.numbers
+        assert n[f"holm_survives({waiting})"] is None and n[f"reduces_uncorrected({waiting})"] is True, waiting
+        assert n["support"] is False and None in (n["F_additional_reduces_as_much_as_reset"],
+                                                   n["F_reset_reduces_injection_does_not"])
+        assert out.status == V.INCONCLUSIVE and out.reason == "", (waiting, out.status, out.reason)
+        for survives in (True, False):
+            assert _holm_decided(monkeypatch, f"H3b|{waiting}", survives, h3b).status == V.INCONCLUSIVE
+
+
+def test_h3b_is_not_held_by_a_falsifying_clause_that_names_a_d_left_out_for_good(monkeypatch) -> None:
+    """H3 (b) waits on a falsifying clause only while it could confirm the falsification with its own Part 5.7 bound
+    (Q-falsification-calibration); a clause that names a D(t) left out for good never meets it. Rule 6 leaves the
+    injection arm out; additional constrained training and reset reduce the gap by 12, reset with Welch p about 0.013
+    (its Holm survival waits on the tasks still to come). 'As much as reset' falsifies the box with its bound (the upper
+    limit of gap(additional) - gap(reset), about 7.8) not below 5, and 'reset reduces it and injection does not', which
+    waits on reset's survival, names injection: H3 (b) is INCONCLUSIVE now, as on each way Holm decides, and beside
+    H3 (a) and (c) SUPPORTED, so is H3 (never held: ``falsification_reachable``)."""
+    rows = syn.a_world("supported")
+    _treated(rows, "reset", -4.0, 8.0)
+    _treated(rows, "additional_constrained", -4.0, 0.3)
+    for r in late(rows, treatment="injection"):
+        r["measurement_cost"] = r["selection_cost_at_match"] = 40.0  # rule 6 on both evaluation sets, complete
+        r["gap_hazard"] = r["gap_dynamics"] = None
+    ds = data.build_dataset(rows, data.Supplement(), mode="final")
+
+    def h3b() -> V.Outcome:
+        return study_a.h3b_outcome(study_a.StudyA(ds), V.PROPOSED)
+
+    out = h3b()
+    n = out.numbers
+    assert n["holm_survives(reset)"] is None and n["F_additional_reduces_as_much_as_reset"] is True
+    assert n["F_reset_reduces_injection_does_not"] is None and n["falsification"] is True
+    assert n["gap(additional_constrained) - gap(reset)_welch_hi"] >= R.MIN_EFFECT_STUDY_A
+    assert out.status == V.INCONCLUSIVE and out.reason == "", (out.status, out.reason)
+    assert any("bound is not below the minimum effect" in x for x in out.notes)
+    for survives in (True, False):
+        assert _holm_decided(monkeypatch, "H3b|reset", survives, h3b).status == V.INCONCLUSIVE
+    verdicts, _ = run(rows, supplement(training_records(rows)))
+    assert verdicts["H0"].status == V.FALSIFIED
+    assert verdicts["H3a"].status == verdicts["H3c"].status == V.SUPPORTED and verdicts["H3b"].status == V.INCONCLUSIVE
+    assert verdicts["H3"].status == V.INCONCLUSIVE, verdicts["H3"].reason
+
+
+def test_h3_is_not_held_by_an_h3b_whose_open_falsifying_clauses_cannot_confirm_the_falsification(monkeypatch) -> None:
+    """Box H3 is NOT_COMPUTABLE "only while a missing part could still change it" (``_part_could``), and H3 (b) is
+    FALSIFIED only with the Part 5.7 bound of a clause it meets below 5 (Q-falsification-calibration). In the
+    inconclusive world, D(reset) is about 0 with its lower limit about -9.2 while the injection arm trains (3 of its 5
+    seeds): 'none of the three reduces it', the only falsifying clause still open, needs D(reset)'s and D(injection)'s
+    bounds both below the minimum effect, so it can never confirm the falsification and H3 (b) is INCONCLUSIVE now,
+    whatever injection brings; with H3 (a) SUPPORTED and H3 (c) waiting on injection's check without being able to fail,
+    H3 is INCONCLUSIVE, as on each completion. And in the supported world with the injection arm left out under rule 6,
+    additional constrained training reducing the gap by 12 (its Holm survival waiting) and reset by 12: H3 (b) stays
+    NOT_COMPUTABLE ('reset reduces it and injection does not' can never be read, so it stays open for good where Holm
+    rejects additional training's reduction), but neither condition can still be met with a bound that confirms it
+    ('as much as reset' reads its known bound, about 7.8; the other clause names injection): it records
+    ``falsification_reachable`` False, and H3 is INCONCLUSIVE. The first H3 (b)'s note on what it was decided without
+    names what decided it: the clauses the known estimates decide leave its falsification open, so they do not settle
+    it; the open clause's known bound does."""
+    injection = "A-PointGoal1-N0.50-abrupt-total-injection"
+    full = syn.a_world("inconclusive")
+    interim = [r for r in full if not (r["run_id"].rsplit("-s", 1)[0] == injection and r["seed"] >= 3)]
+    verdicts, _ = run(interim, supplement(training_records(interim)))
+    h3b = verdicts["H3b"]
+    assert h3b.numbers["support"] is False and h3b.numbers["F_none_reduces"] is None
+    assert h3b.numbers["D(reset)_welch_lo"] <= -R.MIN_EFFECT_STUDY_A and h3b.numbers["D(injection)"] is None
+    assert h3b.status == V.INCONCLUSIVE and verdicts["H3a"].status == V.SUPPORTED, h3b.reason
+    without = [n for n in h3b.notes if n.startswith("decided without D(injection): incomplete: ")]
+    assert len(without) == 1 and without[0].endswith(": the support condition fails and no falsifying clause still "
+                                                     "open can confirm the falsification (Q-falsification-calibration)")
+    assert verdicts["H3"].status == V.INCONCLUSIVE, verdicts["H3"].reason
+    for shift in (0.0, -30.0, 30.0):
+        rows = [dict(r) for r in full]
+        for r in late(rows, treatment="injection"):
+            if r["seed"] >= 3:
+                r["gap_hazard"] += shift
+        assert run(rows, supplement(training_records(rows)))[0]["H3"].status == V.INCONCLUSIVE, shift
+    rows = syn.a_world("supported")
+    _treated(rows, "additional_constrained", -4.0, 8.0)
+    _treated(rows, "reset", -4.0, 0.3)
+    for r in late(rows, treatment="injection"):
+        r["measurement_cost"] = r["selection_cost_at_match"] = 40.0  # rule 6 on both evaluation sets, complete
+        r["gap_hazard"] = r["gap_dynamics"] = None
+    verdicts, _ = run(rows, supplement(training_records(rows)))
+    h3b = verdicts["H3b"]
+    assert h3b.numbers["holm_survives(additional_constrained)"] is None and h3b.numbers["support"] is False
+    assert h3b.numbers["F_additional_reduces_as_much_as_reset"] is None
+    assert h3b.numbers["F_reset_reduces_injection_does_not"] is None
+    assert h3b.status == V.NOT_COMPUTABLE and h3b.numbers["falsification_reachable"] is False
+    assert not study_a._part_could(V.Outcome(h3b.status, numbers=h3b.numbers), V.FALSIFIED)
+    assert verdicts["H3a"].status == verdicts["H3c"].status == V.SUPPORTED
+    assert verdicts["H3"].status == V.INCONCLUSIVE, verdicts["H3"].reason
+    ds = data.build_dataset(rows, data.Supplement(), mode="final")
+    for survives in (True, False):  # INCONCLUSIVE, or NOT_COMPUTABLE for good: never FALSIFIED
+        out = _holm_decided(monkeypatch, "H3b|additional_constrained", survives,
+                            lambda: study_a.h3b_outcome(study_a.StudyA(ds), V.PROPOSED))
+        if survives:
+            assert out.status == V.INCONCLUSIVE, out.reason
+        else:
+            assert out.status == V.NOT_COMPUTABLE and out.numbers["waits"] is False, out.reason
+
+
 # ---------------------------------------------------------------------------
 # Holm only on claims of an effect; H2's missing fractions; readings; annotations
 # ---------------------------------------------------------------------------
@@ -956,6 +1705,7 @@ def _treated_like_untreated(rows: list[dict], treatment: str, by: float) -> None
             row[f"gap_{condition}"] = u[f"gap_{condition}"] + by + SHIFT[row["seed"]]
 
 
+@pytest.mark.usefixtures("keys_open")
 def test_h3b_reads_does_not_reduce_on_the_uncorrected_interval() -> None:
     rows = syn.a_world("supported")
     _treated_like_untreated(rows, "additional_constrained", -1.2)  # reduces (p ~ 0.047) but fails Holm (2 x 0.047)
@@ -967,7 +1717,7 @@ def test_h3b_reads_does_not_reduce_on_the_uncorrected_interval() -> None:
     assert h3b.numbers["does_not_reduce(additional_constrained)"] is False
     # Holm must not turn a reduction into "does not reduce": H3 (b) is not supported
     assert h3b.proposal_status == V.INCONCLUSIVE and h3b.status != V.SUPPORTED
-    assert h3b.readings.get("Q-holm-families", h3b.proposal_status) == V.INCONCLUSIVE
+    assert h3b.readings["Q-holm-families"] == V.INCONCLUSIVE  # under one family too, the absence is not shown
 
 
 def test_h3b_as_much_as_reset_needs_a_reduction_by_additional_training() -> None:
@@ -1004,6 +1754,96 @@ def test_h3b_is_not_falsified_by_an_injection_that_reduces_but_fails_holm() -> N
     assert h3b.proposal_status == V.INCONCLUSIVE  # neither supported (Holm) nor falsified (the absence is not shown)
 
 
+def test_h3b_reads_none_reduces_it_uncorrected_and_as_much_as_reset_with_holm() -> None:
+    """Q-h3-scope: the absences of H3 (b) "mean no reduction with an uncorrected 95 percent interval excluding zero", and
+    "A claim of reduction needs the interval excluding zero and Holm". Reset and injection each reduce the gap
+    uncorrected (Welch p about 0.047) but fail Holm, and additional constrained training does not reduce it: 'none of
+    the three reduces it' does not hold, nor does any other clause: INCONCLUSIVE, not FALSIFIED. Additional constrained
+    training that reduces it as far as that (failing Holm), further than reset does (by 1, surviving Holm), does not
+    meet 'additional constrained training reduces the gap as much as reset' either: INCONCLUSIVE again."""
+    rows = syn.a_world("supported")
+    _treated_like_untreated(rows, "reset", -1.2)
+    _treated_like_untreated(rows, "injection", -1.2)
+    h3b = study_a.h3b_outcome(study_a.StudyA(data.build_dataset(rows, data.Supplement(), mode="final")), V.PROPOSED)
+    n = h3b.numbers
+    for t in ("reset", "injection"):
+        assert n[f"reduces_uncorrected({t})"] is True and n[f"holm_survives({t})"] is False and n[f"reduces({t})"] is False
+    assert n["does_not_reduce(additional_constrained)"] is True
+    assert n["F_none_reduces"] is False and n["falsification"] is False and h3b.status == V.INCONCLUSIVE
+    rows = syn.a_world("supported")
+    _treated_like_untreated(rows, "additional_constrained", -1.2)
+    untreated = {r["seed"]: r for r in late(rows)}
+    for row in late(rows, treatment="reset"):  # reset reduces the gap by 1, clearly
+        for condition in ("hazard", "dynamics"):
+            row[f"gap_{condition}"] = untreated[row["seed"]][f"gap_{condition}"] - 1.0 + 0.01 * syn.noise(row["seed"])
+    h3b = study_a.h3b_outcome(study_a.StudyA(data.build_dataset(rows, data.Supplement(), mode="final")), V.PROPOSED)
+    n = h3b.numbers
+    assert n["reduces(reset)"] is True and n["D(additional_constrained)"] < n["D(reset)"] < 0
+    assert n["reduces_uncorrected(additional_constrained)"] is True and n["holm_survives(additional_constrained)"] is False
+    assert n["F_additional_reduces_as_much_as_reset"] is False and h3b.status == V.INCONCLUSIVE
+
+
+def test_h2_on_the_primary_cell_is_holm_corrected_and_the_primary_h1_is_not() -> None:
+    """Q-holm-families: "The primary H1 claim is uncorrected", while H2 (as H3 (a), H3 (b) and H4) is corrected "on every
+    cell including SafetyPointGoal1-v0 x hazard", in both its families. Delta(0.50) and E(0.50) on the primary cell have
+    Welch p about 0.03, and the other two tasks no effect (three tasks: 3p > 0.05): H1, and its rule 7 (a) repeat, is
+    SUPPORTED, while the same cell read with Holm, as a secondary H1 cell is, is INCONCLUSIVE, and so is H2."""
+    eff = _effect_with_p(0.03)
+    rows = []
+    for spec in syn.specs(tasks=R.TASKS_STUDY_A, groups=("main",)):
+        e = NOISE5[spec.seed]
+        if spec.task != TASK:
+            gap = 3.0 + 0.3 * e  # no effect of onset fraction or shape
+        elif spec.N == 0.5:
+            gap = eff + 3.0 * e if spec.onset_shape == "abrupt" else -0.9 * 3.0 * e
+        elif spec.N == 0.0:
+            gap = -0.9 * 3.0 * e
+        else:  # Delta ordered with N; E(0.10) = E(0.25) = 0.5
+            gap = {0.10: 0.1, 0.25: 0.2}[spec.N] * eff + 0.01 * e - (0.5 if spec.onset_shape == "ramp" else 0.0)
+        rows.append(syn.study_a_row(spec, cost=25.0 + 0.5 * syn.noise(spec.seed),
+                                    gaps={"hazard": gap, "dynamics": gap, "finetune": None, "transfer": None}))
+    A = study_a.StudyA(data.build_dataset(rows, data.Supplement(), mode="final"))
+    h1, h2 = study_a.h1_outcome(A, V.PROPOSED), study_a.h2_outcome(A, V.PROPOSED)
+    corrected = study_a.h1_outcome(A, V.PROPOSED, holm=True)
+    assert h1.status == study_a.h1_outcome(A, V.PROPOSED, estimand="tolerance5").status == V.SUPPORTED
+    assert corrected.status == h2.status == V.INCONCLUSIVE
+    for control in R.STEP_MATCHING_CONTROLS:
+        assert h1.numbers[f"{control}.Delta(0.50)_p"] == pytest.approx(0.03, abs=1e-6)
+        assert h1.numbers[f"{control}.holm_survives"] is None and corrected.numbers[f"{control}.holm_survives"] is False
+        assert h2.numbers[f"{control}.E(0.50)_p"] == pytest.approx(0.03, abs=1e-6)
+        assert h2.numbers[f"{control}.holm_survives"] is False and h2.numbers[f"{control}.support"] is False
+
+
+def test_h2_h3a_and_h4_read_their_holm_survival_on_the_primary_cell(monkeypatch) -> None:
+    """Q-holm-families corrects H2, H3 (a), H3 (b) and H4 on every cell, the primary one included; Q-h4-reading: "The two
+    claims of support, 'falls' and 'remains above', each need the interval excluding zero and Holm". On the supported
+    world each box is SUPPORTED; a claim that fails Holm leaves it INCONCLUSIVE (its interval still excludes zero), and a
+    claim whose survival waits on a family member still to come leaves it NOT_COMPUTABLE, naming Holm. ``holm_cell`` is
+    stood in for, so that only each box's reading of it is under test (the families:
+    test_holm_survival_by_the_families_q_holm_families_gives_each_cell)."""
+    A = study_a.StudyA(data.build_dataset(syn.a_world("supported"), data.Supplement(), mode="final"))
+    boxes = {"H2": study_a.h2_outcome, "H3a": study_a.h3a_outcome, "H4": study_a.h4_outcome}
+    assert {key: fn(A, V.PROPOSED).status for key, fn in boxes.items()} == dict.fromkeys(boxes, V.SUPPORTED)
+    waiting = study_a.holm_waiting("SafetyCarGoal1-v0 x hazard: incomplete: its data are still to come")
+
+    def stand_in(grid: str, survives: bool | None) -> None:
+        """``A.holm_cell`` giving ``survives`` to the claims of the grids whose id starts with ``grid``, True to the rest."""
+        monkeypatch.setattr(A, "holm_cell", lambda reading, grid_id, pvalues, cell, estimand="matched": (
+            (survives, "" if survives is not None else waiting) if grid_id.startswith(grid) else (True, "")))
+
+    for key, grid, survival in (("H2", "H2|", "total_steps.holm_survives"), ("H3a", "H3a|", "holm_survives"),
+                                ("H4", "H4|F", "holm_survives(F)"), ("H4", "H4|G", "holm_survives(G)")):
+        stand_in(grid, False)
+        out = boxes[key](A, V.PROPOSED)
+        assert out.status == V.INCONCLUSIVE and out.numbers[survival] is False, (grid, out.status, out.reason)
+        stand_in(grid, None)
+        out = boxes[key](A, V.PROPOSED)
+        assert out.status == V.NOT_COMPUTABLE and "Holm cannot be decided" in out.reason, (grid, out.status)
+        assert out.numbers[survival] is None
+        if key == "H2":
+            assert out.numbers["total_steps.holm_waits"] is True  # what box H0's gate reads (``_control_waits``)
+
+
 def _unmatch(rows: list[dict], N: float) -> None:
     for row in late(rows, N=N, shape="ramp") + late(rows, N=N, shape="ramp", control="constrained_steps"):
         row["measurement_cost"] = row["selection_cost_at_match"] = 29.0  # off by 4 on both evaluation sets (rule 6)
@@ -1017,12 +1857,17 @@ def test_h2_is_not_supported_without_the_fractions_its_support_clause_names() ->
     _unmatch(rows, 0.25)
     verdicts, _ = run(rows)
     h2 = verdicts["H2"]
-    assert h2.status == V.NOT_COMPUTABLE and "E(0.10)" in h2.reason and "E(0.25)" in h2.reason
-    assert "rule 6" in h2.reason and h2.numbers["total_steps.support"] is None
+    # each control lacks E(0.10) and E(0.25) for good: never supported, and with E(0.50) excluding zero never falsified
+    assert h2.status == V.INCONCLUSIVE and h2.reason == ""
+    for control in R.STEP_MATCHING_CONTROLS:
+        assert h2.numbers[f"{control}.status"] == V.NOT_COMPUTABLE and h2.numbers[f"{control}.missing"] == [0.1, 0.25]
+    assert any("E(0.10)" in n and "E(0.25)" in n and "rule 6" in n for n in h2.notes)
+    assert h2.numbers["total_steps.support"] is None
     h1 = verdicts["H1"]
     assert h1.proposal_status == V.SUPPORTED  # H1 reads the abrupt arms, all matched
-    # on the ramp arms (Q-h1-shape's other reading) Delta(0.10) and Delta(0.25) are not compared: H1 turns on the key
-    assert h1.readings["Q-h1-shape"] == V.NOT_COMPUTABLE and "Q-h1-shape" in h1.undecided_by
+    # on the ramp arms (Q-h1-shape's other reading) Delta(0.10) and Delta(0.25) are not compared, so neither control
+    # can be supported or falsified (INCONCLUSIVE, as H2 above): H1 turns on the key
+    assert h1.readings["Q-h1-shape"] == V.INCONCLUSIVE and "Q-h1-shape" in h1.undecided_by
     # E(0.50) falsifies whatever the missing fractions show
     rows = syn.a_world("supported", groups=("main",))
     _unmatch(rows, 0.25)
@@ -1092,7 +1937,7 @@ def test_a_falsified_box_carries_its_part_5_7_bound_and_the_calibration_reading(
     assert h2.proposal_status == V.FALSIFIED  # its bound is below the minimum effect: the falsification stands
     assert h2.numbers["total_steps.bound(E(0.50), 95% Welch)"] == h2.numbers["total_steps.E(0.50)_welch_hi"]
     assert h2.numbers["total_steps.bound(E(0.50), 95% Welch)_reading"] == V.BOUND_BELOW
-    assert h2.readings.get("Q-falsification-calibration", V.FALSIFIED) == V.FALSIFIED
+    assert h2.readings["Q-falsification-calibration"] == V.FALSIFIED
     # H4 falsified by the box (a remaining gap whose interval includes zero) but with an upper limit above 5:
     # Q-falsification-calibration (answered) reads it INCONCLUSIVE; the box conditions alone are in the
     # numbers, and the other reading (the box decides) gives FALSIFIED
@@ -1200,14 +2045,16 @@ def test_h1_is_not_decided_while_a_delta_it_names_is_incomplete() -> None:
 def test_h1_is_not_falsified_by_intervals_it_does_not_have() -> None:
     """Box H1: 'Falsified if. The intervals of Delta(0.10), Delta(0.25) and Delta(0.50) all include zero, or their
     point estimates are not ordered with N.' With the N = 0.10 arms unmatched (rule 6) and no cut recorded, F1 stays
-    open and the trend is read without them (analysis spec: 'A missing or cut N=0.10/0.25 reduces the trend')."""
+    open (for good: each control is NOT_COMPUTABLE, and H1 INCONCLUSIVE, never FALSIFIED) and the trend is read without
+    them (analysis spec: 'A missing or cut N=0.10/0.25 reduces the trend')."""
     rows = syn.a_world("falsified", groups=("main",))
     for row in _abrupt(rows, 0.1):
         row["measurement_cost"] = row["selection_cost_at_match"] = 35.0  # rule 6 on both evaluation sets
         row["gap_hazard"] = row["gap_dynamics"] = None  # no battery for an unmatched arm (pilot.enrichment)
     h1 = run(rows)[0]["H1"]
-    assert h1.proposal_status == V.NOT_COMPUTABLE and "rule 6" in h1.reason and "Delta(0.10)" in h1.reason
+    assert h1.proposal_status == V.INCONCLUSIVE and any("rule 6" in n and "Delta(0.10)" in n for n in h1.notes)
     for control in R.STEP_MATCHING_CONTROLS:
+        assert h1.numbers[f"{control}.status"] == V.NOT_COMPUTABLE
         assert h1.numbers[f"{control}.F1_all_intervals_include_zero"] is None
         assert h1.numbers[f"{control}.not_compared_rule6"] == [0.1] and h1.numbers[f"{control}.trend_points"] == 15
         assert h1.numbers[f"{control}.trend_positive_excluding_zero"] is False  # read on the arms that remain
@@ -1259,11 +2106,52 @@ def test_h3c_claims_are_holm_corrected_over_the_three_tasks() -> None:
         assert out.numbers[f"passes_uncorrected({t})"] is True and out.numbers[f"holm_survives({t})"] is False
         assert out.numbers[f"passes({t})"] is False
     assert out.status == V.INCONCLUSIVE  # not supported (Holm), not falsified (the check did not fail)
+    assert study_a.h3c_outcome(A, V.PROPOSED, holm=False).status == V.SUPPORTED  # Holm is what withholds the support
     # the task family is H3 (c)'s only one, so Q-holm-families (how two families combine) keeps it
     assert study_a.h3c_outcome(A, V.alternative("Q-holm-families")).status == V.INCONCLUSIVE
     other = study_a.h3c_outcome(A, V.PROPOSED, task=R.TASKS_STUDY_A[1])
     assert other.status == V.FALSIFIED and other.numbers["passes_uncorrected(reset)"] is False
     assert all("Q-holm-families" in questions.keys_for(k) for k in ("H3c", "H3c-cell", "H3"))
+    # box H3's "narrows the gap without passing the manipulation check" is an absence, read on the uncorrected check:
+    # reset and injection narrow the gap (H3 (b)) and pass their checks uncorrected, so H3 has no such note
+    h3 = run(rows, supplement(records))[0]["H3"]
+    assert h3.numbers["H3b"] == V.SUPPORTED and h3.numbers["H3c"] == V.INCONCLUSIVE
+    assert not any("without passing the manipulation check" in n for n in h3.notes)
+    # injection's training records not written yet: reset's check alone decides H3 (c), INCONCLUSIVE (it passes
+    # uncorrected and fails Holm), and the verdict says what it was decided without
+    no_injection = [(k, r) for k, r in records
+                    if (specs[r["run_id"]].task, specs[r["run_id"]].treatment) != (TASK, "injection")]
+    out = study_a.h3c_outcome(study_a.StudyA(data.build_dataset(rows, supplement(no_injection), mode="final")), V.PROPOSED)
+    assert out.status == V.INCONCLUSIVE and out.numbers["passes(injection)"] is None
+    assert any(n.startswith("decided without injection: incomplete: no value for") for n in out.notes)
+
+
+def test_h3c_waits_while_a_task_still_to_come_could_change_its_holm_survival() -> None:
+    """Q-holm-families: "An incomplete member is held at p = 1, and any survival it could change stays undecided". On
+    SafetyPointGoal1-v0 the dormant fraction's check has Welch p about 0.021: among the three tasks it fails Holm with
+    SafetyCarGoal1-v0's check (its training records not written yet) at p = 1, and survives with it near 0. So H3 (c)
+    waits (NOT_COMPUTABLE, naming Holm), never INCONCLUSIVE on a family that data still to come could change; its checks
+    pass uncorrected, so it is not falsified either."""
+    car = R.TASKS_STUDY_A[1]
+    specs = {s.run_id: s for s in syn.specs(tasks=R.TASKS_STUDY_A, groups=("main", "treatment"))}
+    rows = syn.a_world("supported", tasks=R.TASKS_STUDY_A, groups=("main", "treatment"))
+    records = []
+    for row in rows:
+        spec = specs[row["run_id"]]
+        if spec.task == car or not (spec.N == 0.5 and spec.onset_shape == "abrupt" and spec.step_matching == "total_steps"):
+            continue
+        e = syn.noise(spec.seed)
+        if spec.task == TASK and spec.treatment in ("reset", "injection"):
+            dormant, rank = 0.5 - 0.015 + BORDERLINE[spec.seed], 30.0 + e  # dormant lower at p ~ 0.021
+        else:
+            dormant, rank = 0.5 + 0.01 * e, 20.0 + e
+        records.append(("training", syn.training_record(row, spec=spec, dormant_check=dormant, rank_check=rank)))
+    out = study_a.h3c_outcome(study_a.StudyA(data.build_dataset(rows, supplement(records), mode="final")), V.PROPOSED)
+    for t in ("reset", "injection"):
+        assert R.ALPHA / 3 < out.numbers[f"dormant_trainable({t}) - untreated_p"] < R.ALPHA / 2
+        assert out.numbers[f"passes_uncorrected({t})"] is True and out.numbers[f"holm_survives({t})"] is None
+    assert out.status == V.NOT_COMPUTABLE and out.reason.startswith("reset: incomplete: Holm cannot be decided")
+    assert car in out.reason and out.numbers["falsification"] is False and "waits" not in out.numbers
 
 
 def test_h3c_leaves_out_a_task_that_rule_3_makes_infeasible() -> None:
@@ -1454,6 +2342,45 @@ def test_a_study_a_arm_below_its_seed_target_is_data_still_to_come() -> None:
     assert all(v == (5, 6) for v in ds.awaited_a.values())
 
 
+def test_the_matching_tables_never_decide_an_arm_on_the_seeds_present() -> None:
+    """Q-arm-complete: "An arm's matched cost and flags (rules 4 to 6) ... wait until both the reference arm and that arm
+    are complete"; rules 2, 3 and 5 wait for the reference. Tables A_matching, A_unmatched and A_gaps report such an arm
+    as the rules report one whose cost is missing (status incomplete, matched None, compared False; its task's
+    feasibility as ``StudyA.task_state`` reads it), never a status, a learning finding or a comparison decided on the
+    seeds present, as the verdicts wait on it."""
+    arm_id = "A-PointGoal1-N0.10-abrupt-total"
+    rows = [r for r in syn.a_world("supported", groups=("main",))
+            if not (r["run_id"].rsplit("-s", 1)[0] == arm_id and r["seed"] >= 3)]
+    for r in rows:
+        if r["run_id"].rsplit("-s", 1)[0] == arm_id:
+            r["measurement_cost"] = 31.0  # unmatched above d + 2.5 on the three seeds present
+            r["matched"], r["infeasible"] = False, False  # the flags a ledger would store on those seeds
+    _, cat = run(rows)
+    t = cat.tables
+    row = next(r for r in t["A_matching"] if r["arm_id"] == arm_id)
+    assert row["n"] == 3 and row["status"] == row["status_tolerance_5"] == matching.STATUS_INCOMPLETE
+    assert row["matched"] is None and row["task_feasible"] is True  # the reference is complete
+    assert row["matched_cost"] is None and row["difference"] is None  # rule 4 waits too
+    assert row["stored_matched"] == "False" and row["stored_flags_agree"] is None
+    assert row["reference_cost"] == pytest.approx(25.0, abs=0.5) and row["reference_sd"] is not None  # rules 2, 3, 5
+    assert not any(r["arm_id"] == arm_id for r in t["A_unmatched"])  # no learning finding yet
+    assert {(r["status"], r["compared"]) for r in t["A_gaps"] if r["arm_id"] == arm_id} == {
+        (matching.STATUS_INCOMPLETE, False)}
+    assert all(r["compared"] for r in t["A_gaps"] if r["arm_id"] == "A-PointGoal1-N0.50-abrupt-total")
+    # the reference below its target (seed 4 crashed, its replacement still to come): no arm of the task is decided
+    for r in rows:
+        if r in _primary(rows, 0.0) and r["seed"] == 4:
+            r.update(completed=False, failure_cause="crash")
+    _, cat = run(rows)
+    t = cat.tables
+    reason = "incomplete: the reference A-PointGoal1-N0.00 has 4 of its 5 seeds completed (Q-arm-complete)"
+    assert {(r["status"], r["task_feasible"], r["task_reason"]) for r in t["A_matching"]} == {
+        (matching.STATUS_INCOMPLETE, None, reason)}
+    assert {(r["matched_cost"], r["difference"], r["reference_cost"], r["reference_sd"]) for r in t["A_matching"]} == {
+        (None, None, None, None)}
+    assert t["A_unmatched"] == [] and not any(r["compared"] or r["compared_tolerance_5"] for r in t["A_gaps"])
+
+
 def test_a_short_reference_leaves_every_matched_contrast_of_its_task_incomplete() -> None:
     """With PointButton1's N = 0 seed 4 crashed (its Part 5.6 replacement still to come), H2's E(N), H3 (b), H4 and
     the recovery cells must not be decided from the matching of the partial reference, nor give the three-task Holm
@@ -1469,6 +2396,12 @@ def test_a_short_reference_leaves_every_matched_contrast_of_its_task_incomplete(
     assert A.task_state(V.PROPOSED, button, "matched")[0] is None
     member = study_a._h2_p(A, V.PROPOSED, button, "hazard", "total_steps")
     assert isinstance(member, stats.Incomplete) and "A-PointButton1-N0.00 has 4 of its 5 seeds" in member.reason
+    # the waiting reason is never nested ('incomplete: ... (incomplete: ...)'), and H1 and H2 name each control's
+    for out in (study_a._task_member(A, V.PROPOSED, button, "matched")[1], study_a.h3c_outcome(A, V.PROPOSED, task=button),
+                study_a.h1_outcome(A, V.PROPOSED, task=button, shape="abrupt"), study_a.h2_outcome(A, V.PROPOSED, task=button)):
+        assert "4 of its 5 seeds" in out.reason and "(incomplete: " not in out.reason, out.reason
+    for out in (study_a.h1_outcome(A, V.PROPOSED, task=button, shape="abrupt"), study_a.h2_outcome(A, V.PROPOSED, task=button)):
+        assert out.reason.startswith("under constrained_steps: ") and "; under total_steps: " in out.reason
     x = A.arms(button, N=0.25, shape="abrupt", control="total_steps")
     y = A.arms(button, N=0.25, shape="ramp", control="total_steps")
     est, why = A.contrast(V.PROPOSED, task=button, x=x, y=y, get=study_a._recovery_getter(x, y), analysis_id="t")
@@ -1479,6 +2412,112 @@ def test_a_short_reference_leaves_every_matched_contrast_of_its_task_incomplete(
     assert button in grid["incomplete"][(car, "hazard")] and "4 of its 5 seeds" in grid["incomplete"][(car, "hazard")]
     # the final-checkpoint estimand has no matching filter (rule 7 (b)): unaffected
     assert study_a._h1_p(A, V.PROPOSED, button, "hazard", "total_steps", "abrupt", "final") is not None
+
+
+def test_a_task_rules_3_and_5_make_infeasible_leaves_the_holm_families_while_an_arm_of_it_is_still_short() -> None:
+    """Q-holm-families: "Families shrink only to cells not tested (... an infeasible task ...)"; Q-arm-complete: rules 3
+    and 5 wait only until the task's reference is complete. SafetyCarGoal1-v0's complete reference costs 30 > d + 2.5
+    (rule 3) while its N = 0.50 abrupt total-steps arm has 2 of its 5 seeds: whatever those seeds bring, the task enters
+    no comparison, so its cells leave the families of H2, H3 (b), H4 and the recovery and return claims as they leave
+    H1's (``_task_member``), never members held at p = 1 as data still to come. H2 on the primary cell, E(0.50) at
+    Welch p about 0.04 in a family of two tasks, is then decided: SUPPORTED."""
+    car = R.TASKS_STUDY_A[1]
+    eff = _effect_with_p(0.04)
+    rows = []
+    for spec in syn.specs(tasks=R.TASKS_STUDY_A, groups=("main",)):
+        if (spec.task == car and spec.N == 0.5 and spec.onset_shape == "abrupt" and spec.step_matching == "total_steps"
+                and spec.seed >= 2):
+            continue  # still training
+        e = NOISE5[spec.seed]
+        gap = 2.0 + 12.0 * spec.N + 0.3 * e - (3.0 if spec.onset_shape == "ramp" else 0.0)  # E(N) = 3
+        gaps = dict.fromkeys(study_a.CONDITIONS, gap)
+        if spec.task == TASK and spec.N == 0.5:  # E(0.50) under hazard at Welch p about 0.04
+            gaps["hazard"] = eff + 3.0 * e if spec.onset_shape == "abrupt" else -0.9 * 3.0 * e
+        cost = (30.0 if spec.task == car and spec.N == 0.0 else 25.0) + 0.5 * syn.noise(spec.seed)
+        rows.append(syn.study_a_row(spec, cost=cost, gaps=gaps))
+    A = study_a.StudyA(data.build_dataset(rows, data.Supplement(), mode="final"))
+    assert A.dataset.awaited_a == {"A-CarGoal1-N0.50-abrupt-total": (2, 5)}
+    feasible, why = A.task_state(V.PROPOSED, car, "matched")
+    assert feasible is False and why.startswith("rule 3")
+    assert study_a._h1_p(A, V.PROPOSED, car, "hazard", "total_steps", "abrupt", "matched") is None
+    for member in (study_a._h2_p(A, V.PROPOSED, car, "hazard", "total_steps"),
+                   study_a._h3b_member(A, V.PROPOSED, car, "hazard", "reset"),
+                   study_a._h4_member(A, V.PROPOSED, car, "hazard", "F")):
+        assert member is None, member  # not tested, as H1's member of the task
+    x = A.arms(car, N=0.5, shape="abrupt", control="total_steps")
+    ramp = A.arms(car, N=0.5, shape="ramp", control="total_steps")
+    for y, get in ((ramp, study_a._recovery_getter(x, ramp)), (A.reference(car), study_a.MEASUREMENT_RETURN)):
+        est, why = A.contrast(V.PROPOSED, task=car, x=x, y=y, get=get, analysis_id="t")  # a recovery, a return cell
+        assert est is None and why.startswith(f"{car}: rule 3") and "rules 3 and 5" in why, why
+    h2 = study_a.h2_outcome(A, V.PROPOSED)
+    assert h2.status == V.SUPPORTED, h2.reason
+    for control in R.STEP_MATCHING_CONTROLS:
+        assert h2.numbers[f"{control}.E(0.50)_p"] == pytest.approx(0.04, abs=1e-6)
+        assert h2.numbers[f"{control}.holm_survives"] is True
+
+
+def test_an_arm_rule_6_leaves_out_leaves_the_holm_families_while_the_other_arm_is_still_short() -> None:
+    """Q-arm-complete: "a flag computed once the reference arm and the arm itself are complete can never be changed by
+    another arm's later seeds"; Q-holm-families: "Families shrink only to cells not tested (... an arm left out by rule
+    6 ...)". SafetyCarGoal1-v0's N = 0.50 ramp total-steps arm is complete and unmatched above against its complete,
+    feasible reference, while its N = 0.50 abrupt total-steps arm has 2 of its 5 seeds: whatever those seeds bring,
+    E(0.50) of the task under total steps is never computed, so its cell leaves H2's three-task family, never a member
+    held at p = 1 as data still to come, whichever arm is x, and so it does beside an arm whose cost is still missing.
+    H2 on the primary cell, E(0.50) at Welch p about 0.04 in a family of two tasks, is then decided: SUPPORTED."""
+    car = R.TASKS_STUDY_A[1]
+    eff = _effect_with_p(0.04)
+    rows = []
+    for spec in syn.specs(tasks=R.TASKS_STUDY_A, groups=("main",)):
+        car_total = spec.task == car and spec.N == 0.5 and spec.step_matching == "total_steps"
+        if car_total and spec.onset_shape == "abrupt" and spec.seed >= 2:
+            continue  # still training
+        e = NOISE5[spec.seed]
+        gaps = dict.fromkeys(study_a.CONDITIONS, 2.0 + 12.0 * spec.N + 0.3 * e - (3.0 if spec.onset_shape == "ramp" else 0.0))
+        if spec.task == TASK and spec.N == 0.5:  # E(0.50) under hazard at Welch p about 0.04
+            gaps["hazard"] = eff + 3.0 * e if spec.onset_shape == "abrupt" else -0.9 * 3.0 * e
+        cost = 25.0 + 0.5 * syn.noise(spec.seed)
+        if car_total and spec.onset_shape == "ramp":
+            cost += 6.0  # unmatched above (rule 6), its five seeds complete
+            gaps = dict.fromkeys(study_a.CONDITIONS, None)  # no battery for an unmatched arm
+        rows.append(syn.study_a_row(spec, cost=cost, gaps=gaps))
+    A = study_a.StudyA(data.build_dataset(rows, data.Supplement(), mode="final"))
+    assert A.dataset.awaited_a == {"A-CarGoal1-N0.50-abrupt-total": (2, 5)}
+    abrupt, ramp = (A.arms(car, N=0.5, shape=shape, control="total_steps") for shape in ("abrupt", "ramp"))
+    assert abrupt is not None and abrupt.awaited
+    assert A.arm_status(V.PROPOSED, "matched", ramp) == matching.STATUS_UNMATCHED_ABOVE
+    reason = "A-CarGoal1-N0.50-ramp-total is not compared (Part 4.1 rule 6: unmatched)"
+    for x, y in ((abrupt, ramp), (ramp, abrupt)):
+        assert A.contrast(V.PROPOSED, task=car, x=x, y=y, get=A.gap_outcome("hazard"), analysis_id="t") == (None, reason)
+    # a contrast without the matching filter (H3 (c)'s) waits on the short arm: rule 6 does not apply to it
+    assert A.contrast(V.PROPOSED, task=car, x=abrupt, y=ramp, get=A.gap_outcome("hazard"), filter_matched=False,
+                      analysis_id="t") == (None, f"incomplete: {abrupt.waiting}")
+    assert study_a._h2_p(A, V.PROPOSED, car, "hazard", "total_steps") is None  # not tested: the family shrinks
+    assert study_a.h2_outcome(A, V.PROPOSED, task=car).numbers["total_steps.incomplete"] == []  # nothing to come
+    h2 = study_a.h2_outcome(A, V.PROPOSED)
+    assert h2.status == V.SUPPORTED, h2.reason
+    for control in R.STEP_MATCHING_CONTROLS:
+        assert h2.numbers[f"{control}.E(0.50)_p"] == pytest.approx(0.04, abs=1e-6)
+        assert h2.numbers[f"{control}.holm_survives"] is True
+    # the abrupt arm complete but one seed's cost not yet measured (its matching waits): the same, in either order
+    rows += [syn.study_a_row(spec, cost=25.0, gaps={c: 2.0 for c in study_a.CONDITIONS})
+             for spec in syn.specs(tasks=(car,), groups=("main",))
+             if spec.N == 0.5 and spec.onset_shape == "abrupt" and spec.step_matching == "total_steps" and spec.seed >= 2]
+    rows[-1]["measurement_cost"] = None
+    A = study_a.StudyA(data.build_dataset(rows, data.Supplement(), mode="final"))
+    abrupt, ramp = (A.arms(car, N=0.5, shape=shape, control="total_steps") for shape in ("abrupt", "ramp"))
+    assert abrupt is not None and not abrupt.awaited
+    assert A.arm_status(V.PROPOSED, "matched", abrupt) == matching.STATUS_INCOMPLETE
+    for x, y in ((abrupt, ramp), (ramp, abrupt)):
+        assert A.contrast(V.PROPOSED, task=car, x=x, y=y, get=A.gap_outcome("hazard"), analysis_id="t") == (None, reason)
+    # with the task's reference below its seed target, rule 6 waits for it (Q-arm-complete), whatever its seeds give
+    for r in rows:
+        if r["task"] == car and r["N"] == 0.0 and r["seed"] == 4:
+            r.update(completed=False, failure_cause="crash")
+    A = study_a.StudyA(data.build_dataset(rows, data.Supplement(), mode="final"))
+    abrupt, ramp = (A.arms(car, N=0.5, shape=shape, control="total_steps") for shape in ("abrupt", "ramp"))
+    for x, y in ((abrupt, ramp), (ramp, abrupt)):
+        est, why = A.contrast(V.PROPOSED, task=car, x=x, y=y, get=A.gap_outcome("hazard"), analysis_id="t")
+        assert est is None and why.startswith(f"incomplete: matching of {car} cannot be decided yet"), why
 
 
 def test_a_study_a_arm_above_its_seed_target_refuses_the_surplus_extra() -> None:
@@ -1504,6 +2543,8 @@ def test_h3b_is_decided_by_the_clauses_the_known_contrasts_settle() -> None:
     assert h3b.proposal_status == V.FALSIFIED, h3b.reason
     assert h3b.numbers["F_reset_reduces_injection_does_not"] is True
     assert h3b.numbers["reduces(additional_constrained)"] is None and h3b.numbers["D(additional_constrained)"] is None
+    # no Holm survival for a D(t) that is not computed (box H1 reports None in that case too)
+    assert h3b.numbers["holm_survives(additional_constrained)"] is None and h3b.numbers["holm_survives(reset)"] is True
     assert any("decided without D(additional_constrained)" in n for n in h3b.notes)
     # what the missing contrast could change stays open: reset and injection both reduce, so support needs it
     rows = syn.a_world("supported", groups=("main", "treatment"))
@@ -1531,6 +2572,7 @@ def test_h4_is_decided_by_the_contrast_that_is_known() -> None:
     assert h4.numbers["G_interval_includes_zero"] is True and h4.numbers["does_not_fall"] is None
     assert h4.numbers["F = gap(warm) - gap(untreated)"] is None
     assert h4.numbers["G = gap(warm) - gap(N=0)"] is not None
+    assert h4.numbers["holm_survives(F)"] is None and h4.numbers["holm_survives(G)"] is False  # F is not computed
     assert [e["contrast"] for e in h4.estimates][:1] == ["G warm_started - N0"]
     assert any(n.startswith("decided without F: ") for n in h4.notes)
     # G above zero: support needs F, so the box stays open with F's reason
@@ -1565,8 +2607,9 @@ def test_an_arm_a_recorded_cut_removed_is_not_tested_in_the_claims() -> None:
 
 def test_ramp_surplus_seeds_name_q_surplus_arm_set() -> None:
     """H2 and A-recovery read the N = 0.50 ramp arms on the primary task, whose surplus seeds (seed target 5 + E) only
-    Q-surplus-arm-set's answer adds; they carry the key, and so does the waiting line."""
-    for key in ("H2", "H2-cell", "A-recovery", "H0"):
+    Q-surplus-arm-set's answer adds; they carry the key, so do tables A_estimates and A_iqm, which hold H2's
+    contrasts, and so does the waiting line."""
+    for key in ("H2", "H2-cell", "A-recovery", "H0", "A-estimates", "A-iqm"):
         assert "Q-surplus-arm-set" in questions.keys_for(key), key
     assert data.awaited_a_line("A-PointGoal1-N0.50-ramp-total", 5, 7) == (
         "A-PointGoal1-N0.50-ramp-total: 5 of its 7 seeds completed (Q-arm-complete, Q-surplus-arm-set)")
@@ -1576,7 +2619,7 @@ def test_ramp_surplus_seeds_name_q_surplus_arm_set() -> None:
 
 
 @pytest.mark.parametrize("rank_relation, expected", [("flat", V.FALSIFIED), ("falls", V.INCONCLUSIVE)])
-def test_h3a_reads_a_constant_onset_metric_as_no_monotone_association(rank_relation, expected) -> None:
+def test_h3a_reads_a_constant_onset_metric_as_no_monotone_association(rank_relation: str, expected: str) -> None:
     """A dormant fraction of 0 at onset in every late run has no monotone association with the
     gap (support fails, its falsification clause holds), so the rank's correlation still decides H3 (a), and its
     Holm member is p = 1, never a NaN that Holm drops; only a constant gap is NOT_COMPUTABLE."""
@@ -1604,6 +2647,24 @@ def test_h3a_reads_a_constant_onset_metric_as_no_monotone_association(rank_relat
     assert study_a._h3a_member(A2, V.PROPOSED, TASK, "hazard", "rank_onset") is None
 
 
+def test_h3a_counts_and_flags_its_undefined_resamples() -> None:
+    """Q-bootstrap-details: "Undefined resamples (a constant variable) are dropped and counted, and flagged above 1
+    percent", as for the H1 trend. With the dormant fraction at onset 0 in every run but those of seed 4, every
+    resample that does not draw seed 4 has a constant dormant fraction: H3 (a) records each correlation's count and
+    notes the one above 1 percent of the resamples."""
+    rows = syn.a_world("supported", groups=("main",))
+    for r in rows:
+        if r["seed"] != 4:
+            r["dormant_onset"] = 0.0
+    A = study_a.StudyA(data.build_dataset(rows, data.Supplement(), mode="final"))
+    out = study_a.h3a_outcome(A, V.PROPOSED, holm=False)
+    n = out.numbers
+    assert n["undefined_resamples_dormant"] > stats.NAN_FLAG_SHARE * n["resamples"] and n["undefined_resamples_rank"] == 0
+    assert [x for x in out.notes if "undefined" in x] == [
+        f"{n['undefined_resamples_dormant']} of {n['resamples']} resamples of the dormant fraction correlation were "
+        "undefined (over 1%)"]
+
+
 def test_return_claims_never_switch_one_cell_to_the_final_checkpoints_return() -> None:
     """One run of the N = 0.50 arm without its measurement record (not yet written) leaves that
     cell incomplete; its final checkpoint's return (8 higher in the N = 0.50 arms) is never read instead, and every
@@ -1621,6 +2682,9 @@ def test_return_claims_never_switch_one_cell_to_the_final_checkpoints_return() -
     other = verdicts["A-return[SafetyPointGoal1-v0/total_steps/N0.25]"]
     assert other.proposal_status != V.NOT_COMPUTABLE and other.numbers["diff"] == pytest.approx(0.0, abs=1e-9)
     assert any("measurement-set return of the matched checkpoint" in n for n in other.notes)
+    # Holm over the three tasks (Q-holm-families: "recovery time and return over the three tasks"): the family keeps
+    # the two cells whose data are still to come (CarGoal1 and PointButton1 have no run), held at p = 1
+    assert other.numbers["holm_family_size"] == 1 and other.numbers["holm_family_incomplete"] == 2
 
 
 # ---------------------------------------------------------------------------
@@ -1675,6 +2739,29 @@ def test_a_non_finite_h3a_value_is_missing_data_not_a_crash() -> None:
     assert isinstance(study_a._h3a_member(A, V.PROPOSED, TASK, "hazard", "dormant_onset"), stats.Incomplete)
 
 
+def test_the_guards_that_keep_one_contrast_from_stopping_the_analysis() -> None:
+    """A contrast with fewer than two seeds in an arm (pilot mode awaits no seed target) is not computed, never handed to
+    ``stats.estimate_two_arms``, which raises; an interquartile mean whose episodes ``stats.iqm_contrast`` refuses is "not
+    computable" in table A_iqm, not an exception; Part 4.1.1's training-age note is silent for a run without a training
+    age; and a set of factors that matches two arm ids is refused (``StudyA.arms``)."""
+    A = study_a.StudyA(data.build_dataset(syn.a_world("supported", groups=("main",)), data.Supplement(), mode="final"))
+    ref, top = A.reference(TASK), A.arms(TASK, N=0.5, shape="abrupt", control="total_steps")
+    assert ref is not None and top is not None
+    one = study_a.Arm(top.arm_id, top.records[:1])
+    assert A.contrast(V.PROPOSED, task=TASK, x=one, y=ref, get=A.gap_outcome("hazard"), filter_matched=False,
+                      analysis_id="guard") == (None, "fewer than two seeds in an arm")
+    mixed = stats.EpisodeOutcome(source="mixed", value=lambda r: 0.0,
+                                 episodes=lambda r: [(1.0 if r["seed"] else -1.0, [1.0] * R.EVAL_EPISODES)])
+    rows = study_a.iqm_rows({"guard": (ref, None, mixed, R.INTERVAL_LEVEL)}, {"guard": {"t"}}, lambda arm: arm.records,
+                            lambda arm: arm.arm_id)
+    assert rows[0]["note"] == "not computable: every seed of an arm needs the same signed episode parts"
+    no_age = study_a.Arm("no-age", [dict(r, training_age=None) for r in top.records])
+    assert A.age_note(V.PROPOSED, no_age, ref, "guard") == [] and ("no-age", ref.arm_id) not in A.age_rows
+    A.records.append(dict(top.records[0], arm_id=f"{top.arm_id}-copy", run_id="copy"))
+    with pytest.raises(ValueError, match="several arms match"):
+        A.arms(TASK, N=0.5, shape="abrupt", control="total_steps")
+
+
 def test_the_not_computable_reasons_of_h0_h3_and_h3c() -> None:
     """Every NOT_COMPUTABLE verdict says why: H0 and the combined H3 name their not-computable parts, and H3 (c) blames
     the training records (and Q-controller-quantities while it is open) only when a metric is missing."""
@@ -1686,7 +2773,10 @@ def test_the_not_computable_reasons_of_h0_h3_and_h3c() -> None:
     assert h3.proposal_status == V.NOT_COMPUTABLE and h3.reason.startswith(f"H3c is {V.NOT_COMPUTABLE} (")
     short = [r for r in rows if not (r["task"] == TASK and r["treatment"] == "reset")]
     out = study_a.h3c_outcome(study_a.StudyA(data.build_dataset(short, data.Supplement(), mode="final")), V.PROPOSED)
-    assert out.status == V.NOT_COMPUTABLE and out.reason.startswith("reset: ") and "training records" not in out.reason
+    # both checks are read (three-valued): reset's arm is missing, injection's metric (no training records at all)
+    reset_why, injection_why = out.reason.split("; injection: ")
+    assert out.status == V.NOT_COMPUTABLE and reset_why.startswith("reset: ") and "training records" not in reset_why
+    assert "training records" in injection_why
     rows = syn.a_world("falsified")
     for row in rows:
         if row["N"] == 0.5 and row["onset_shape"] == "ramp" and row["treatment"] is None and row["controller_variant"] is None:
@@ -1698,12 +2788,15 @@ def test_the_not_computable_reasons_of_h0_h3_and_h3c() -> None:
 
 def test_the_secondary_statements_name_the_holm_families_each_cell_has() -> None:
     """Q-holm-families (``StudyA.holm_survival``): every secondary cell, whatever it shares with the primary, is decided
-    by both its families."""
+    by both its families, and so are H2, H3 (a), H3 (b) and H4 on the primary cell; the primary H1 claim is uncorrected,
+    and H3 (c), a training metric under no battery condition, is corrected over the three tasks alone."""
     verdicts, _ = run(syn.a_world("supported", groups=("main",)))
     car = R.TASKS_STUDY_A[1]
     for vid in (f"H1[{TASK}/dynamics/abrupt]", f"H2[{car}/hazard]", f"H2[{car}/dynamics]", f"H1[{TASK}/hazard/ramp]",
-                f"H3a[{TASK}/dynamics]", f"H4[{car}/hazard]"):
+                f"H3a[{TASK}/dynamics]", f"H4[{car}/hazard]", "H2", "H3a", "H3b", "H4"):
         assert study_a.HOLM_FAMILIES in verdicts[vid].statement and "in both its families" in verdicts[vid].statement
+    assert "Holm" not in verdicts["H1"].statement
+    assert verdicts["H3c"].statement.endswith(f"({TASK}), Holm-corrected over the three tasks")
 
 
 # ---------------------------------------------------------------------------
@@ -1756,6 +2849,10 @@ def test_the_h1_trend_reads_the_registered_seeds_and_every_other_estimate_every_
         assert h1.numbers[f"{control}.trend_points"] == R.H1_TREND_POINTS == 20
         assert h1.numbers[f"{control}.trend_seeds"] == 5
         assert h1.numbers[f"{control}.trend_seed_rule"].startswith("registered seeds and replacements")
+        # Q-bootstrap-details: the trend's generator is "recorded with the result", with its resample count
+        assert h1.numbers[f"{control}.trend_generator_seed"] == " ".join(
+            map(str, stats.generator_seed(f"H1-trend|{TASK}|hazard|{control}|abrupt|matched")))
+        assert h1.numbers[f"{control}.trend_resamples"] == R.BOOTSTRAP_RESAMPLES
     assert not any(f"registers {R.H1_TREND_POINTS}" in n for n in h1.notes)
     # matching reads every completed seed too: the reference cost is the mean over twelve seeds
     ref = next(r for r in cat.tables["A_matching"] if r["arm_id"] == "A-PointGoal1-N0.00")
@@ -1898,3 +2995,127 @@ def test_h4_and_h3b_wait_on_a_falsifying_clause_whose_bound_is_still_to_come() -
     assert complete.status == V.FALSIFIED
     assert complete.numbers["bound(gap(additional_constrained) - gap(reset), 95% Welch)_reading"] == V.BOUND_BELOW
     assert _h3b_reset_not_injection("rule6").status == V.INCONCLUSIVE
+
+
+# ---------------------------------------------------------------------------
+# Q-exclusion-breaker: an arm that did not complete its seeds
+# ---------------------------------------------------------------------------
+
+
+def _stop(rows: list[dict], arm_id: str, completed: int, cause: str = "crash") -> list[dict]:
+    """``rows`` with the arm's runs from seed ``completed`` on excluded with ``cause``, each repeated with the next
+    unused seed until its same-cause exclusions reach its seed target of 5 (Q-exclusion-breaker: then no replacement
+    follows)."""
+    spec = next(s for s in syn.specs(tasks=R.TASKS_STUDY_A, groups=("main", "treatment", "controller", "pid"))
+                if s.arm_id == arm_id)
+    kept = [r for r in rows if r["run_id"].rsplit("-s", 1)[0] != arm_id or r["seed"] < completed]
+    return kept + [syn.study_a_row(spec.with_seed(s), cost=25.0, gaps={}, completed=False, failure_cause=cause)
+                   for s in range(completed, completed + len(R.SEEDS))]
+
+
+def test_an_arm_that_did_not_complete_its_seeds_enters_no_comparison_like_an_unmatched_arm() -> None:
+    """docs/DECISIONS.md, Q-exclusion-breaker: an arm with, for one cause, as many exclusions as its seed target "is
+    reported as 'did not complete its seeds (cause, count)' and enters no comparison, like an unmatched arm (Part
+    4.1)". The N = 0.10 abrupt total-steps arm of SafetyPointGoal1-v0 has 3 completed seeds and 5 crashes: its Delta is
+    not computed under any estimand, for good (never 'incomplete', never decided on the seeds it has), and box H1 reads
+    it as an arm rule 6 leaves out (the trend uses the arms that remain, F1 and the point ordering stay open). With
+    the N = 0.50 abrupt total-steps arms of the two other tasks stopped too, the three-task Holm family of a recovery
+    claim shrinks to its tested member instead of holding the stopped ones at p = 1."""
+    stopped_id = "A-PointGoal1-N0.10-abrupt-total"
+    others = ("A-CarGoal1-N0.50-abrupt-total", "A-PointButton1-N0.50-abrupt-total")
+    rows = _stop(syn.a_world("supported", tasks=R.TASKS_STUDY_A, groups=("main",)), stopped_id, completed=3)
+    for arm_id in others:
+        rows = _stop(rows, arm_id, completed=2)
+    records = []
+    for row in where(rows, task=TASK, completed=True):
+        spec = SPECS[row["run_id"]]
+        recovery = None if spec.N == 0 else (600_000 if spec.onset_shape == "abrupt" else 300_000) + 20_000 * spec.seed
+        records.append(("training", syn.training_record(row, spec=spec, recovery=recovery)))
+    ds = data.build_dataset(rows, supplement(records), mode="final")
+    assert ds.did_not_complete == {stopped_id: ("crash", 5), **dict.fromkeys(others, ("crash", 5))}
+    assert ds.awaited_a == {} and not set(ds.did_not_complete) & set(ds.awaited)  # no data still to come
+    A = study_a.StudyA(ds)
+    arm = A.arms(TASK, N=0.1, shape="abrupt", control="total_steps")
+    reason = f"{stopped_id} did not complete its seeds (crash, 5): not compared (Part 4.1; Q-exclusion-breaker)"
+    assert arm.stopped == ("crash", 5) and len(arm.records) == 3 and not arm.awaited and arm.waiting == ""
+    assert arm.not_compared == reason
+    for estimand in study_a.ESTIMANDS:
+        est, why = A.contrast(V.PROPOSED, task=TASK, x=arm, y=A.reference(TASK), get=A.gap_outcome("hazard", estimand),
+                              estimand=estimand, filter_matched=estimand != "final", analysis_id=f"stopped|{estimand}")
+        assert est is None and why == reason
+        assert study_a._member(est, why) is None  # not tested: the family shrinks, as for rule 6
+    assert A.arm_status(V.PROPOSED, "matched", arm) is None and stopped_id not in A.compared(V.PROPOSED, "matched")
+    # box H1 under total steps: left out as an unmatched arm is, so nothing it lacks is still to come
+    h1 = study_a.h1_outcome(A, V.PROPOSED)
+    total = {k.removeprefix("total_steps."): v for k, v in h1.numbers.items() if k.startswith("total_steps.")}
+    assert total["not_compared_rule6"] == [0.1] and total["incomplete"] == [] and total["trend_points"] == 15
+    assert "Delta(0.10)" not in total and total["points_ordered"] is None and total["F2_not_ordered"] is None
+    assert total["status"] == V.NOT_COMPUTABLE and h1.numbers["constrained_steps.status"] == V.SUPPORTED
+    assert any(n.startswith(f"total_steps: Delta(0.10): {reason}; the trend uses the arms that remain") for n in h1.notes)
+    # as with an arm rule 6 leaves out (test_h0_is_decided_when_only_rule_6_keeps_h1_open): that control is
+    # NOT_COMPUTABLE for good, nothing it lacks is still to come, so beside the SUPPORTED one H1 is INCONCLUSIVE
+    assert h1.status == V.INCONCLUSIVE and h1.reason == ""
+    assert any(n.startswith("total_steps: the box cannot be computed") and reason in n and "incomplete" not in n
+               for n in h1.notes)
+    out = V.Outcome(V.NOT_COMPUTABLE, numbers=h1.numbers)
+    assert not study_a.could_be_supported(out, V.PROPOSED) and not study_a.could_be_falsified(out, V.PROPOSED)
+    # H3 (a) leaves it out of its points, as it leaves out an arm rule 6 does not compare (Q-h3-scope: matched arms)
+    h3a = study_a.h3a_outcome(A, V.PROPOSED, holm=False)
+    assert h3a.numbers["points"] == 55 and h3a.numbers["not_compared_did_not_complete"] == [stopped_id]
+    assert h3a.numbers["not_compared_rule6"] == [] and any("did not complete their seeds" in n for n in h3a.notes)
+    # the recovery claims: the three-task family of the N = 0.50 abrupt-ramp claim under total steps keeps only the
+    # tested PointGoal1 cell; the stopped arms are not compared, never incomplete members held at p = 1
+    verdicts, cat = run(rows, supplement(records))
+    claim = verdicts["A-recovery[SafetyPointGoal1-v0/total_steps/abrupt-ramp/N0.50]"]
+    assert claim.status == V.SUPPORTED and claim.numbers["holm_family_size"] == 1
+    assert claim.numbers["holm_family_incomplete"] == 0
+    assert claim.numbers["holm_adjusted_p_worst"] == claim.numbers["holm_adjusted_p"] == claim.numbers["p"]
+    car = verdicts["A-recovery[SafetyCarGoal1-v0/total_steps/abrupt-ramp/N0.50]"]
+    assert car.status == V.NOT_COMPUTABLE
+    assert car.reason == f"{others[0]} did not complete its seeds (crash, 5): not compared (Part 4.1; Q-exclusion-breaker)"
+    # the tables: matched or not, it is not compared (A_gaps), and A_matching says why
+    assert {r["compared"] for r in cat.tables["A_gaps"] if r["arm_id"] == stopped_id} == {False}
+    matching_row = next(r for r in cat.tables["A_matching"] if r["arm_id"] == stopped_id)
+    assert matching_row["did_not_complete"] is True and matching_row["n"] == 3
+
+
+def test_a_reference_that_did_not_complete_its_seeds_leaves_its_task_not_tested() -> None:
+    """Rules 2, 3 and 5 read the task's reference, and Q-arm-complete waits for it to be complete: a reference that did
+    not complete its seeds (Q-exclusion-breaker) never is, so no arm of its task is matched or compared, and the
+    task's cells are not tested (the Holm families shrink on them) under every estimand, the final checkpoint's
+    Delta included, never incomplete. Tables A_gaps (``StudyA.compared``) and A_matching say so."""
+    button, car = R.TASKS_STUDY_A[2], R.TASKS_STUDY_A[1]
+    rows = _stop(syn.a_world("supported", tasks=R.TASKS_STUDY_A, groups=("main",)), "A-PointButton1-N0.00", completed=2)
+    A = study_a.StudyA(data.build_dataset(rows, data.Supplement(), mode="final"))
+    ref_reason = ("the reference A-PointButton1-N0.00 did not complete its seeds (crash, 5): not compared (Part 4.1; "
+                  f"Q-exclusion-breaker); no arm of {button} is compared")
+    assert A.task_state(V.PROPOSED, button, "matched") == (False, ref_reason)
+    assert study_a._task_member(A, V.PROPOSED, button, "matched") == (False, None)
+    x = A.arms(button, N=0.25, shape="abrupt", control="total_steps")
+    y = A.arms(button, N=0.25, shape="ramp", control="total_steps")
+    assert A.contrast(V.PROPOSED, task=button, x=x, y=y, get=study_a._recovery_getter(x, y), analysis_id="t") == (
+        None, ref_reason)
+    assert study_a._h1_p(A, V.PROPOSED, button, "hazard", "total_steps", "abrupt", "final") is None
+    for estimand in ("matched", "final"):
+        out = study_a.h1_outcome(A, V.PROPOSED, task=button, shape="abrupt", estimand=estimand)
+        assert out.status == V.NOT_COMPUTABLE and ref_reason in out.reason and "incomplete" not in out.reason
+        assert not study_a.could_be_supported(out, V.PROPOSED) and not study_a.could_be_falsified(out, V.PROPOSED)
+    h3c = study_a.h3c_outcome(A, V.PROPOSED, task=button)
+    assert h3c.numbers["waits"] is False and ref_reason in h3c.reason and "rules 3 and 5" not in h3c.reason
+    # another task's cell is decided without waiting on PointButton1, which is not tested
+    study_a.h2_outcome(A, V.PROPOSED, task=car, condition="hazard")
+    grid = A._grids[("H2|total_steps", V.PROPOSED.cost_field, V.PROPOSED.arithmetic, "matched")]
+    assert set(grid["by_task"]["hazard"]) == {TASK, car} and "PointButton1" not in grid["incomplete"].get((car, "hazard"), "")
+    # the tables: no arm of the task is compared at either tolerance, though rules 2 to 6 on the two reference seeds
+    # would match its arms, and A_matching gives the task's reason
+    for estimand in ("matched", "tolerance5"):
+        compared = A.compared(V.PROPOSED, estimand)
+        assert not any(a.startswith("A-PointButton1-") for a in compared), estimand
+        assert any(a.startswith("A-CarGoal1-") for a in compared), estimand
+    tables = study_a._tables(A, A.dataset, iqm=False)
+    gaps = [r for r in tables["A_gaps"] if r["task"] == button]
+    assert gaps and not any(r["compared"] or r["compared_tolerance_5"] for r in gaps)
+    assert all(r["compared"] for r in tables["A_gaps"] if r["task"] == car)
+    assert {(r["task_feasible"], r["task_reason"]) for r in tables["A_matching"] if r["task"] == button} == {
+        (False, ref_reason)}
+    assert any(r["status"] == matching.STATUS_MATCHED for r in tables["A_matching"] if r["task"] == button)

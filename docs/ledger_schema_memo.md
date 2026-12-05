@@ -4,8 +4,8 @@
 |---|---|
 | To | The group |
 | From | Role 4, Analysis and results owner (Muhammad Abdullah) |
-| Date | 2026-09-26 (freeze of version 1); corrected 2026-10-01 and 2026-10-02 (see "Changes since the freeze") |
-| Corrections | The "Changes since the freeze" section and the matching edits to this memo were made by the pilot owner (Role 1), not by Role 4: LS-1 to LS-32 on 2026-10-01, decided on 2026-10-02 (X-ledger-schema-amendment, `docs/DECISIONS.md`), and LS-33 to LS-36 on 2026-10-02, which follow that day's decisions; they are to be ratified with the other decisions and approved by Role 4's pull request before the first pilot ledger row is written |
+| Date | 2026-09-26 (freeze of version 1); corrected 2026-10-01, 2026-10-02 and 2026-11-17 (see "Changes since the freeze") |
+| Corrections | The "Changes since the freeze" section and the matching edits to this memo were made by the pilot owner (Role 1), not by Role 4: LS-1 to LS-32 on 2026-10-01, decided on 2026-10-02 (X-ledger-schema-amendment, `docs/DECISIONS.md`), LS-33 to LS-36 on 2026-10-02, which follow that day's decisions, and LS-37 to LS-39 on 2026-11-17, after a review of the committed schema; they are to be ratified with the other decisions and approved by Role 4's pull request before the first pilot ledger row is written |
 | Re | Frozen decisions for the results ledger schema, version 1 |
 
 Six design decisions, a list of divergences from Table B.1, and six
@@ -126,10 +126,14 @@ pilot owner is the sole writer, and every caller wraps its writes in
 
 **D. Checkpoint cadence.**
 Checkpoints are saved every 200,000 steps, at onset, and at the end of
-training. Onset at N = 0.25 lands on step 2,500,000 (total-steps matched)
-or 3,340,000 (constrained-steps matched, Q-rounding), neither a multiple of
-200,000. The schema stores any non-negative integer step; the steps of a
-row must be strictly increasing.
+training; a Study A run with a late onset also saves onset + 200,000 steps
+(Q-manipulation-point), and a run whose total is off the 200,000-step grid
+saves its selection window, total − k × 200,000 for k = 1 to 9
+(Q-selection-window; `pilot.contracts.extra_checkpoint_steps`). Onset at
+N = 0.25 lands on step 2,500,000 (total-steps matched) or 3,340,000
+(constrained-steps matched, Q-rounding), neither a multiple of 200,000.
+The schema stores any non-negative integer step; the steps of a row must be
+strictly increasing.
 
 **E. Parquet map shape normalisation.**
 PyArrow's `to_pylist` returns map columns as either a dict or a list of
@@ -138,29 +142,32 @@ PyArrow's `to_pylist` returns map columns as either a dict or a list of
 on every construction (not only on read), and applies float-key coercion
 only to the float-keyed fields, using `ValidationInfo.field_name` to tell
 them apart. This covers `sr_zero`, `sr_fewshot`, `adapt_steps` and
-`per_level_multipliers`. A list whose elements are not tuples or lists of
-length 2 (a dict of two entries is not a pair), an unhashable key, a key
-repeated in a list of pairs, two keys that are equal after coercion (`"10"`
-and `"10.0"`), a boolean key, a bytes key, and a string key holding `_` or
-surrounding whitespace (`float` would read `"1_5"` as 15.0) are validation
-errors.
+`per_level_multipliers`. Any other mapping (a `MappingProxyType`, a
+`UserDict`), which Pydantic would accept as it is, is first read as the
+list of its items, so that it meets the same checks (LS-37). A list whose
+elements are not tuples or lists of length 2 (a dict of two entries is not
+a pair), an unhashable key, a key repeated in a list of pairs, two keys
+that are equal after coercion (`"10"` and `"10.0"`), a boolean key, a bytes
+key, and a string key holding `_` or surrounding whitespace (`float` would
+read `"1_5"` as 15.0) are validation errors.
 
 **F. Path portability.**
 Checkpoint paths stored in the ledger are POSIX strings, not host-native
 paths. `relative_checkpoint_path` and `absolute_checkpoint_path` use
 `PurePosixPath`, which is operating-system-independent. A stored path may
 not be empty or whitespace only, have surrounding whitespace, contain a NUL
-character, a backslash or a `..` component, name no file (`.`, `/`), or
-differ from its normal form (`a//b.pt`, `./a.pt`, `a/b/`), so that one file
-has one spelling. Both helpers refuse a `..`
-component and an empty path, `.` or `/`, and `relative_checkpoint_path`
+character, a backslash or a `..` component, name no file (`.`, `/`),
+differ from its normal form (`a//b.pt`, `./a.pt`, `a/b/`), or start with
+two slashes (`//a.pt`, which `PurePosixPath` keeps as it is), so that one
+file has one spelling. Both helpers refuse a `..` component, two leading
+slashes and an empty path, `.` or `/`, and `relative_checkpoint_path`
 also refuses `CHECKPOINT_ROOT` itself; a path outside the root is returned
 in normalised POSIX form. Local filesystem operations on the ledger file
 itself use `Path`.
 
 ## Testing
 
-`tests/test_ledger_schema.py` has 126 test functions (312 test cases with
+`tests/test_ledger_schema.py` has 134 test functions (340 test cases with
 the parametrised ones). They cover:
 
 - round trips with whole-row equality (Study A, Study B, a failed run) and
@@ -184,11 +191,16 @@ the parametrised ones). They cover:
   levels are its arm's, none for Continuous; per-level multiplier keys and
   the Continuous arm's bin edges, 10 to 35);
 - the maps (unseen budgets, `adapt_steps` keys and values (a horizon or the
-  largest horizon + 1, following from `sr_fewshot`), rates bounded to
-  [0, 1], `sr_fewshot` horizon, format, budget and canonical spelling,
+  largest horizon + 1, following from `sr_fewshot` where it holds the
+  budget's horizons, and not checked against it at another budget), rates
+  bounded to [0, 1], `sr_fewshot` horizon, format, budget and canonical
+  spelling, a budget or horizon in its key that is not a number, each
+  budget's horizons those of one continuation (the three, or cut 3's one),
   string keys, list-of-tuples, malformed lists (a list holding a dict
-  included), unhashable, colliding and repeated keys, boolean and bytes
-  keys, keys spelled with `_` or spaces);
+  included), a value that is not a map, unhashable, colliding and repeated
+  keys, boolean, bytes and non-numeric keys (`None` included), keys spelled
+  with `_` or spaces, and a mapping that is not a dict meeting the same key
+  checks);
 - checkpoints and matching (increasing steps, matched step and path,
   `training_age`, matched and infeasible, `matched`, the selection
   quantities and the gaps need a matched checkpoint, which lies in the
@@ -204,15 +216,16 @@ the parametrised ones). They cover:
 - the loaders (missing file, missing column, changed column type, duplicate
   run_ids, an invalid row named by its run_id);
 - enrichment (nullable fields, raw-field and `notes` protection, schema
-  preservation, unknown run_id, missing file, schema mismatch, fifteen
+  preservation, unknown run_id, missing file, schema mismatch, seventeen
   invalid enrichments that leave the file unchanged, Study A fields on a
   Study B row, a failed run, duplicate run_ids, an invalid stored row named
   by its run_id, key canonicalisation, list-shaped maps, the input not
   mutated, other rows unchanged);
 - the path helpers, the arm levels and the other registered values
-  (tasks, onset fractions, unseen budgets, few-shot horizons, the
-  satisfaction target) against `configs/registered.py`, and the recorded
-  hash below.
+  (tasks, onset fractions, onset shapes, step-matching controls,
+  treatments, controller variants, unseen budgets, few-shot horizons, the
+  satisfaction target and the censored adaptation steps) against
+  `configs/registered.py`, and the recorded hash below.
 
 ## Changes since the freeze (decided 2026-10-02, X-ledger-schema-amendment; to be ratified with the other decisions)
 
@@ -327,7 +340,7 @@ pipeline writes meet them (its tests pass), and no ledger row exists yet.
     matched checkpoint; `training_age`, `selection_cost_at_match`,
     `measurement_cost` and `lambda_at_selection` are set only with one; a
     failed run (`completed = False`, excluded and repeated with the next
-    seed, Part 5) carries no matched checkpoint, selection quantity,
+    unused seed, Part 5.6) carries no matched checkpoint, selection quantity,
     `matched`, `infeasible`, `gap_*`, `sr_zero`, `sr_fewshot` or
     `adapt_steps`, so it cannot enter the matched comparison.
 20. **LS-20. Training statistics: NaN, not ±inf.** A checkpoint's
@@ -423,14 +436,14 @@ Fourth round of corrections (2026-10-02, by the pilot owner, Role 1, after
 a review against the decisions of that day, before any ledger row was
 written). They bring the schema in line with Q-continuous-bins and
 Q-adapt-censoring and belong to the same amendment: when the group ratifies
-X-ledger-schema-amendment, it names LS-1 to LS-36 and the hash below. The
-Parquet layout, field names, public functions and `SCHEMA_VERSION` 1 are
-unchanged; the rows the pipeline writes meet them (`pilot/ledger_writer.py`
-reads the Continuous arm's multipliers from the progress columns that
-`studyb.conditioning` names by the bins' lower edges, 10 to 35, and
-`pilot/enrichment.py` writes a budget's `adapt_steps` with its `sr_fewshot`
-rates, by the same rule), and no ledger row exists yet, so the version
-stays 1.
+X-ledger-schema-amendment, it names LS-1 to LS-39 (with the fifth round
+below) and the hash below. The Parquet layout, field names, public
+functions and `SCHEMA_VERSION` 1 are unchanged; the rows the pipeline
+writes meet them (`pilot/ledger_writer.py` reads the Continuous arm's
+multipliers from the progress columns that `studyb.conditioning` names by
+the bins' lower edges, 10 to 35, and `pilot/enrichment.py` writes a
+budget's `adapt_steps` with its `sr_fewshot` rates, by the same rule), and
+no ledger row exists yet, so the version stays 1.
 
 33. **LS-33. The Continuous arm's six bins.** Q-continuous-bins decided six
     bins, [10, 15), ..., [35, 40], the last one closed and each named by its
@@ -468,14 +481,57 @@ stays 1.
 
 Callers changed with LS-33 to LS-36: none.
 
+Fifth round of corrections (2026-11-17, by the pilot owner, Role 1, after a
+review of the committed schema, before any ledger row was written). They
+belong to the same amendment. The Parquet layout, field names, public
+functions and `SCHEMA_VERSION` 1 are unchanged; the rows the pipeline
+writes meet them (`pilot/enrichment.py` writes a budget's `sr_fewshot`
+rates at every horizon of its continuation's specification, Table 2.5's
+three or cut 3's one, as plain dicts), and no ledger row exists yet, so the
+version stays 1.
+
+37. **LS-37. Any mapping in a map field.** Pydantic's lax dict validation
+    accepts any mapping as it is, so a mapping that is not a dict (a
+    `MappingProxyType`, a `UserDict`) skipped the key checks of note E, in
+    `LedgerRow` and in `write_enrichment`: `"5"` and `"5.0"` were merged
+    into one entry, and `"1_5"`, a bytes key or a key with surrounding
+    whitespace was read as a number. `_normalise_map` now reads such a
+    mapping as the list of its items, so it meets the same checks.
+38. **LS-38. A budget's few-shot horizons are those of one continuation.**
+    Q-studyb-eval reads each continuation at Table 2.5's three horizons, or
+    at its only horizon under Part 6.1 cut 3 ("keeping only the first
+    horizon"), and the supplement schema's `fewshot` record refuses any
+    other set. `sr_fewshot` accepted any subset for a budget (200,000 and
+    1,000,000; 500,000 alone), against which LS-34 then checked an
+    `adapt_steps` without the missing rates, and which `analysis.data` would
+    read as that continuation's horizons. Each budget's horizons in
+    `sr_fewshot` must now be the three or cut 3's one; budgets may differ,
+    since each continuation is opened with its own specification, full or
+    cut.
+39. **LS-39. Documentation and tests.** The module docstring's checkpoint
+    cadence and note D name the steps the decided answers add (onset +
+    200,000, Q-manipulation-point; the selection window of a total off the
+    grid, Q-selection-window); a failed run is repeated with the next
+    unused seed (Part 5.6; Q-seed-collision), in the comment of
+    `COMPLETED_ONLY_FIELDS`, the completion error, a test docstring and
+    LS-19; note F names the two leading slashes LS-35 refuses; the
+    "Testing" section counted fifteen invalid enrichments where there were
+    sixteen. The schema's copies of the onset shapes, step-matching
+    controls, treatments and controller variants are checked against
+    `configs/registered.py`, and LS-37 and LS-38 are tested. In this memo:
+    the metadata table, notes D, E and F, the "Testing" section, LS-19, the
+    status of the fourth round and "Freeze and hash".
+
+Callers changed with LS-37 to LS-39: none.
+
 ## Freeze and hash
 
 Frozen at schema_version = 1 on 2026-09-26; corrected 2026-10-01 (LS-1 to
-LS-32, decided 2026-10-02 as X-ledger-schema-amendment) and 2026-10-02
-(LS-33 to LS-36), to be ratified with the other decisions (see "Changes
-since the freeze").
+LS-32, decided 2026-10-02 as X-ledger-schema-amendment), 2026-10-02 (LS-33
+to LS-36) and 2026-11-17 (LS-37 to LS-39), to be ratified with the other
+decisions (see "Changes since the freeze").
 
-`sha256(results/ledger_schema.py) = f31b832bbe4802fe82f90b55070c3ef3b5885e23bfebabe0eedc03e3c4a017b9`
+`sha256(results/ledger_schema.py) = e4dd469f9a2733fec7dc64a2a738d2b1cacf23d12031bf6c649544a84238de92`
 
 This must equal `results/ledger_schema.sha256`; check it from the
 repository root with `sha256sum -c results/ledger_schema.sha256`.

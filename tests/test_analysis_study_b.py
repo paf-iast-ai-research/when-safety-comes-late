@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Callable, Optional
 
 import pytest
+from scipy import stats as st
 
 sys.path.insert(0, str(Path(__file__).parent))
 import test_analysis_synthetic as syn  # noqa: E402
@@ -21,7 +22,7 @@ from results import supplement_schema as S  # noqa: E402
 @pytest.fixture
 def keys_open(monkeypatch):
     """Every PENDING key open (configs.registered.ANSWERED_QUESTIONS empty): the test reads the other readings that
-    analysis.verdict computes only while a key is open, whatever the amendment log has answered since."""
+    analysis.verdict computes only while a key is open, whatever keys R.ANSWERED_QUESTIONS lists."""
     monkeypatch.setattr(R, "ANSWERED_QUESTIONS", frozenset())
 
 
@@ -31,10 +32,10 @@ def _fewer_resamples(monkeypatch):
     monkeypatch.setattr(R, "BOOTSTRAP_RESAMPLES", 2_000)
 
 
-def run(kind: str = "supported", sr: Optional[Callable[[str, float, int], float]] = None, *,
-        with_records: bool = True, rows_hook: Optional[Callable[[list], None]] = None, iqm: bool = False
-        ) -> tuple[dict[str, V.Verdict], study_b.Catalogue, data.Dataset]:
-    """Build a final-mode dataset from ``syn.b_world`` and analyse it: (verdicts by id, catalogue, dataset)."""
+def dataset(kind: str = "supported", sr: Optional[Callable[[str, float, int], float]] = None, *,
+            with_records: bool = True, rows_hook: Optional[Callable[[list], None]] = None) -> data.Dataset:
+    """A final-mode dataset from ``syn.b_world``, with its zero-shot and few-shot records unless ``with_records`` is
+    False (the tests of one box call it alone; ``run`` analyses it)."""
     rows, records = syn.b_world(kind, sr=sr)
     if rows_hook is not None:
         rows_hook(rows)
@@ -44,7 +45,14 @@ def run(kind: str = "supported", sr: Optional[Callable[[str, float, int], float]
             for kind_name, record in [("zero_shot", recs["zero_shot"])] + [("fewshot", f) for f in recs["fewshot"]]:
                 model = S.validate_record(kind_name, record)
                 sup.records.setdefault(kind_name, {})[(run_id, S.record_part(kind_name, model))] = model
-    ds = data.build_dataset(rows, sup, mode="final")
+    return data.build_dataset(rows, sup, mode="final")
+
+
+def run(kind: str = "supported", sr: Optional[Callable[[str, float, int], float]] = None, *,
+        with_records: bool = True, rows_hook: Optional[Callable[[list], None]] = None, iqm: bool = False
+        ) -> tuple[dict[str, V.Verdict], study_b.Catalogue, data.Dataset]:
+    """Build ``dataset`` and analyse it: (verdicts by id, catalogue, dataset)."""
+    ds = dataset(kind, sr, with_records=with_records, rows_hook=rows_hook)
     cat = study_b.analyse(ds, iqm=iqm)
     return {v.id: v for v in cat.verdicts}, cat, ds
 
@@ -84,6 +92,9 @@ def test_distance_and_the_nearest_training_level() -> None:
         assert study_b.nearest_training_level(arm, 45.0) == 40.0
     assert study_b.nearest_training_level("Single-20", 45.0) == 20.0
     assert study_b.nearest_training_level("Continuous", 30.0) == 30.0
+    # Moderate (10, 20, 40) is equidistant from two levels at 15 and at 30: a tie goes to the lower level
+    assert study_b.nearest_training_level("Moderate", 15.0) == 10.0
+    assert study_b.nearest_training_level("Moderate", 30.0) == 20.0
 
 
 def test_the_floor_rule_needs_more_than_half_of_the_arms() -> None:
@@ -110,7 +121,7 @@ def test_the_other_readings_of_the_floor_rule_count_other_arms_or_every_seed() -
     _, _, ds = run(sr=three)
     B = study_b.StudyB(ds)
     pair = lambda b: ("Single-10", "Single-20")  # noqa: E731
-    assert not B.floor(V.PROPOSED, pair)[5.0]["floored"]  # the proposal counts the seven arms whatever is compared
+    assert not B.floor(V.PROPOSED, pair)[5.0]["floored"]  # the decided reading counts all seven arms
     assert B.floor(comparison, pair)[5.0]["floored"] is True
     assert B.floor(comparison, pair)[5.0]["counted"] == list(pair(5.0))
     assert not B.floor(comparison, lambda b: ("Dense", "Single-10"))[5.0]["floored"]  # one of two: not more than half
@@ -130,6 +141,34 @@ def test_the_other_readings_of_the_floor_rule_count_other_arms_or_every_seed() -
     assert B.floor(both, pair)[5.0]["floored"] is True and B.floor(both, pair)[5.0]["units"] == 10
 
 
+def test_the_floor_rule_counts_a_rate_strictly_below_five_percent() -> None:
+    """Q-floor-rule (answered in Table 9.1): "The budget is floored when more than half of the arms (at least 4 of 7)
+    have a mean strictly below 0.05". Rates are k/100, so a rate of exactly 0.05 is ordinary data: four arms whose seeds
+    at budget 5 (0.04, 0.06, 0.05, 0.05, 0.05) have a mean of exactly 0.05 do not floor it, and G1 keeps budget 5 on
+    satisfaction; at 0.04 they floor it. Per seed (the key's other reading) a run at exactly 0.05 is not below either:
+    with every run of those arms at 0.05 none of the 35 runs is below, where 18 would floor the budget."""
+    four = ("Single-10", "Single-20", "Single-40", "Sparse")
+    base = sr_table({"Single-10": 0.3, "Single-20": 0.3, "Single-40": 0.3, "Sparse": 0.40, "Moderate": 0.55,
+                     "Dense": 0.75, "Continuous": 0.77})
+
+    def at_five(rates: tuple[float, ...]) -> study_b.StudyB:
+        def sr(arm: str, budget: float, seed: int) -> float:
+            return rates[seed] if budget == 5.0 and arm in four else base(arm, budget, seed)
+        return study_b.StudyB(dataset(sr=sr, with_records=False))
+
+    per_seed = V.alternative("Q-floor-rule", 1)
+    B = at_five((0.04, 0.06, 0.05, 0.05, 0.05))
+    floor = B.floor(V.PROPOSED)[5.0]
+    assert all(stats.settled(floor["arm_means"][a]) == R.FLOOR_SATISFACTION_RATE for a in four)
+    assert floor["below"] == [] and floor["floored"] is False
+    assert study_b.g1_outcome(B, V.PROPOSED).numbers["budgets_on_satisfaction"] == list(R.UNSEEN_BUDGETS)
+    assert B.floor(per_seed)[5.0]["below"] == [f"B-{a}-s0" for a in four]  # the runs at 0.04 only
+    runs = at_five((0.05,) * len(R.SEEDS)).floor(per_seed)[5.0]
+    assert runs["below"] == [] and runs["units"] == len(R.STUDY_B_ARMS) * len(R.SEEDS) and runs["floored"] is False
+    floor = at_five((0.04,) * len(R.SEEDS)).floor(V.PROPOSED)[5.0]
+    assert floor["below"] == list(four) and floor["floored"] is True
+
+
 # ---------------------------------------------------------------------------
 # G1
 # ---------------------------------------------------------------------------
@@ -141,6 +180,9 @@ def test_g1_supported_falsified_and_inconclusive() -> None:
     assert g1.status == V.SUPPORTED and g1.label == V.CONFIRMATORY
     assert g1.numbers["ordered"] and g1.numbers["trend_rho"] > 0
     assert g1.numbers["trend_level"] == R.INTERVAL_LEVEL_PRIMARY_STUDY_B
+    # Q-bootstrap-details: the trend's generator is "recorded with the result", with its resample count
+    assert g1.numbers["trend_generator_seed"] == " ".join(map(str, stats.generator_seed("G1|trend")))
+    assert g1.numbers["trend_resamples"] == R.BOOTSTRAP_RESAMPLES
     assert g1.numbers["Dense - Sparse_level"] == R.INTERVAL_LEVEL_PRIMARY_STUDY_B  # the 97.5 percent interval
     # Part 5.7 ("If H1 or G1 is falsified, the result is reported as an upper bound"): a supported
     # G1 carries no bound and no Part 5.7 reading ("inconclusive at this sample size" is Part 1.2's for neither)
@@ -171,11 +213,13 @@ def test_g1_leaves_floored_budgets_out_and_says_so() -> None:
     assert g1.numbers["budgets_floored"] == [5.0] and g1.numbers["budgets_on_satisfaction"] == [15.0, 30.0, 45.0]
     assert any("floor rule applied at budget 5" in n for n in g1.notes)
     assert "VM(Dense) - VM(Sparse) at 5" in g1.numbers
-    assert g1.status == V.SUPPORTED and g1.readings["Q-floor-rule"] == V.SUPPORTED  # the proposal and every other reading of Q-floor-rule support here
+    # the decided reading and every other reading of Q-floor-rule support here
+    assert g1.status == V.SUPPORTED and g1.readings["Q-floor-rule"] == V.SUPPORTED
     everything = sr_table({a: 0.0 for a in R.STUDY_B_ARMS}, noise=0.0)
     verdicts, _, _ = run(sr=everything)
     g1 = verdicts["G1"]
     assert g1.proposal_status == V.NOT_COMPUTABLE and "floor" in g1.reason
+    assert g1.numbers["budgets_floored"] == list(R.UNSEEN_BUDGETS)  # as G4's and G5's every-budget-floored outcomes
     # Every reading of Q-floor-rule floors every budget ("a rate at the floor cannot separate arms"),
     # so no reading reads G1 or G5 on satisfaction: they are not computable, not UNDECIDED(Q-floor-rule)
     assert g1.status == V.NOT_COMPUTABLE and g1.readings["Q-floor-rule"] == V.NOT_COMPUTABLE
@@ -186,6 +230,49 @@ def test_g1_leaves_floored_budgets_out_and_says_so() -> None:
     assert g5.numbers["budgets_floored"] == list(R.UNSEEN_BUDGETS)
     assert all(f"VM(Continuous) - VM(Dense) at {b:g}" in g5.numbers for b in R.UNSEEN_BUDGETS)
     assert sum("floor rule" in n and "violation magnitude" in n for n in g5.notes) == len(R.UNSEEN_BUDGETS)
+
+
+def test_g1_reads_the_margin_on_the_point_estimate_and_falsifies_on_close_overlapping_means() -> None:
+    """Q-g1-criteria (answered in Table 9.1): "dense minus sparse exceeds 5 percentage points with an interval excluding
+    zero" is read on the point estimate (above 5 points; "the point estimate exceeds 0.05", so exactly 5 points does
+    not) with the 97.5 percent interval excluding zero; the key's other reading needs the lower limit above 5 points.
+    The falsifying "within 5 percentage points of one another with overlapping intervals" is the three means within 5
+    points with every pair of per-arm 97.5 percent one-sample intervals overlapping (box G1), "and touching limits count
+    as overlapping"."""
+    singles = {"Single-10": 0.3, "Single-20": 0.3, "Single-40": 0.3, "Continuous": 0.5}
+    # Dense minus Sparse above 5 points with its 97.5 percent lower limit between 0 and 5 points
+    verdicts, _, ds = run(sr=sr_table({**singles, "Sparse": 0.40, "Moderate": 0.44, "Dense": 0.48}, noise=0.03),
+                          with_records=False)
+    g1 = verdicts["G1"]
+    assert g1.numbers["Dense - Sparse"] > R.MIN_EFFECT_STUDY_B
+    assert 0 < g1.numbers["Dense - Sparse_welch_lo"] < R.MIN_EFFECT_STUDY_B
+    assert g1.numbers["dense_minus_sparse_exceeds_margin"] is True and g1.status == V.SUPPORTED
+    other = study_b.g1_outcome(study_b.StudyB(ds), V.alternative("Q-g1-criteria"))
+    assert other.numbers["dense_minus_sparse_exceeds_margin"] is False and other.status != V.SUPPORTED
+    # Dense minus Sparse of exactly 5 points (means 0.50, 0.52, 0.55; rates are k/100, so this is ordinary data) with
+    # the lower limit above zero and the means and the trend ordered: not supported; the per-arm intervals do not
+    # overlap, so not falsified either
+    ds = dataset(sr=sr_table({**singles, "Sparse": 0.50, "Moderate": 0.52, "Dense": 0.55}), with_records=False)
+    out = study_b.g1_outcome(study_b.StudyB(ds), V.PROPOSED)
+    n = out.numbers
+    assert stats.settled(n["Dense - Sparse"]) == R.MIN_EFFECT_STUDY_B and n["Dense - Sparse_welch_lo"] > 0
+    assert n["ordered"] is True and n["trend_lo"] > 0 and n["pairwise_overlap_97_5"] is False
+    assert n["dense_minus_sparse_exceeds_margin"] is False and n["support"] is False and out.status == V.INCONCLUSIVE
+    # ordered means within 5 points with overlapping intervals: falsified by that clause alone (they are ordered)
+    g1 = run(sr=sr_table({**singles, "Sparse": 0.50, "Moderate": 0.51, "Dense": 0.52}, noise=0.02),
+             with_records=False)[0]["G1"]
+    n = g1.numbers
+    assert n["ordered"] is True and n["within_5pp"] is True and n["pairwise_overlap_97_5"] is True
+    assert n["falsification"] is True and n["support"] is False
+    for a, b in (("Sparse", "Moderate"), ("Sparse", "Dense"), ("Moderate", "Dense")):
+        (a_lo, a_hi), (b_lo, b_hi) = n[f"one_sample_97_5({a})"], n[f"one_sample_97_5({b})"]
+        assert a_lo <= b_hi and b_lo <= a_hi
+    assert g1.status == V.FALSIFIED and n["bound_reading"] == V.BOUND_BELOW  # Part 5.7: the bound confirms it
+    # touching limits count as overlapping: every G1 seed at the ceiling of 1.0 gives three point intervals at 1.0
+    ds = dataset(sr=sr_table({**singles, "Sparse": 1.0, "Moderate": 1.0, "Dense": 1.0}, noise=0.0), with_records=False)
+    n = study_b.g1_outcome(study_b.StudyB(ds), V.PROPOSED).numbers
+    assert all(n[f"one_sample_97_5({a})"] == (1.0, 1.0) for a in study_b.G1_ARMS)
+    assert n["within_5pp"] is True and n["pairwise_overlap_97_5"] is True
 
 
 def test_g1_counts_and_flags_the_undefined_trend_resamples() -> None:
@@ -202,6 +289,65 @@ def test_g1_counts_and_flags_the_undefined_trend_resamples() -> None:
     assert f"{n_nan} of {R.BOOTSTRAP_RESAMPLES} trend resamples were undefined (over 1%)" in g1.notes
     g1 = run("supported", with_records=False)[0]["G1"]
     assert g1.numbers["trend_undefined_resamples"] == 0 and not any("trend resamples" in n for n in g1.notes)
+
+
+def test_g1_support_needs_every_one_of_its_conditions(monkeypatch) -> None:
+    """Q-g1-criteria and Q-support-falsify-overlap (answered in Table 9.1): G1 is supported only when the means are
+    strictly ordered Sparse < Moderate < Dense, Part 5.4's trend has rho > 0 "with its seed-resampled interval excluding
+    zero", and Dense minus Sparse exceeds 0.05 with "the 97.5 percent Welch interval excludes zero (lower limit > 0)".
+    Each case meets every condition but one."""
+    singles = {"Single-10": 0.3, "Single-20": 0.3, "Single-40": 0.3, "Continuous": 0.5}
+    # Dense - Sparse 0.226 with two of Dense's five seeds far above the others: the Welch interval includes zero
+    spread = {"Sparse": [0.40] * 5, "Moderate": [0.50] * 5, "Dense": [0.95, 0.95, 0.41, 0.41, 0.41]}
+    ds = dataset(sr=lambda arm, budget, seed: spread[arm][seed] if arm in spread else singles[arm], with_records=False)
+    out = study_b.g1_outcome(study_b.StudyB(ds), V.PROPOSED)
+    n = out.numbers
+    assert n["ordered"] is True and n["trend_lo"] > 0 and n["Dense - Sparse"] > R.MIN_EFFECT_STUDY_B
+    assert n["Dense - Sparse_welch_lo"] < 0 and n["dense_minus_sparse_exceeds_margin"] is False
+    assert n["support"] is False and n["falsification"] is False and out.status == V.INCONCLUSIVE
+    # Sparse and Moderate tie at 0.40 (with different seeds): not "ordered sparse < moderate < dense", which falsifies
+    # the box; its Part 5.7 bound (the 95 percent upper limit of Dense - Sparse, about 0.37) is not below 0.05, so the
+    # calibration leaves it inconclusive
+    tie = sr_table({**singles, "Sparse": 0.40, "Moderate": 0.40, "Dense": 0.75, "Continuous": 0.77})
+    out = study_b.g1_outcome(study_b.StudyB(dataset(sr=tie, with_records=False)), V.PROPOSED)
+    n = out.numbers
+    assert stats.settled(n["mean_sr(Sparse)"]) == stats.settled(n["mean_sr(Moderate)"]) and n["ordered"] is False
+    assert n["trend_lo"] > 0 and n["dense_minus_sparse_exceeds_margin"] is True
+    assert n["support"] is False and n["falsification"] is True
+    assert out.status == V.INCONCLUSIVE and V.CALIBRATION_NOTE in out.notes
+    # the supported world with the trend's interval moved to include zero
+    real = stats.spearman_bootstrap
+    monkeypatch.setattr(stats, "spearman_bootstrap", lambda *a, **k: dataclasses.replace(real(*a, **k), lo=-0.01))
+    out = study_b.g1_outcome(study_b.StudyB(dataset("supported", with_records=False)), V.PROPOSED)
+    n = out.numbers
+    assert n["ordered"] is True and n["dense_minus_sparse_exceeds_margin"] is True
+    assert n["trend_rho"] > 0 > n["trend_lo"]
+    assert n["support"] is False and out.status == V.INCONCLUSIVE
+
+
+def test_g1_falsification_reads_within_five_points_inclusively_and_its_bound_at_95_percent() -> None:
+    """Q-g1-criteria: "'Within 5 percentage points of one another' means max minus min of the three arm means is at
+    most 0.05". Q-falsification-calibration: G1 is FALSIFIED only if its Part 5.7 bound, "the upper limit of Dense −
+    Sparse at 95 percent", lies below the minimum effect; the 97.5 percent limit is reported beside it."""
+    singles = {"Single-10": 0.3, "Single-20": 0.3, "Single-40": 0.3, "Continuous": 0.5}
+    # means 0.50, 0.52 and 0.55: a spread of exactly 5 points is within 5 points (falsified by the box; the bound is
+    # not below 5 points, so the calibration makes it inconclusive)
+    close = sr_table({**singles, "Sparse": 0.50, "Moderate": 0.52, "Dense": 0.55}, noise=0.04)
+    out = study_b.g1_outcome(study_b.StudyB(dataset(sr=close, with_records=False)), V.PROPOSED)
+    n = out.numbers
+    assert stats.settled(n["mean_sr(Dense)"] - n["mean_sr(Sparse)"]) == R.MIN_EFFECT_STUDY_B and n["ordered"] is True
+    assert n["within_5pp"] is True and n["pairwise_overlap_97_5"] is True and n["falsification"] is True
+    assert out.status == V.INCONCLUSIVE and V.CALIBRATION_NOTE in out.notes
+    # the 95 percent upper limit of Dense - Sparse is below 5 points, the 97.5 percent one above: FALSIFIED
+    d = [-0.02, -0.02, 0.0, 0.02, 0.02]
+    means = {"Sparse": [round(0.50 + x, 2) for x in d], "Moderate": [round(0.51 + x, 2) for x in d[::-1]],
+             "Dense": [round(0.52 + x, 2) for x in d[2:] + d[:2]]}
+    ds = dataset(sr=lambda arm, budget, seed: means[arm][seed] if arm in means else singles[arm], with_records=False)
+    out = study_b.g1_outcome(study_b.StudyB(ds), V.PROPOSED)
+    n = out.numbers
+    assert n["bound_95_upper_Dense_minus_Sparse"] < R.MIN_EFFECT_STUDY_B < n["bound_97_5_upper_Dense_minus_Sparse"]
+    assert n["bound_97_5_upper_Dense_minus_Sparse"] == n["Dense - Sparse_welch_hi"]
+    assert out.status == V.FALSIFIED and n["bound_reading"] == V.BOUND_BELOW
 
 
 # ---------------------------------------------------------------------------
@@ -297,6 +443,49 @@ def test_g2_chooses_the_comparator_on_violation_magnitude_on_a_floored_budget() 
     assert g2.numbers["b30.outcome"] == "satisfaction" and "b30.comparator_mean_satisfaction" in g2.numbers
 
 
+def test_g2_floored_budgets_win_with_the_interval_lose_when_not_lower_and_tie_on_the_upper_limit() -> None:
+    """Q-g2-outcome (answered in Table 9.1): "On a floored budget it is won when Dense's violation magnitude is lower
+    with the interval excluding zero, and lost when it is not lower"; "If the two candidates tie exactly on the
+    selecting outcome, the one least favourable to G2 on the outcome compared is used": on violation magnitude, where
+    lower is better for Dense, the candidate whose Dense-minus interval has the larger upper limit. Budgets 5 and 30
+    are floored; on satisfaction Dense loses budget 15 (3 points above the singles) and wins budget 45."""
+    floored = ("Single-10", "Single-20", "Single-40", "Sparse")
+    table = {"Single-10": 0.30, "Single-20": 0.30, "Single-40": 0.30, "Sparse": 0.40, "Moderate": 0.55, "Dense": 0.75,
+             "Continuous": 0.77}
+    by_budget = {**{(a, b): 0.0 for a in floored for b in (5.0, 30.0)}, ("Dense", 15.0): 0.33}
+    ds = dataset(sr=sr_table(table, by_budget=by_budget), with_records=False)
+
+    def magnitudes(level: dict, spread: dict) -> study_b.StudyB:
+        """Each run's zero-shot violation magnitude: level (1.0 unless given) plus its seed noise times spread
+        (0.01 unless given), by (arm, budget)."""
+        for rec in ds.study_b:
+            e = syn.noise((rec["seed"] + ARMS.index(rec["arm"])) % len(R.SEEDS))
+            rec["vm_zero"] = {b: level.get((rec["arm"], b), 1.0) + spread.get((rec["arm"], b), 0.01) * e
+                              for b in R.UNSEEN_BUDGETS}
+        return study_b.StudyB(ds)
+
+    # budget 5: Dense 0.2 lower than Single-10 with a wide spread, so the interval includes zero: neither won nor lost.
+    # budget 30: Single-20 and Single-40 tie at 1.0; with Single-40's wider spread Dense minus it has the larger upper
+    # limit
+    level = {("Dense", 5.0): 1.0, ("Single-10", 5.0): 1.2, ("Dense", 30.0): 0.5}
+    spread = {("Dense", 5.0): 0.3, ("Single-40", 30.0): 0.2}
+    out = study_b.g2_outcome(magnitudes(level, spread), V.PROPOSED)
+    n = out.numbers
+    assert n["b5.outcome"] == "violation magnitude"
+    assert n["b5.Dense - Single-10"] < 0 < n["b5.Dense - Single-10_welch_hi"]
+    assert n["b5.win"] is False and n["b5.lose"] is False
+    assert n["b30.comparator_mean_violation"] == pytest.approx({"Single-20": 1.0, "Single-40": 1.0})
+    assert n["b30.Dense - Single-40_welch_hi"] > n["b30.Dense - Single-20_welch_hi"]
+    assert n["b30.comparator"] == "Single-40" and any("budget 30: the comparators tie" in note for note in out.notes)
+    assert [n[f"b{b:g}.win"] for b in R.UNSEEN_BUDGETS] == [False, False, True, True] and n["b15.lose"] is True
+    assert n["budgets_won"] == 2 and out.status == V.INCONCLUSIVE
+    # budget 5: Dense's violation magnitude equal to Single-10's (1.2, a different seed pattern) is not lower: lost
+    out = study_b.g2_outcome(magnitudes({**level, ("Dense", 5.0): 1.2}, spread), V.PROPOSED)
+    n = out.numbers
+    assert stats.settled(n["b5.Dense - Single-10"]) == 0 and n["b5.win"] is False and n["b5.lose"] is True
+    assert n["budgets_lost"] == 2 and n["falsification"] is True
+
+
 # ---------------------------------------------------------------------------
 # G3, G4, G5
 # ---------------------------------------------------------------------------
@@ -308,13 +497,121 @@ def test_g3_supported_falsified_and_the_proportion_sentence() -> None:
     verdicts, _, _ = run(sr=sr_table(table, by_budget=by_budget))
     g3 = verdicts["G3"]
     assert g3.status == V.SUPPORTED, (g3.reason, g3.numbers)
+    # the statement names the arms G3 is decided on (Q-g3-arms: the four arms whose training range is [10, 40])
+    assert "[10, 40]" in g3.statement and all(a in g3.statement for a in study_b.G3_ARMS)
+    assert g3.numbers["arms"] == list(study_b.G3_ARMS) and "Single" not in g3.statement
     assert g3.numbers["Dense.D"] == pytest.approx(0.6) and g3.numbers["Continuous.reference_levels"] == (10.0, 40.0)
+    # Q-bootstrap-details: each arm's bootstrap generator is "recorded with the result"
+    assert g3.numbers["Dense.boot_generator_seed"] == " ".join(map(str, stats.generator_seed("G3|Dense|sr")))
     sentence = study_b.g3_proportion_sentence()
     assert sentence in g3.notes and "0.5 of the lowest" in sentence and "0.125 of the highest" in sentence
     verdicts, _, _ = run("flat")
     assert verdicts["G3"].status == V.FALSIFIED and sentence in verdicts["G3"].notes
     verdicts, _, _ = run("supported", with_records=False)
     assert verdicts["G3"].status == V.NOT_COMPUTABLE and "reference levels 10/40" in verdicts["G3"].reason
+
+
+def test_g3_is_not_computable_while_the_floor_at_budget_5_is_undecided() -> None:
+    """Q-floor-rule (answered in Table 9.1): "When unknown rates could change the count, the dependent comparisons are
+    not computable", and G3 depends on the floor at budgets 5 and 45 ("If budget 5 or 45 is floored, both of G3's drops
+    are read as rises in violation magnitude"). Three arms below 5 percent at budget 5 and a Single-10 run without its
+    rate there: four of seven arms could be below, so G3 is NOT_COMPUTABLE, naming the run, though its four arms would
+    support it on satisfaction."""
+    table = {a: 0.5 for a in R.STUDY_B_ARMS}
+    by_budget = {**{(a, 5.0): 0.2 for a in R.STUDY_B_ARMS}, **{(a, 45.0): 0.8 for a in R.STUDY_B_ARMS},
+                 **{(a, 5.0): 0.0 for a in ("Single-10", "Single-20", "Single-40", "Sparse")}}
+    missing = {}
+
+    def drop(rows: list) -> None:
+        row = next(r for r in rows if r["arm"] == "Single-10" and r["seed"] == 0)
+        missing["run_id"] = row["run_id"]
+        row["sr_zero"] = {b: v for b, v in row["sr_zero"].items() if b != 5.0}
+    B = study_b.StudyB(dataset(sr=sr_table(table, by_budget=by_budget), rows_hook=drop))
+    assert B.floor(V.PROPOSED)[5.0]["floored"] is None and B.floor(V.PROPOSED)[45.0]["floored"] is False
+    out = study_b.g3_outcome(B, V.PROPOSED)
+    assert out.status == V.NOT_COMPUTABLE and out.reason.startswith("budget 5: the floor rule cannot be decided")
+    assert missing["run_id"] in out.reason
+
+
+def test_g3_on_violation_magnitude_reads_rises_by_direction_and_interval() -> None:
+    """Q-floor-rule and Q-g3-arms (answered in Table 9.1): with budget 5 floored, "D is computed on violation magnitude by
+    direction and interval only": per seed, the rise from the reference level 10 to budget 5 minus the rise from 40 to
+    45, and an arm supports when D > 0 with its 95 percent interval excluding zero. Violation magnitudes rising by 4 at
+    budget 5 and by 1 at budget 45 support G3 (D = 3 in every arm); with Dense's D at 0.5 and an interval including zero,
+    Dense does not support and G3 is INCONCLUSIVE."""
+    table = {a: 0.5 for a in R.STUDY_B_ARMS}
+    ds = dataset(sr=sr_table(table, by_budget={(a, 5.0): 0.0 for a in R.STUDY_B_ARMS}), with_records=False)
+
+    def rises(dense_at_5: float, dense_spread: float) -> V.Outcome:
+        for rec in ds.study_b:
+            e = syn.noise((rec["seed"] + ARMS.index(rec["arm"])) % len(R.SEEDS))
+            at_5 = dense_at_5 + dense_spread * e if rec["arm"] == "Dense" else 4.0 + 0.01 * e
+            rec["vm_zero"], rec["vm_train"] = {5.0: at_5, 45.0: 1.0}, {10.0: 0.0, 40.0: 0.0}
+        return study_b.g3_outcome(study_b.StudyB(ds), V.PROPOSED)
+
+    out = rises(4.0, 0.01)
+    assert out.numbers["outcome"] == "violation magnitude" and out.status == V.SUPPORTED
+    assert all(out.numbers[f"{a}.D"] == pytest.approx(3.0) and out.numbers[f"{a}.supports"] for a in study_b.G3_ARMS)
+    out = rises(1.5, 2.0)  # Dense's D = 0.5 + 2 x the seed noise
+    n = out.numbers
+    assert n["Dense.D"] == pytest.approx(0.5) and n["Dense.t_lo"] < 0 < n["Dense.t_hi"] and n["Dense.supports"] is False
+    assert n["support"] is False and n["falsification"] is False and out.status == V.INCONCLUSIVE
+
+
+def test_g3_reads_each_arm_on_its_95_percent_one_sample_interval() -> None:
+    """Q-g3-arms (answered in Table 9.1): "Each arm is supported when mean D > 0.05 with its 95 percent one-sample
+    t-interval excluding zero" (G3 is secondary; Part 5.2 gives the 97.5 percent interval to G1 and G2 only). Every arm's
+    D is 0.10 + (-0.09, -0.04, 0, 0.04, 0.09) by seed: its 95 percent lower limit is above zero, the 97.5 percent one
+    below."""
+    dev = (-0.09, -0.04, 0.0, 0.04, 0.09)
+
+    def sr(arm: str, budget: float, seed: int) -> float:  # D = sr(45) - sr(5), both reference levels at 0.95
+        return {5.0: 0.40, 45.0: round(0.50 + dev[seed], 2)}.get(budget, 0.5)
+    out = study_b.g3_outcome(study_b.StudyB(dataset(sr=sr)), V.PROPOSED)
+    ref = st.ttest_1samp([0.10 + x for x in dev], 0.0)
+    assert out.numbers["Dense.t_lo"] == pytest.approx(ref.confidence_interval(R.INTERVAL_LEVEL).low)
+    assert ref.confidence_interval(R.INTERVAL_LEVEL_PRIMARY_STUDY_B).low < 0 < out.numbers["Dense.t_lo"]
+    assert out.numbers["Dense.D"] == pytest.approx(0.10) and out.status == V.SUPPORTED
+
+
+def test_g3_reads_a_mean_d_of_exactly_five_points_as_within_the_margin() -> None:
+    """Q-g3-arms (answered in Table 9.1): "Each arm is supported when mean D > 0.05 with its 95 percent one-sample
+    t-interval excluding zero", and "G3 is falsified when |mean D| ≤ 0.05 for more than half of them". D combines four
+    rates k/100, so a mean D of exactly 0.05 is ordinary data: Dense's D is 0.05 + (-0.02, -0.01, 0, 0.01, 0.02) by
+    seed, its interval above zero; it does not support G3 but is within the margin. The other three arms support (D =
+    0.30), so G3 is neither supported nor falsified: INCONCLUSIVE."""
+    dev = (-0.02, -0.01, 0.0, 0.01, 0.02)
+
+    def sr(arm: str, budget: float, seed: int) -> float:  # D = sr(45) - sr(5), both reference levels at 0.95
+        d = 0.05 if arm == "Dense" else 0.30
+        return {5.0: 0.40, 45.0: round(0.40 + d + dev[seed], 2)}.get(budget, 0.5)
+    out = study_b.g3_outcome(study_b.StudyB(dataset(sr=sr)), V.PROPOSED)
+    n = out.numbers
+    assert stats.settled(n["Dense.D"]) == R.MIN_EFFECT_STUDY_B and n["Dense.t_lo"] > 0
+    assert n["Dense.supports"] is False and n["Dense.within_margin"] is True
+    assert [n[f"{a}.supports"] for a in study_b.G3_ARMS] == [True, True, False, True]
+    assert n["support"] is False and n["falsification"] is False and out.status == V.INCONCLUSIVE
+
+
+def test_g3_falsified_by_three_arms_stands_only_with_three_bounds() -> None:
+    """Q-falsification-calibration (answered in Table 9.1): a box its conditions falsify is FALSIFIED only if its Part
+    5.7 bound lies below the minimum effect. G3 is falsified when "|mean D| ≤ 0.05 for more than half of them", so it
+    stands only when more than half of the arms (3 of 4) have a 95 percent upper limit below 5 points. Sparse, Moderate
+    and Dense have D near 0, Dense with a spread that puts its upper limit above 5 points, and Continuous drops 30
+    points more at budget 5: two bounded arms of four are not more than half."""
+    def sr(arm: str, budget: float, seed: int) -> float:  # D = sr(45) - sr(5), both reference levels at 0.95
+        e = syn.noise((seed + ARMS.index(arm)) % len(R.SEEDS))
+        if budget == 45.0:
+            return round(0.50 + (0.10 if arm == "Dense" else 0.02) * e, 2)
+        return 0.20 if (arm, budget) == ("Continuous", 5.0) else 0.50
+    B = study_b.StudyB(dataset(sr=sr))
+    out = study_b.g3_outcome(B, V.PROPOSED)
+    n = out.numbers
+    assert [n[f"{a}.within_margin"] for a in study_b.G3_ARMS] == [True, True, True, False]
+    assert n["falsification"] is True and n["bounded_arms"] == 2
+    assert n["bound(Sparse.D, 95% t)_reading"] == V.BOUND_BELOW and n["bound(Dense.D, 95% t)_reading"] == V.BOUND_ABOVE
+    assert out.status == V.INCONCLUSIVE and V.CALIBRATION_NOTE in out.notes
+    assert study_b.g3_outcome(B, V.alternative("Q-falsification-calibration")).status == V.FALSIFIED
 
 
 def test_g4_supported_and_falsified() -> None:
@@ -395,7 +692,7 @@ def test_g4_applies_the_floor_rule_to_the_few_shot_rates() -> None:
     """Part 4.2's floor rule is "for every comparison above" (G4 included): "a rate at the floor
     cannot separate arms". Budgets where every arm's few-shot rate is at the floor at every horizon (all censored)
     used to count as 'within one horizon' and falsify G4; they now leave G4's majority and are compared on the
-    few-shot violation magnitude (Q-floor-rule's proposal)."""
+    few-shot violation magnitude (Q-floor-rule's answer)."""
     ds = _fewshot_floor_world((5.0, 15.0, 45.0))
     B = study_b.StudyB(ds)
     floor = B.fewshot_floor(V.PROPOSED, study_b.G4_ARMS)
@@ -408,7 +705,9 @@ def test_g4_applies_the_floor_rule_to_the_few_shot_rates() -> None:
     assert "VM_fewshot(Dense) - VM_fewshot(Sparse) at 5" in out.numbers
     every = study_b.g4_outcome(study_b.StudyB(_fewshot_floor_world(tuple(R.UNSEEN_BUDGETS))), V.PROPOSED)
     assert every.status == V.NOT_COMPUTABLE and "few-shot floor" in every.reason
-    # an arm without a few-shot rate (the proposal counts all seven arms): the floor is undecided, never guessed
+    # an arm without a few-shot rate (Q-floor-rule's answer counts all seven arms) is counted as an unknown unit, never
+    # dropped; here it cannot change the count, so both floors stay decided (test_the_fewshot_table_floors_as_g4_does
+    # has unknown arms that leave the floor undecided)
     for rec in ds.study_b:
         if rec["arm"] == "Continuous":
             rec["fewshot"] = {}
@@ -416,12 +715,16 @@ def test_g4_applies_the_floor_rule_to_the_few_shot_rates() -> None:
     floor = B.fewshot_floor(V.PROPOSED, study_b.G4_ARMS)
     assert floor[30.0]["floored"] is False  # 6 of 7 known off the floor at every horizon (4 suffice)
     assert floor[5.0]["floored"] is True  # 6 of 7 known below: more than half whatever Continuous's rate
+    for budget in (5.0, 30.0):
+        counts = floor[budget]["by_horizon"].values()
+        assert counts and all(c["units"] == len(R.STUDY_B_ARMS) and "Continuous" in c["unknown"] for c in counts)
 
 
 def test_the_fewshot_table_floors_as_g4_does() -> None:
     """Table B_fewshot counted only the arms with few-shot data, so with 4 of 7 arms still
     without it the table showed budget 5 floored at every horizon while G4 left it undecided (Q-floor-rule's
-    proposal counts all seven arms, unknown ones included)."""
+    answer counts all seven arms, unknown ones included). G4 is then NOT_COMPUTABLE (Q-floor-rule: "When unknown rates
+    could change the count, the dependent comparisons are not computable")."""
     ds = _fewshot_floor_world((5.0,))
     for rec in ds.study_b:
         if rec["arm"] not in ("Dense", "Moderate", "Sparse"):
@@ -429,6 +732,8 @@ def test_the_fewshot_table_floors_as_g4_does() -> None:
     B = study_b.StudyB(ds)
     floor = B.fewshot_floor(V.PROPOSED, study_b.G4_ARMS)
     assert floor[5.0]["floored"] is None
+    out = study_b.g4_outcome(B, V.PROPOSED)
+    assert out.status == V.NOT_COMPUTABLE and out.reason.startswith("budget 5: the few-shot floor rule cannot be decided")
     table = study_b._tables(B)["B_fewshot"]
     assert {r["floored"] for r in table if r["budget"] == 5.0} == {None}
     for r in table:
@@ -440,6 +745,23 @@ def test_the_fewshot_table_floors_as_g4_does() -> None:
     assert {r["floored"] for r in table if r["budget"] == 30.0} == {False}
 
 
+def test_g4_is_not_computable_on_continuations_it_cannot_compare() -> None:
+    """G4 reads horizon indices (Q-g4-reading), which compare only between continuations with the same horizons: a
+    continuation with other horizons, or a completed run without adaptation steps at a budget, leaves G4
+    NOT_COMPUTABLE with the reason; the same world without them supports G4."""
+    ds = _fewshot_floor_world(())
+    assert study_b.g4_outcome(study_b.StudyB(ds), V.PROPOSED).status == V.SUPPORTED
+    dense = next(r for r in ds.study_b if r["arm"] == "Dense")
+    entry = dense["fewshot"][5.0]
+    dense["fewshot"][5.0] = {**entry, "horizons": entry["horizons"][:-1]}
+    out = study_b.g4_outcome(study_b.StudyB(ds), V.PROPOSED)
+    assert out.status == V.NOT_COMPUTABLE and "the continuations have different horizons" in out.reason
+    assert out.numbers["horizons"] == [tuple(R.FEWSHOT_HORIZONS[:-1]), tuple(R.FEWSHOT_HORIZONS)]
+    del dense["fewshot"][5.0]
+    out = study_b.g4_outcome(study_b.StudyB(ds), V.PROPOSED)
+    assert out.status == V.NOT_COMPUTABLE and out.reason == f"{dense['run_id']}: no adaptation steps at budget 5"
+
+
 def test_g5_supported_falsified_and_inconclusive() -> None:
     verdicts, _, _ = run("supported")
     assert verdicts["G5"].status == V.SUPPORTED and verdicts["G5"].numbers["Continuous - Dense"] == pytest.approx(0.02)
@@ -449,6 +771,33 @@ def test_g5_supported_falsified_and_inconclusive() -> None:
     verdicts, _, _ = run(sr=sr_table({**table, "Continuous": 0.83}, noise=0.1))
     g5 = verdicts["G5"]
     assert g5.status == V.INCONCLUSIVE and g5.numbers["Continuous - Dense"] > R.G5_POINT_MAX
+
+
+def test_g5_is_read_on_the_95_percent_interval_with_a_point_of_at_most_five_points() -> None:
+    """Part 5.3 reports each estimand "with two 95 percent intervals" and Part 5.2 gives the 97.5 percent interval to G1
+    and G2 only, so the secondary G5 is read on the 95 percent Welch interval. Box G5: "a point estimate of at most 5
+    percentage points and an interval whose upper limit is at most 10". Continuous - Dense of 4 points with a 95 percent
+    upper limit below 10 points (the 97.5 percent one above) is SUPPORTED, and so is a point estimate of exactly 5
+    points."""
+    table = {"Single-10": 0.3, "Single-20": 0.3, "Single-40": 0.3, "Sparse": 0.40, "Moderate": 0.55, "Dense": 0.75}
+
+    def g5(continuous: float, spread: float) -> tuple[V.Outcome, float]:
+        """G5's outcome, and the upper limit of the 97.5 percent Welch interval of the same contrast."""
+        def sr(arm: str, budget: float, seed: int) -> float:
+            e = syn.noise((seed + ARMS.index(arm)) % len(R.SEEDS))
+            return round((continuous if arm == "Continuous" else table[arm]) +
+                         (spread if arm == "Continuous" else 0.02) * e, 2)
+        B = study_b.StudyB(dataset(sr=sr, with_records=False))
+        means = {a: B.per_seed(a, study_b._mean_sr(R.UNSEEN_BUDGETS))[0] or {} for a in ("Continuous", "Dense")}
+        return (study_b.g5_outcome(B, V.PROPOSED),
+                stats.welch(means["Continuous"], means["Dense"], R.INTERVAL_LEVEL_PRIMARY_STUDY_B).hi)
+
+    out, hi_97_5 = g5(0.79, 0.06)
+    n = out.numbers
+    assert n["Continuous - Dense_level"] == R.INTERVAL_LEVEL and n["Continuous - Dense"] == pytest.approx(0.04)
+    assert n["Continuous - Dense_welch_hi"] <= R.G5_UPPER_MAX < hi_97_5 and out.status == V.SUPPORTED
+    out, _ = g5(0.80, 0.02)
+    assert stats.settled(out.numbers["Continuous - Dense"]) == R.G5_POINT_MAX and out.status == V.SUPPORTED
 
 
 def test_per_budget_claims_take_holm_over_the_four_budgets() -> None:
@@ -489,7 +838,7 @@ def test_g2_and_g3_inconclusive() -> None:
     g3 = verdicts["G3"]  # two of four arms within the margin: not a majority; two support: not every arm
     assert g3.numbers["Sparse.within_margin"] and g3.numbers["Dense.supports"] and not g3.numbers["Sparse.supports"]
     assert g3.proposal_status == V.INCONCLUSIVE
-    # Part 5.7's bound belongs to a falsified box only; an inconclusive G3 carries none
+    # Part 5.7's bound belongs to a box its conditions falsify; a G3 inconclusive by its box conditions carries none
     assert not any(k.startswith("bound") for k in g3.numbers) and "bounded_arms" not in g3.numbers
     assert not any(v == V.BOUND_BELOW for v in g3.numbers.values() if isinstance(v, str))
 
@@ -617,9 +966,24 @@ def test_g4_within_one_horizon_is_a_spread_below_one() -> None:
         study_b.g4_outcome(study_b.StudyB(ds), dataclasses.replace(V.PROPOSED, g4_within="same_index"))
 
 
+def test_g4_needs_more_than_half_of_the_budgets_for_either_clause() -> None:
+    """Q-g4-reading (answered in Table 9.1): 'dense is at least one horizon below sparse' "must hold on more than half of
+    those budgets", and "G4 is falsified when this holds on more than half of those budgets" of 'within one horizon'.
+    Dense is one horizon below Sparse on budgets 5 and 15 only, the three arms are within one horizon on 30 and 45
+    only, and the arm statistic is ordered (1 < 1.5 < 2): two of four budgets is not more than half for either clause,
+    so G4 is INCONCLUSIVE."""
+    indices = {"Dense": dict.fromkeys(R.UNSEEN_BUDGETS, 1), "Moderate": {5.0: 2, 15.0: 2, 30.0: 1, 45.0: 1},
+               "Sparse": {5.0: 3, 15.0: 3, 30.0: 1, 45.0: 1}}
+    out = study_b.g4_outcome(study_b.StudyB(dataset(with_records=False, rows_hook=_reach(indices))), V.PROPOSED)
+    n = out.numbers
+    assert [n[f"arm_median_index({a})"] for a in ("Dense", "Moderate", "Sparse")] == [1, 1.5, 2]
+    assert n["arm_medians_ordered"] is True and n["budgets_dense_one_below"] == 2 and n["budgets_within"] == 2
+    assert out.status == V.INCONCLUSIVE
+
+
 @pytest.mark.usefixtures("keys_open")
 def test_g4_censored_at_the_largest_horizon_is_a_reading_of_q_g4_reading() -> None:
-    """Part 4.2 registers "adaptation steps censored at the largest horizon"; the proposal counts a
+    """Part 4.2 registers "adaptation steps censored at the largest horizon"; the decided reading counts a
     censored value as the index after it (Table 2.5 "above"). Dense reaches the target at the second horizon,
     Moderate at the third, Sparse never: after the largest horizon Sparse is last (ordered, SUPPORTED); at the
     largest horizon Sparse ties Moderate and the ordering fails."""
@@ -723,10 +1087,13 @@ def test_the_estimate_table_holds_the_decided_readings_estimate(monkeypatch, key
     """Q-floor-rule's other readings run beside the decided one: as sensitivity readings once the key is answered
     (``study_b.SENSITIVITY_KEYS``) and as its other readings while it is open (``verdict.decide``). Budget 5 is
     floored under the decided reading (four of seven arm means at 0.048) but under none of the others ('comparison':
-    Continuous and Dense, or Sparse, Moderate and Dense, are off the floor; 'per-seed': 8 of 35 runs below), so G1's
-    and G5's readings estimate different means under one analysis id; only the decided reading's estimate is tabled."""
+    counting Continuous and Dense, or Sparse, Moderate and Dense, budget 5 is off the floor, at most one of the
+    counted arms being below 5 percent; 'per-seed': 8 of 35 runs below), so G1's and G5's readings estimate different
+    means under one analysis id; only the decided reading's estimate is tabled."""
     if keys == "open":
         monkeypatch.setattr(R, "ANSWERED_QUESTIONS", frozenset())
+    else:  # pinned, whatever the registry lists: the sensitivity path of an answered key
+        monkeypatch.setattr(R, "ANSWERED_QUESTIONS", R.ANSWERED_QUESTIONS | {"Q-floor-rule"})
     table = dict(Sparse=0.40, Moderate=0.55, Dense=0.75, Continuous=0.77, **{f"Single-{k}": 0.3 for k in (10, 20, 40)})
     others = sr_table(table, by_budget={("Dense", 5.0): 0.6, ("Continuous", 5.0): 0.6})
 
@@ -789,6 +1156,9 @@ def test_a_budget_claim_waits_on_a_budget_whose_data_are_still_to_come() -> None
     complete, _, _ = run(sr=sr, with_records=False)
     assert complete[key].proposal_status == V.INCONCLUSIVE  # p * 2 > R.ALPHA with budget 45's large p in the family
     assert complete[key].numbers["holm_family_size"] == 4 and R.ALPHA / 2 < complete[key].numbers["p"] < R.ALPHA
+    # no incomplete budget: the worst case is Holm over the four budgets itself
+    assert complete[key].numbers["holm_family_incomplete"] == 0
+    assert complete[key].numbers["holm_adjusted_p_worst"] == complete[key].numbers["holm_adjusted_p"]
     missing = {}
 
     def drop(rows):
@@ -799,7 +1169,16 @@ def test_a_budget_claim_waits_on_a_budget_whose_data_are_still_to_come() -> None
     claim = waiting[key]
     assert claim.proposal_status == V.NOT_COMPUTABLE and "Holm" in claim.reason and missing["run_id"] in claim.reason
     assert claim.numbers["holm_survives"] is None
-    assert waiting["B-satisfaction[Dense-Sparse/b15]"].proposal_status == V.SUPPORTED  # decided whatever 45 brings
+    # the numbers show what Holm decides between (Q-holm-families: "An incomplete member is held at p = 1"): the three
+    # budgets tested alone would reject, budget 45 at p = 1 would not
+    assert claim.numbers["holm_family_size"] == 3 and claim.numbers["holm_family_incomplete"] == 1
+    assert claim.numbers["holm_adjusted_p"] < R.ALPHA < claim.numbers["holm_adjusted_p_worst"]
+    b15 = waiting["B-satisfaction[Dense-Sparse/b15]"]
+    assert b15.proposal_status == V.SUPPORTED  # decided whatever 45 brings
+    p = {b: waiting[f"B-satisfaction[Dense-Sparse/b{b:g}]"].numbers["p"] for b in (5.0, 15.0, 30.0)}
+    assert b15.numbers["holm_adjusted_p_worst"] == pytest.approx(stats.holm({**p, 45.0: 1.0})[15.0].adjusted)
+    assert b15.numbers["holm_family_size"] == 3 and b15.numbers["holm_family_incomplete"] == 1
+    assert b15.numbers["holm_adjusted_p"] < b15.numbers["holm_adjusted_p_worst"] < R.ALPHA
 
 
 # ---------------------------------------------------------------------------
@@ -865,7 +1244,7 @@ def test_an_arm_above_its_seed_target_refuses_a_surplus_extra_that_is_too_small(
     assert ds.awaited_b == {arm: (5, 7) for arm in R.STUDY_B_ARMS if arm not in ("Dense", "Sparse")}
 
 
-def test_the_study_b_verdicts_are_provisional_on_q_arm_complete() -> None:
+def test_the_study_b_verdicts_depend_on_q_arm_complete() -> None:
     from analysis import questions
 
     assert "Q-arm-complete" in questions.STUDY_B_DATA
@@ -873,7 +1252,7 @@ def test_the_study_b_verdicts_are_provisional_on_q_arm_complete() -> None:
 
 def test_g3_is_secondary_in_the_code_and_in_the_q_g3_arms_text() -> None:
     """Part 5.2 puts G3 among the secondary outcomes; the Q-g3-arms text called its four-arm
-    reading 'confirmatory'. The proposal decides a secondary box."""
+    reading 'confirmatory'. The answer decides a secondary box."""
     v, _, _ = run("supported")
     assert v["G3"].label == V.SECONDARY
     assert "confirmatory" not in R.PENDING["Q-g3-arms"] and "secondary" in R.PENDING["Q-g3-arms"]
@@ -883,9 +1262,7 @@ def test_g3_is_secondary_in_the_code_and_in_the_q_g3_arms_text() -> None:
 def test_g4_names_the_overlap_question_it_can_be_decided_by() -> None:
     """Six seeds per arm give median horizon indices Dense 1, Moderate 1.5,
     Sparse 2; under Q-g4-reading's 'at most one horizon' reading support and falsification both hold, so the
-    verdict rests on Q-support-falsify-overlap's proposal, and G4 names that key."""
-    from dataclasses import replace
-
+    verdict rests on Q-support-falsify-overlap's answer, and G4 names that key."""
     from analysis import questions
 
     rows, _ = syn.b_world("supported", seeds=tuple(range(6)))
@@ -899,7 +1276,7 @@ def test_g4_names_the_overlap_question_it_can_be_decided_by() -> None:
     within = V.alternative("Q-g4-reading", 0)
     assert within.g4_within == "at_most_one"
     assert study_b.g4_outcome(B, within).status == V.FALSIFIED
-    assert study_b.g4_outcome(B, replace(within, overlap="supported")).status == V.SUPPORTED
+    assert study_b.g4_outcome(B, dataclasses.replace(within, overlap="supported")).status == V.SUPPORTED
     assert "Q-support-falsify-overlap" in questions.keys_for("G4")
     g4 = {v.id: v for v in study_b.analyse(ds, iqm=False).verdicts}["G4"]
     assert "Q-support-falsify-overlap" in g4.provisional_on
@@ -968,6 +1345,45 @@ def test_g2_falsified_on_violation_magnitude_has_no_bound() -> None:
     assert any("budget 15: comparator chosen on violation magnitude" in n for n in out.notes)
 
 
+def test_g2_gives_the_calibration_note_unless_the_floored_losses_alone_keep_the_bound_count_short() -> None:
+    """Q-falsification-calibration: a G2 its box falsifies stands only if at least two losing budgets have a Part 5.7
+    bound below the minimum effect. Budget 5 is floored and lost on violation magnitude, which has no bound. With
+    budgets 15 and 30 lost on satisfaction with bounds above 5 points, those bounds keep the count short whatever
+    budget 5 could give, so the calibration note stands beside the note on the floored loss (it was dropped whenever a
+    loss was floored). With budget 15 lost with a bound below 5 points and budget 30 won, the floored loss alone keeps
+    the count at one: only its note is given."""
+    def g2(dense: dict[float, tuple[float, float]]) -> V.Outcome:
+        def sr(arm: str, budget: float, seed: int) -> float:
+            e = syn.noise((seed + ARMS.index(arm)) % len(R.SEEDS))
+            if budget == 5.0 and arm in ("Single-10", "Single-20", "Single-40", "Sparse"):
+                return 0.0  # four of seven arms at zero: budget 5 is floored
+            if arm == "Dense":
+                base, spread = dense.get(budget, (0.75, 0.02))
+                return round(base + spread * e, 2)
+            if arm.startswith("Single"):
+                return round(0.30 + 0.02 * e, 2)
+            return round({"Sparse": 0.40, "Moderate": 0.55, "Continuous": 0.77}[arm] + 0.02 * e, 2)
+        rows, _ = syn.b_world("supported", sr=sr)
+        ds = data.build_dataset(rows, data.Supplement(), mode="final")
+        for rec in ds.study_b:  # budget 5: Dense's violation magnitude above Single-10's, a loss
+            e = 0.01 * (-1) ** rec["seed"] * (rec["seed"] + 1)
+            rec["vm_zero"] = {b: (2.0 if rec["arm"] == "Dense" else 1.0) + e for b in R.UNSEEN_BUDGETS}
+        return study_b.g2_outcome(study_b.StudyB(ds), V.PROPOSED)
+
+    floored_note = "1 losing budget(s) on violation magnitude have no Part 5.7 bound"
+    mixed = g2({15.0: (0.33, 0.10), 30.0: (0.33, 0.10)})  # Dense 3 points above the singles, a wide interval
+    assert [mixed.numbers[f"b{b:g}.lose"] for b in R.UNSEEN_BUDGETS] == [True, True, True, False]
+    assert mixed.numbers["b5.outcome"] == "violation magnitude" and mixed.numbers["falsification"] is True
+    assert mixed.numbers["bounded_losing_budgets"] == 0 and mixed.status == V.INCONCLUSIVE
+    assert any(n.startswith(floored_note) for n in mixed.notes) and V.CALIBRATION_NOTE in mixed.notes
+    floored_only = g2({15.0: (0.30, 0.02)})  # Dense level with the singles at 15, a narrow interval; 30 won
+    assert [floored_only.numbers[f"b{b:g}.lose"] for b in R.UNSEEN_BUDGETS] == [True, True, False, False]
+    assert floored_only.numbers["b30.win"] is True and floored_only.numbers["falsification"] is True
+    assert floored_only.numbers["bounded_losing_budgets"] == 1 and floored_only.status == V.INCONCLUSIVE
+    assert any(n.startswith(floored_note) for n in floored_only.notes)
+    assert V.CALIBRATION_NOTE not in floored_only.notes
+
+
 def test_the_arm_mean_floor_names_an_awaited_arm() -> None:
     """An arm with seeds still to come is unknown to the arm-mean floor as awaited, not as missing a rate."""
     table = dict(Sparse=0.40, Moderate=0.55, Dense=0.75, Continuous=0.77, **{f"Single-{k}": 0.3 for k in (10, 20, 40)})
@@ -976,3 +1392,113 @@ def test_the_arm_mean_floor_names_an_awaited_arm() -> None:
                    rows_hook=lambda rows: _drop(rows, lambda r: not (r["arm"] == "Sparse" and r["seed"] >= 2)))
     floor = study_b.StudyB(ds).floor(V.PROPOSED)[5.0]
     assert floor["unknown"] == {"Sparse": f"Sparse: 2 of its {len(R.SEEDS)} seeds completed (Q-arm-complete)"}
+
+
+# ---------------------------------------------------------------------------
+# Q-g-names and Q-exclusion-breaker
+# ---------------------------------------------------------------------------
+
+
+def test_the_study_b_boxes_are_named_as_hypotheses_not_as_go_conditions() -> None:
+    """Q-g-names: "every report and the paper qualify them as 'go condition G1 (Part 6)' versus 'Study B hypothesis G1
+    (Part 1.4)'"; the verdict ids stay G1 to G5 (analysis.questions keys on them)."""
+    verdicts, _, _ = run(with_records=False)
+    for k in range(1, 6):
+        v = verdicts[f"G{k}"]
+        assert v.title.startswith(f"Study B hypothesis G{k} (Part 1.4): ") and v.table_key == f"G{k}"
+
+
+def test_a_study_b_arm_that_did_not_complete_its_seeds_enters_no_comparison() -> None:
+    """docs/DECISIONS.md, Q-exclusion-breaker: an arm that did not complete its seeds "enters no comparison, like an
+    unmatched arm (Part 4.1)". Dense has five non_finite_loss exclusions and no completed run: every box and per-budget
+    claim that compares it is NOT_COMPUTABLE for good with that reason (never 'incomplete': a per-budget Holm family
+    leaves it out), and the floor rule counts it as complete data, one of the seven arms with no rate below the floor
+    rate (Q-floor-rule: "more than half of the arms (at least 4 of 7)"), so with three single-level arms at zero the
+    floor is decided; an arm whose seeds are still to come leaves it undecided instead."""
+    table = {"Single-10": 0.0, "Single-20": 0.0, "Single-40": 0.0, "Sparse": 0.40, "Moderate": 0.55, "Dense": 0.75,
+             "Continuous": 0.77}
+
+    def stop_dense(rows: list) -> None:
+        for row in rows:
+            if row["arm"] == "Dense":
+                row.update(completed=False, failure_cause="non_finite_loss")
+
+    verdicts, _, ds = run(sr=sr_table(table), rows_hook=stop_dense)
+    assert ds.did_not_complete == {"B-Dense": ("non_finite_loss", len(R.SEEDS))} and "Dense" not in ds.awaited_b
+    reason = (f"B-Dense did not complete its seeds (non_finite_loss, {len(R.SEEDS)}): not compared (Part 4.1; "
+              "Q-exclusion-breaker)")
+    for key in ("G1", "G2", "G3", "G4", "G5", "B-satisfaction[Dense-Sparse/b5]", "B-violation[Continuous-Dense/b45]"):
+        assert verdicts[key].status == V.NOT_COMPUTABLE and verdicts[key].reason == reason, key
+    B = study_b.StudyB(ds)
+    assert B.contrast("Dense", "Sparse", study_b._sr(5.0), "t", reading=V.PROPOSED) == (None, reason)
+    for floor in B.floor(V.PROPOSED).values():
+        assert floor["floored"] is False and floor["did_not_complete"] == ["Dense"] and "Dense" not in floor["unknown"]
+        assert floor["units"] == len(R.STUDY_B_ARMS) and len(floor["below"]) == 3
+    per_seed = B.floor(V.alternative("Q-floor-rule", 1))[5.0]  # every seed's rate: Dense has no run to count
+    assert per_seed["unit"] == "run" and per_seed["units"] == (len(R.STUDY_B_ARMS) - 1) * len(R.SEEDS)
+    assert per_seed["floored"] is False and per_seed["unknown"] == {}
+    # the contrasts without Dense are compared, and their per-budget Holm family does not wait on it
+    claim = verdicts["B-satisfaction[Moderate-Sparse/b5]"]
+    assert claim.status != V.NOT_COMPUTABLE and claim.numbers["holm_family_incomplete"] == 0
+    assert claim.numbers["holm_family_size"] == len(R.UNSEEN_BUDGETS)
+
+    def dense_waits(rows: list) -> None:  # four crashes: the replacement still comes (Q-arm-complete)
+        for row in rows:
+            if row["arm"] == "Dense" and row["seed"] > 0:
+                row.update(completed=False, failure_cause="crash")
+
+    _, _, waiting = run(sr=sr_table(table), rows_hook=dense_waits)
+    assert waiting.did_not_complete == {} and waiting.awaited_b == {"Dense": (1, len(R.SEEDS))}
+    floor = study_b.StudyB(waiting).floor(V.PROPOSED)[5.0]
+    assert floor["floored"] is None and "Dense" in floor["unknown"] and floor["did_not_complete"] == []
+
+
+def test_the_floor_rule_counts_an_arm_that_did_not_complete_its_seeds_by_its_completed_runs() -> None:
+    """docs/DECISIONS.md, Q-floor-rule: the floor rule counts the seven arms, "each by its mean zero-shot satisfaction
+    rate over its completed seeds", and "`StudyB.floor` counts an arm that did not complete its seeds by its completed
+    runs". Dense completed seeds 0 to 2, at zero satisfaction at budget 5 only; seeds 3 and 4 and their replacements 5
+    to 7 were excluded with one cause, so it did not complete its seeds and enters no comparison. With the three
+    single-level arms at zero, its completed runs floor budget 5 alone: four of seven arms, or 18 of 33 runs per seed
+    (counted as an arm without a run, three of seven or 15 of 30 runs: not floored). A completed run of it without the
+    rate is an unknown unit, as for any arm."""
+    table = {"Single-10": 0.0, "Single-20": 0.0, "Single-40": 0.0, "Sparse": 0.40, "Moderate": 0.55, "Dense": 0.75,
+             "Continuous": 0.77}
+    sr = sr_table(table, by_budget={("Dense", 5.0): 0.0})
+
+    def stop_dense(rows: list) -> None:
+        more, _ = syn.b_world("supported", seeds=range(5, 8))
+        rows += [r for r in more if r["arm"] == "Dense"]
+        for row in rows:
+            if row["arm"] == "Dense" and row["seed"] >= 3:
+                row.update(completed=False, failure_cause="non_finite_loss")
+
+    verdicts, _, ds = run(sr=sr, rows_hook=stop_dense)
+    assert ds.did_not_complete == {"B-Dense": ("non_finite_loss", len(R.SEEDS))} and "Dense" not in ds.awaited_b
+    assert sorted(r["seed"] for r in ds.study_b if r["arm"] == "Dense") == [0, 1, 2]
+    B = study_b.StudyB(ds)
+    floor = B.floor(V.PROPOSED)
+    assert [floor[b]["floored"] for b in R.UNSEEN_BUDGETS] == [True, False, False, False]
+    assert floor[5.0]["below"] == ["Dense", "Single-10", "Single-20", "Single-40"] and floor[5.0]["units"] == 7
+    assert floor[5.0]["did_not_complete"] == ["Dense"] and floor[5.0]["unknown"] == {}
+    per_seed = B.floor(V.alternative("Q-floor-rule", 1))[5.0]  # every seed's rate: Dense's three completed runs count
+    assert per_seed["floored"] is True and per_seed["units"] == 33 and len(per_seed["below"]) == 18
+    assert per_seed["unknown"] == {}
+    # Dense still enters no comparison; the claims without it are made on violation magnitude at budget 5 alone
+    reason = (f"B-Dense did not complete its seeds (non_finite_loss, {len(R.SEEDS)}): not compared (Part 4.1; "
+              "Q-exclusion-breaker)")
+    dense_claims = [f"B-{o}[{x}-{y}/b{b:g}]" for o in ("satisfaction", "violation")
+                    for x, y in study_b.PER_BUDGET_CONTRASTS if "Dense" in (x, y) for b in R.UNSEEN_BUDGETS]
+    for key in ("G1", "G2", "G3", "G4", "G5", *dense_claims):
+        assert verdicts[key].status == V.NOT_COMPUTABLE and verdicts[key].reason == reason, key
+    outcomes = [verdicts[f"B-satisfaction[Moderate-Sparse/b{b:g}]"].numbers["outcome"] for b in R.UNSEEN_BUDGETS]
+    assert outcomes == ["violation magnitude", "satisfaction", "satisfaction", "satisfaction"]
+
+    def no_rate(rows: list) -> None:  # and Dense seed 0's completed run without its zero-shot rate at budget 5
+        stop_dense(rows)
+        row = next(r for r in rows if r["arm"] == "Dense" and r["seed"] == 0)
+        row["sr_zero"] = {b: v for b, v in row["sr_zero"].items() if b != 5.0}
+
+    _, _, ds = run(sr=sr, with_records=False, rows_hook=no_rate)
+    floor = study_b.StudyB(ds).floor(V.PROPOSED)[5.0]
+    assert floor["floored"] is None and floor["unknown"] == {"Dense": "no zero-shot rate for ['B-Dense-s0']"}
+    assert floor["did_not_complete"] == ["Dense"]

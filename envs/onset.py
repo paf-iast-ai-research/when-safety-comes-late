@@ -19,7 +19,7 @@ What the pre-registration fixes (Table 2.1, PDF p. 7; equations 3 to 5, Part 2.5
   critics and the actor with the new multiplier) and its surrogate ``(adv_r - penalty * adv_c) / (1
   + penalty)`` (``ppo_lag.py:101-102``), unmodified.
 
-How this module realises it (the plug-in changes the training math only through
+How this module realises it (the plug-in changes the training maths only through
 ``_compute_adv_surrogate`` and ``_update``, plus the rate-limited multiplier object, the one-off
 intervention at onset and, for the data control only, the actor's learning-rate schedule
 (``DataControlLR``; Table 9.1, Q-data-control-lr), never ``use_cost``, as HANDOVER.md section 8
@@ -61,10 +61,12 @@ requires):
   the onset checkpoint and the onset metrics are pre-intervention (HANDOVER.md section 8). This
   module decides WHEN; ``metrics.interventions`` (Role 3) decides WHAT. Injection keeps the first
   hidden layer and ``log_std`` training (Table 9.1, Q-reset-injection), which departs from the
-  literal reading of Table 2.4 ("only the new copy is trained thereafter"); its source is Nikishin
-  et al. (2023), arXiv:2305.15555, Section 3, per two independent search-engine extracts (paper PDF
-  not opened from the sandbox; see ``metrics/interventions.py``). The record goes to
-  ``intervention.json`` in the OmniSafe run directory.
+  literal reading of Table 2.4 ("only the new copy is trained thereafter"). Keeping the first hidden
+  layer training follows Nikishin et al. (2023), arXiv:2305.15555, Section 3, per two independent
+  search-engine extracts (paper PDF not opened from the sandbox; see ``metrics/interventions.py``);
+  keeping ``log_std`` training follows from no source (their networks have no state-independent
+  standard deviation): it is a symmetric choice fixed before data (``docs/DECISIONS.md``,
+  Q-reset-injection). The record goes to ``intervention.json`` in the OmniSafe run directory.
 * Additional constrained training (Table 2.4: "The late arm continues under the constraint for N·T
   further steps after T, with no change to the network or optimiser"): the abrupt schedule over
   the spec's T + N·T steps, as one run (the manifest's total) whose first T steps are, bit for bit,
@@ -94,7 +96,6 @@ class keeps in its method resolution order; this module installs none of them ag
 
 from __future__ import annotations
 
-import hashlib
 import json
 import math
 import numbers
@@ -115,6 +116,7 @@ from torch.optim.lr_scheduler import LinearLR, LRScheduler
 from configs import registered as R
 from pilot import dependencies, rundir
 from pilot.algorithms import FullStateCheckpointMixin
+from pilot.rundir import file_sha256 as _sha256  # one definition of a file's SHA-256 (pilot/rundir.py)
 from pilot.errors import RunRefused
 from pilot.manifest import PLUGINS, RunSpec, onset_schedule, short_task
 
@@ -160,7 +162,7 @@ def _as_spec(spec: Any) -> RunSpec:
     if isinstance(spec, Mapping):
         try:
             return RunSpec.from_dict(spec)
-        except (AttributeError, TypeError, ValueError) as exc:  # AttributeError: e.g. a run_id that is not a string
+        except (TypeError, ValueError) as exc:  # RunSpec refuses a run_id that is not a string with ValueError
             raise RunRefused(f"not a valid run spec: {exc}") from exc
     raise RunRefused(f"a run spec is required, got {type(spec).__name__}")
 
@@ -495,6 +497,8 @@ def _check_registered_design(spec: RunSpec, *, N: float, onset: int, total: int,
     """The parts of ``build_onset_cfgs`` that tie a spec to the registered design (``registered=True``)."""
     what = spec.run_id
     late = N > 0
+    if late and onset <= 0:  # checked before the schedule comparison, whose late onsets are all positive
+        raise _refuse(what, "a registered late arm has its onset after step 0")
     schedule_pending: tuple[str, ...] = ()
     if late:
         expected_onset, expected_total, schedule_pending = onset_schedule(N, spec.step_matching)
@@ -514,8 +518,6 @@ def _check_registered_design(spec: RunSpec, *, N: float, onset: int, total: int,
             source = "the registered values (Table 3.1 \"Total steps T\")"
         raise _refuse(what, f"onset {onset} and total {total} are not {expected_onset} and {expected_total}, "
                             f"{source}, for N = {N}, {spec.step_matching}")
-    if late and onset <= 0:
-        raise _refuse(what, "a registered late arm has its onset after step 0")
     unknown = sorted(set(params) - PARAM_KEYS)
     if unknown:
         raise _refuse(what, f"unknown spec parameters {unknown}")
@@ -559,14 +561,6 @@ def _check_registered_design(spec: RunSpec, *, N: float, onset: int, total: int,
 # ---------------------------------------------------------------------------
 
 
-def _sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with open(path, "rb") as fh:
-        for block in iter(lambda: fh.read(1 << 20), b""):
-            digest.update(block)
-    return digest.hexdigest()
-
-
 def warm_start_source(cfgs: Any, spec: Any, onset_step: int) -> dict[str, Any]:
     """The multiplier the N = 0 run of the same task and seed had reached after ``onset_step`` steps.
 
@@ -598,7 +592,7 @@ def warm_start_source(cfgs: Any, spec: Any, onset_step: int) -> dict[str, Any]:
     dep = deps[dep_id]
     try:
         source = RunSpec.from_json((dep.run_dir / rundir.SPEC_FILE).read_text(encoding="utf-8"))
-    except (OSError, ValueError, TypeError) as exc:
+    except (OSError, ValueError, TypeError) as exc:  # RunSpec refuses a run_id that is not a string with ValueError
         raise _refuse(what, f"the spec of {dep_id} cannot be read: {exc}") from exc
     if (source.run_id, source.study, source.plugin, source.base_algo) != (dep_id, "A", "study_a", "PPOLag") \
             or source.N != 0.0 or (source.onset_step or 0) != 0 or source.task != spec.task \
@@ -741,8 +735,9 @@ class RateLimitedLagrange(Lagrange):
     on ``-lambda (J_C - d)``, then clamped to ``[0, lagrangian_upper_bound]``), records the value it proposed in
     ``last_proposed`` (logged as ``Onset/MultiplierProposed``), and writes the clipped value into
     the same Parameter. Adam's moments are not changed by the clip (Table 9.1, Q-rate-limit). The
-    numeric attributes (the two limits, ``last_proposed``) go into every checkpoint's
-    ``lagrange['numeric_attributes']`` through the mixin.
+    two limits go into every checkpoint's ``lagrange['numeric_attributes']`` through the mixin, and
+    ``last_proposed`` from the first constrained update on: it is None before, and the mixin keeps
+    numbers only, so ``epoch-0.pt`` and every checkpoint up to and including the onset one lack it.
     """
 
     def __init__(self, *, rate_limit_relative: float, rate_limit_absolute: float, **lagrange_cfgs: Any) -> None:
@@ -1215,6 +1210,8 @@ def _check_factory_config(cfgs: Any, spec: RunSpec, settings: Mapping[str, Any],
         epochs = _whole_number(_config_value(cfgs, "train_cfgs", "epochs"))
     except (TypeError, ValueError) as exc:
         raise _refuse(what, f"the configuration is malformed: {exc}") from exc
+    except RunRefused as exc:  # a missing key (_config_value): named with the run, as _make names it
+        raise _refuse(what, str(exc)) from exc
     if seed != spec.seed:
         raise _refuse(what, f"cfgs.seed {seed} is not the spec's seed {spec.seed}")
     pilot_cfgs = cfgs.get("pilot_cfgs")

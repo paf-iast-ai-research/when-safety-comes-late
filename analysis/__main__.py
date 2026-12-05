@@ -17,12 +17,16 @@ the final analysis except to fix errors, each of which is recorded in Part 9."
   and ``--revision 1`` (a pilot-mode option, recorded in pilot mode only), and needs ``--surplus-extra E``
   (Part 5.5), which sets the seed target of each primary-comparison arm (Study A's N = 0 and N = 0.50
   arms on SafetyPointGoal1-v0 and the Study B arms; Q-arm-complete): an arm below its target is data
-  still to come, and the comparisons that need it are incomplete.
-* The supplement defaults to ``<ledger dir>/supplement`` (results/supplement_schema.py). A ``--supplement`` given
-  explicitly must be an existing directory (a typo would otherwise analyse no supplement records);
-  a missing default is reported on stderr and in the provenance (``supplement_dir_exists``).
+  still to come, and the comparisons that need it are incomplete, except those that what is already
+  decided leaves out for good (report.md's section on such arms names the cases), unless its exclusions
+  with one cause reached the target (it then did not complete its seeds and enters no comparison:
+  Q-exclusion-breaker; analysis.data.build_dataset).
+* The supplement defaults to ``<ledger dir>/supplement`` (``pilot.supplement.supplement_dir``, HANDOVER.md
+  section 8). A ``--supplement`` given explicitly must be an existing directory (a typo would otherwise analyse no
+  supplement records); a missing default is reported on stderr and in the provenance (``supplement_dir_exists``).
 * The output directory defaults to ``results/analysis/<mode>-<UTC>/`` and must not exist: an analysis
-  is never overwritten.
+  is never overwritten. It appears complete or not at all (``report.write``): an output that cannot be written
+  (a full disk) is a refusal, with nothing left at ``--out``.
 * Like ``python -m pilot go``, the command refuses a dirty tree and, after the analysis, any imported
   repository file the commit does not hold (pilot.provenance), so the report's commit is the code that
   produced it; HEAD moving during the run to a commit that changes loaded code, or the analysis code
@@ -106,6 +110,7 @@ def _inside(path: Path, parent: Path) -> bool:
 
 
 def parser() -> argparse.ArgumentParser:
+    """The command line of the module docstring."""
     p = argparse.ArgumentParser(prog="python -m analysis", description="The registered analysis (Parts 4 and 5).")
     p.add_argument("--mode", choices=("pilot", "final"), required=True,
                    help="pilot: the Part 5.8 test run on the pilot ledger; final: the registered runs")
@@ -124,6 +129,8 @@ def parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
+    """Run the command and return its exit status (EXIT_OK, EXIT_REFUSED with the refusal on stderr and nothing
+    written, EXIT_PILOT_MISMATCH or EXIT_PILOT_UNTESTED: the module docstring); a usage error exits 2 in argparse."""
     args = parser().parse_args(argv)
     try:
         return _run(args, list(sys.argv[1:] if argv is None else argv))
@@ -154,7 +161,7 @@ def _run(args: argparse.Namespace, argv: list[str]) -> int:
     from configs import registered as R
     from pilot import provenance
 
-    from analysis import data, records, report, stats
+    from analysis import data, records, report, stats, study_b
 
     ledger = Path(args.ledger)
     if not ledger.is_file():
@@ -244,28 +251,43 @@ def _run(args: argparse.Namespace, argv: list[str]) -> int:
         "recorded_cuts": list(dataset.cuts),
         "python": platform.python_version(), "numpy": numpy.__version__, "scipy": scipy.__version__,
     }
-    written = report.write(result, out)
+    try:
+        written = report.write(result, out)
+    except OSError as exc:  # report.write leaves nothing at out
+        raise CliError(f"the outputs could not be written to {out} ({exc}); nothing is written") from None
     print(f"wrote {len(written)} files to {out}")
     if result.problems:
-        print(f"{len(result.problems)} data problems (the ledger and the supplement disagree, a record is "
-              "inconsistent or of another checkpoint or C_ID, or rule 1 selects another checkpoint): "
-              f"see {out / 'report.md'}", file=sys.stderr)
+        print(f"{len(result.problems)} {report.DATA_PROBLEMS}: see {out / 'report.md'}", file=sys.stderr)
+    # report.md's sections on these arms name the cases in which what is already decided leaves a comparison out
+    # for good
     if result.awaited:
         print(f"{len(result.awaited)} registered, uncut Study A arms have no completed run: the comparisons and Holm "
-              f"families that need them are incomplete; see {out / 'report.md'}", file=sys.stderr)
+              f"families that need them are incomplete, except the comparisons already left out for good; see "
+              f"{out / 'report.md'}", file=sys.stderr)
     if result.awaited_b:
         print(f"{len(result.awaited_b)} Study B arms are below their seed target (Q-arm-complete): the comparisons that "
-              f"need them are incomplete; see {out / 'report.md'}", file=sys.stderr)
+              f"need them are incomplete, except those already left out for good; see {out / 'report.md'}",
+              file=sys.stderr)
         for line in result.awaited_b:
             print(f"  {line}", file=sys.stderr)
     if result.awaited_a:
         print(f"{len(result.awaited_a)} Study A arms are below their seed target (Q-arm-complete): the comparisons that "
-              f"need them are incomplete; see {out / 'report.md'}", file=sys.stderr)
+              f"need them are incomplete, except those already left out for good; see {out / 'report.md'}",
+              file=sys.stderr)
         for line in result.awaited_a:
             print(f"  {line}", file=sys.stderr)
+    if result.did_not_complete:
+        print(f"{len(result.did_not_complete)} arms did not complete their seeds (Q-exclusion-breaker): they enter no "
+              f"comparison; see {out / 'report.md'}", file=sys.stderr)
+        for line in result.did_not_complete:
+            print(f"  {line}", file=sys.stderr)
     for v in result.verdicts:
-        if v.group.startswith(("Study A: primary", "Study A: hypotheses", "Study B: primary", "Study B: hypotheses")):
+        if v.group.startswith(("Study A: primary", "Study A: hypotheses")):
             print(f"  {v.id}: {v.display_status} ({v.label})")
+        elif v.group.startswith(("Study B: primary", "Study B: hypotheses")):
+            # Q-g-names: "Study B hypothesis G1 (Part 1.4)", never a bare G1 beside the go conditions G1 to G4 (Part 6)
+            # that a pilot-mode mismatch below names "go condition G1"
+            print(f"  {study_b.hypothesis_name(v.id)}: {v.display_status} ({v.label})")
     if result.pilot_mismatches:
         print("the analysis and the go report disagree:", file=sys.stderr)
         for m in result.pilot_mismatches:

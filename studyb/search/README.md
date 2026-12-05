@@ -68,20 +68,24 @@ pilot's two Study B runs too, Q-search-before-pilot below).
    names), its reference list and its "cited by" lists in Google Scholar and Semantic Scholar, each
    with `of_work` = that work's citation text; if Google Scholar refuses access to one, screen its
    Semantic Scholar list alone and write `Google Scholar refused` in that row's `notes`; (4) the
-   reference list of every other work you take to full text, a known work of Table C.1 included (for
-   Yao et al. that is the first list). Log each list in `citations_log.csv` (`items_reported`: the
-   list's length as the source shows it; `items_screened`: the same number; `export_file` as in step
-   3) and its screened items in `screened/citations__<list_id>.csv`.
+   reference list of every other work you take to full text, each of the three known works of Table
+   C.1 included, as you read them in full for step 2 (for Yao et al. that is the first list). Log
+   each list in `citations_log.csv` (`list_id`: a name of your choice, unique, made of lower-case
+   letters, digits, `_` or `-` and starting with a letter or digit; `items_reported`: the list's
+   length as the source shows it, the number of entries it shows, not Google Scholar's approximate
+   'Cited by N'; `items_screened`: the same number; `export_file` as in step 3) and its screened
+   items in `screened/citations__<list_id>.csv`.
 5. Screen in two stages: title and abstract (every result, in `screened/`, its `stage1_decision`),
    then the full text of anything that might meet the inclusion criterion. Every work that reaches
    the full text gets a row of `search_record.csv`, whatever it shows, with the reason for its
    classification and the exclusion clause that applies (`none` if none does; never on a `yes` row).
 6. Apply the decision rule (Table C.1 "Decision") in `decision.json`: `{"outcome": "none" |
    "partial" | "included", "amendment": "<id>" or null, "date": "YYYY-MM-DD", "searcher":
-   "<name>"}`, dated on or after every search and every classification. A partial overlap or an
-   included work is recorded by amendment: `amendment` is the `id` of the `analysis/AMENDMENTS.json`
-   entry that records it (a Table 9.1 row ratified by the group), exactly as written there; it is null
-   for "none" (Q-search-before-pilot). State the outcome in one sentence at the end of `search_log.md`.
+   "<name>"}`, dated on or after every search, every citation list screened and every
+   classification. A partial overlap or an included work is recorded by amendment: `amendment` is
+   the `id` of the `analysis/AMENDMENTS.json` entry that records it (a Table 9.1 row ratified by the
+   group), exactly as written there; it is null for "none" (Q-search-before-pilot). State the
+   outcome in one sentence at the end of `search_log.md`.
 7. Run `python -m studyb.search check` until it reports `complete: True`, commit the record, report
    the outcome to the group, and give the path to the pilot owner for Table 9.0, all before the
    pilot's Study B runs start.
@@ -111,6 +115,8 @@ plug-ins `study_b` and `unconstrained_ppo` (software verification, not Study B r
 scripts/determinism_check.py, outside the scheduler's gate). If the outcome is "partial", the
 amendment that narrows Study B's claims is ratified and committed (a Table 9.1 row with an
 `analysis/AMENDMENTS.json` entry whose `id` is decision.json's `amendment`) before those runs start;
-the scheduler holds them until it finds that entry in the `analysis/AMENDMENTS.json` committed with
-the record. If the outcome is "included", Study B is withdrawn by amendment and none of its runs,
-pilot runs included, is launched.
+the scheduler holds them until that entry, in the `analysis/AMENDMENTS.json` committed with the
+record, is ratified and recorded: its `commit` names a commit of HEAD's history, the commit that
+records the group's ratification (null until then; `pilot.scheduler.ratified_amendment_problem`). If
+the outcome is "included", Study B is withdrawn by amendment and none of its runs, pilot runs
+included, is launched.

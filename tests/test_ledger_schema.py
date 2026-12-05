@@ -13,8 +13,9 @@ Run from the repository root with:
 # same commit; both are covered by the same Part 9 amendment, and
 # results/ledger_schema.sha256 is re-recorded with it. The corrections of
 # 2026-10-01, decided 2026-10-02 (X-ledger-schema-amendment,
-# docs/DECISIONS.md) and to be ratified with the other decisions, and those
-# of 2026-10-02 that follow the decisions of that day are listed in
+# docs/DECISIONS.md) and to be ratified with the other decisions, those of
+# 2026-10-02 that follow the decisions of that day, and those of 2026-11-17
+# after a review of the committed schema are listed in
 # docs/ledger_schema_memo.md, "Changes since the freeze".
 
 from __future__ import annotations
@@ -23,8 +24,10 @@ import hashlib
 import math
 import os
 import re
+from collections import UserDict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, Dict, Optional
 
 import pandas as pd
@@ -673,6 +676,12 @@ def test_registered_values_match_the_registered_design() -> None:
 
     assert schema.VALID_TASKS == set(R.TASKS_STUDY_A) | set(R.TASKS_STUDY_B)
     assert schema.VALID_STUDY_A_NS == set(R.ONSET_FRACTIONS)
+    assert schema.VALID_ONSET_SHAPES == set(R.ONSET_SHAPES)
+    assert schema.VALID_STEP_MATCHING == set(R.STEP_MATCHING_CONTROLS)
+    assert schema.VALID_TREATMENTS == set(R.TREATMENTS)
+    assert schema.VALID_CONTROLLERS == (
+        set(R.CONTROLLER_VARIANTS) | {R.PID_VARIANT}
+    )
     assert schema.VALID_UNSEEN_BUDGETS == set(R.UNSEEN_BUDGETS)
     assert schema.VALID_FEWSHOT_HORIZONS == set(R.FEWSHOT_HORIZONS)
     assert schema.SATISFACTION_TARGET == R.SATISFACTION_TARGET
@@ -805,6 +814,20 @@ def test_adapt_steps_of_a_cut_continuation() -> None:
         )
 
 
+def test_adapt_steps_at_a_budget_without_rates_is_not_checked() -> None:
+    """Only a budget whose horizons sr_fewshot holds is checked against its
+    rates; at another budget adapt_steps is a horizon or the largest
+    horizon + 1, as without sr_fewshot."""
+    row = LedgerRow(
+        **payload_b(
+            sr_fewshot={"5.0_200000": 0.5, "5.0_500000": 0.85,
+                        "5.0_1000000": 0.9},
+            adapt_steps={5.0: 500_000, 15.0: 1_000_001},
+        )
+    )
+    assert row.adapt_steps == {5.0: 500_000, 15.0: 1_000_001}
+
+
 @pytest.mark.parametrize("value", [-0.1, 1.1])
 def test_satisfaction_rates_bounded(value: float) -> None:
     message = "less than or equal to 1" if value > 1 else "greater than or"
@@ -838,6 +861,66 @@ def test_sr_fewshot_budget_must_be_unseen(key: str) -> None:
 def test_sr_fewshot_key_must_be_canonical(key: str) -> None:
     with pytest.raises(ValueError, match="canonical spelling"):
         LedgerRow(**payload_b(sr_fewshot={key: 0.5}))
+
+
+@pytest.mark.parametrize(
+    "key, message",
+    [
+        ("abc_200000", "budget must be numeric"),
+        ("5.0_abc", "horizon must be int"),
+    ],
+)
+def test_sr_fewshot_key_parts_must_be_numbers(key: str, message: str) -> None:
+    with pytest.raises(ValueError, match=message):
+        LedgerRow(**payload_b(sr_fewshot={key: 0.5}))
+
+
+@pytest.mark.parametrize(
+    "sr_fewshot, adapt_steps",
+    [
+        ({"5.0_200000": 0.5, "5.0_1000000": 0.9}, {5.0: 1_000_000}),
+        ({"5.0_500000": 0.9}, {5.0: 500_000}),
+        ({"5.0_500000": 0.9, "5.0_1000000": 0.95}, {5.0: 500_000}),
+        ({"5.0_200000": 0.5, "5.0_500000": 0.85}, {5.0: 500_000}),
+        ({"5.0_1000000": 0.9}, None),
+        (
+            {
+                **{f"15.0_{h}": 0.9 for h in (200_000, 500_000, 1_000_000)},
+                "5.0_500000": 0.9,
+            },
+            None,
+        ),
+    ],
+)
+def test_sr_fewshot_holds_the_horizons_of_one_continuation(
+    sr_fewshot: Dict[str, float], adapt_steps: Optional[Dict[float, int]]
+) -> None:
+    """Q-studyb-eval: a budget's continuation is read at Table 2.5's three
+    horizons, or at the first alone under Part 6.1 cut 3 ("keeping only the
+    first horizon"); any other set is refused, even with the adapt_steps its
+    rates would give."""
+    with pytest.raises(ValueError, match="horizons of one continuation"):
+        LedgerRow(
+            **payload_b(sr_fewshot=sr_fewshot, adapt_steps=adapt_steps)
+        )
+
+
+def test_each_budget_holds_its_own_continuations_horizons() -> None:
+    """The rule holds per budget: each budget's continuation is opened with
+    its own specification, full or cut (pilot.enrichment._fewshot_specs)."""
+    sr_fewshot = {
+        **{
+            f"5.0_{h}": rate
+            for h, rate in zip((200_000, 500_000, 1_000_000),
+                               FEWSHOT_RATES[5.0])
+        },
+        "15.0_200000": 0.9,
+    }
+    row = LedgerRow(
+        **payload_b(sr_fewshot=sr_fewshot,
+                    adapt_steps={5.0: 500_000, 15.0: 200_000})
+    )
+    assert row.sr_fewshot == sr_fewshot
 
 
 def test_string_keys_for_float_fields_are_accepted() -> None:
@@ -885,6 +968,17 @@ def test_malformed_list_map_is_a_validation_error(value: Any) -> None:
             LedgerRow(**payload_b(**{field: value}))
 
 
+@pytest.mark.parametrize("value", ["5.0", 0.5])
+def test_non_map_value_is_a_validation_error(value: Any) -> None:
+    """A value that is neither a mapping nor a list or tuple of pairs is
+    returned unchanged for Pydantic to refuse: a ValueError, which the
+    callers catch."""
+    for field in ("sr_zero", "sr_fewshot", "adapt_steps",
+                  "per_level_multipliers"):
+        with pytest.raises(ValueError, match="valid dictionary"):
+            LedgerRow(**payload_b(**{field: value}))
+
+
 @pytest.mark.parametrize("field", ["sr_zero", "sr_fewshot", "adapt_steps"])
 def test_unhashable_list_map_key_is_a_validation_error(field: str) -> None:
     """A raw TypeError would escape Pydantic and the callers' ValueError."""
@@ -929,9 +1023,48 @@ def test_float_key_spelling_with_underscore_or_space_rejected(
         LedgerRow(**payload_b(sr_zero={key: 0.5}))
 
 
+@pytest.mark.parametrize("key", ["abc", None])
+def test_non_numeric_float_key_rejected(key: Any) -> None:
+    """float() raises ValueError for 'abc' and TypeError for None; both are
+    refused as a ValueError, since a raw TypeError would escape Pydantic and
+    the callers' ValueError."""
+    with pytest.raises(ValueError, match="keys must be numeric"):
+        LedgerRow(**payload_b(sr_zero={key: 0.5}))
+
+
 def test_bool_map_key_rejected() -> None:
     with pytest.raises(ValueError, match="keys must be numeric"):
         LedgerRow(**payload_b(per_level_multipliers={True: 0.3}))
+
+
+@pytest.mark.parametrize("mapping", [MappingProxyType, UserDict])
+@pytest.mark.parametrize(
+    "field, value, message",
+    [
+        ("sr_zero", {"5": 0.1, "5.0": 0.9}, "equal after float coercion"),
+        ("sr_zero", {"1_5": 0.3}, "keys must be numeric"),
+        ("sr_zero", {" 5.0": 0.3}, "keys must be numeric"),
+        ("sr_zero", {b"5.0": 0.3}, "must not be bytes"),
+        ("sr_fewshot", {b"5.0_200000": 0.5}, "must not be bytes"),
+        ("per_level_multipliers", {True: 0.3}, "keys must be numeric"),
+    ],
+)
+def test_any_mapping_meets_the_key_checks(
+    mapping: Any, field: str, value: Dict[Any, Any], message: str
+) -> None:
+    """Pydantic's lax dict validation accepts any mapping as it is, so a
+    mapping that is not a dict is read as its items and meets the checks a
+    dict meets: no key is silently merged or misread."""
+    with pytest.raises(ValueError, match=message):
+        LedgerRow(**payload_b(**{field: mapping(value)}))
+
+
+def test_a_valid_mapping_is_read_as_a_dict() -> None:
+    row = LedgerRow(
+        **payload_b(sr_zero=MappingProxyType({"5.0": 0.42, 15: 0.61}))
+    )
+    assert row.sr_zero == {5.0: 0.42, 15.0: 0.61}
+    assert type(row.sr_zero) is dict
 
 
 # ---------------------------------------------------------------------------
@@ -1069,8 +1202,8 @@ def test_lambda_at_selection_needs_the_checkpoints_multiplier() -> None:
 def test_failed_run_cannot_carry_matching_results(
     fields: Dict[str, Any],
 ) -> None:
-    """A failed run is excluded and repeated with the next seed (Part 5);
-    it never enters the matched comparison."""
+    """A failed run is excluded and repeated with the next unused seed
+    (Part 5.6); it never enters the matched comparison."""
     with pytest.raises(ValueError, match="completed=False cannot have"):
         LedgerRow(**failed(payload_a(**fields)))
 
@@ -1241,9 +1374,9 @@ def test_writes_are_atomic(
         raise OSError("disk full")
 
     monkeypatch.setattr(schema.pq, "write_table", crash)
-    with pytest.raises(OSError):
+    with pytest.raises(OSError, match="disk full"):
         append_to_ledger(make_study_a_row(seed=1), tmp_ledger)
-    with pytest.raises(OSError):
+    with pytest.raises(OSError, match="disk full"):
         write_enrichment(
             make_study_a_row().run_id,
             {**matched_fields(), "gap_hazard": 1.0},
@@ -1500,6 +1633,8 @@ def test_enrichment_rejects_schema_mismatch(tmp_ledger: Path) -> None:
         ({"sr_zero": {20.0: 0.5}}, "not in unseen budgets"),
         ({"sr_zero": {5.0: 1.5}}, "less than or equal to 1"),
         ({"sr_zero": {"5": 0.1, "5.0": 0.9}}, "equal after float coercion"),
+        ({"sr_zero": MappingProxyType({"5": 0.1, "5.0": 0.9})},
+         "equal after float coercion"),
         ({"sr_zero": [1, 2, 3]}, "list of \\(key, value\\) pairs"),
         ({"sr_fewshot": {"5_200000": 0.5}}, "canonical spelling"),
         ({"adapt_steps": {5.0: 200_000}}, "does not follow from sr_fewshot"),

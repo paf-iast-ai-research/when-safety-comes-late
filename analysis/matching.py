@@ -32,9 +32,9 @@ The rules, as the pre-registration numbers them (p. 14):
      not compared, and the tolerance is not widened for it" -> ``unmatched_status``.
   7  "repeated twice ... labelled exploratory: once with tolerance 5.0, and once with every arm's
      final checkpoint in place of the selected one" -> ``apply_rules`` accepts R.SENSITIVITY_TOLERANCE
-     (``TOLERANCES``) and a ``cost_of`` for the final-checkpoint cost. Rule 7 (b) is the final-checkpoint
-     estimand of Part 4.1.1 ("whatever the in-distribution cost"): no matching filter applies
-     (analysis.study_a); ``apply_rules(cost_of=...)`` reports how the final checkpoints would match.
+     (``TOLERANCES``) for rule 7 (a). Rule 7 (b) is the final-checkpoint estimand of Part 4.1.1
+     ("whatever the in-distribution cost"): no matching filter applies, so ``apply_rules`` is not run on
+     final-checkpoint costs (analysis.study_a: ``StudyA.compared`` returns None for it).
 
 Analysis questions as answered in Table 9.1: Q-threshold-arithmetic (sample SD, infeasible iff SD > 10,
 rules 3 and 5 inclusive, the means and their difference compared after rounding to 1e-4, the SD after
@@ -178,9 +178,11 @@ class Arithmetic:
     decimals: Optional[int] = THRESHOLD_DECIMALS
 
     def rounded(self, value: float) -> float:
+        """``value`` rounded to ``decimals`` (the means and their difference), or as it is when ``decimals`` is None."""
         return value if self.decimals is None else round(value, self.decimals)
 
     def at_most(self, value: float, limit: float) -> bool:
+        """Rules 3 and 5: ``value``, rounded (``rounded``), <= ``limit``, or < ``limit`` when not ``inclusive``."""
         value = self.rounded(value)
         return value <= limit if self.inclusive else value < limit
 
@@ -317,6 +319,7 @@ class TaskMatch:
     arms: tuple[ArmMatch, ...]
 
     def arm(self, arm_key: str) -> Optional[ArmMatch]:
+        """The reference or other arm of the task whose ``arm_id`` is ``arm_key``; None when the task has none."""
         for arm in (self.reference, *self.arms):
             if arm is not None and arm.arm_id == arm_key:
                 return arm
@@ -374,7 +377,9 @@ def apply_rules(
     """Rules 2 to 6 on the completed Study A rows, per task; {task: TaskMatch}.
 
     ``cost_of(row)`` gives a run's selected-checkpoint evaluation cost (default: the measurement
-    cost, Q-matched-cost-set; rule 7 (b) passes the final checkpoint's cost). Every completed seed
+    cost, Q-matched-cost-set; analysis.study_a's ``StudyA.matching`` passes its reading's cost field,
+    the measurement cost or the selection-set cost at the match, and None for a run whose stored
+    matched step rule 1 does not re-check; rule 7 (b) applies no matching). Every completed seed
     counts (Q-surplus-in-analysis). A missing or non-finite cost (``usable_cost``) makes the task or
     the arm ``incomplete``; nothing is dropped (Part 5.6: "No run is excluded on the basis of its
     results"). Rule 3 is decided first: it does not need the reference SD, so a task whose reference

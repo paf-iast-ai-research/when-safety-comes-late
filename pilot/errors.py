@@ -60,7 +60,8 @@ def allow_pending(flag: bool = True) -> Iterator[None]:
 
 
 def open_keys(*keys: str) -> tuple[str, ...]:
-    """The given PENDING keys that the amendment log has not answered (KeyError for an unknown key)."""
+    """The given PENDING keys that are open: not in ANSWERED_QUESTIONS, so the code does not implement
+    their answer yet (``R.is_open``; KeyError for an unknown key)."""
     from configs import registered as R
 
     return tuple(k for k in keys if R.is_open(k))  # R.is_open raises KeyError for a key not in PENDING
@@ -75,5 +76,6 @@ def require_answered(*keys: str, what: str) -> None:
     if still_open and not _PENDING_ALLOWED:
         raise PendingQuestionError(
             f"{what} depends on open pre-registration questions {', '.join(still_open)} "
-            "(configs/registered.py PENDING; HANDOVER.md section 9); it waits for the amendment log"
+            "(configs/registered.py PENDING; HANDOVER.md section 9); it waits until the code implements their "
+            "answers (configs/registered.py ANSWERED_QUESTIONS; docs/DECISIONS.md)"
         )

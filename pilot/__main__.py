@@ -16,15 +16,21 @@ Owner: pilot owner (Role 1). Commands:
   allocate      record the machine-hour allocation H (before any pilot run is launched; refused once a registered run
                 has started)
   go            compute go conditions G1 to G4 (Part 6) and the Table 8.1 values from the pilot
-  surplus       the surplus-seed rule of Part 5.5
+  surplus       the surplus-seed rule of Part 5.5, for the design in force (--cuts K: after the committed cuts
+                of Part 6.1)
 
 Exit status: 0 done (``enrich`` also prints what it left waiting for its data); 1 an expected
-failure (a bad value, a missing file, a refused write, a scheduler state that cannot be read, a git
-command that fails, an unstable simulation the harness reports, another role's code not in the
-repository yet); 2 a usage error or a refused provenance check (a CliError; nothing more is written,
-though ``enrich`` keeps the rows it wrote before the refusal); 3 refused by an open pre-registration
-question or a refusing step (``pilot.errors.RunRefused``, e.g. ``PendingQuestionError``): the step
-waits for the amendment log, nothing it depends on is written; 130 interrupted (Ctrl-C, e.g. to stop
+failure (a bad value, a file missing or a write refused below the command line's own checks, e.g.
+``surplus`` without pilot/allocation.json or ``allocate`` once it is recorded, a scheduler state that
+cannot be read, a git command that fails, an unstable simulation the harness reports, another role's
+code not in the repository yet); 2 a usage error, an input missing or a once-only output existing
+that the command line checks itself (e.g. ``enrich``'s ledger, ``go --moderate``,
+``g4-measure --out``), or a refused provenance check (a CliError; nothing more is written, though
+``enrich`` keeps the rows it wrote before the refusal, and the queueing actions of ``schedule`` the
+runs they queued before the code that computed them was checked again, ``_check_queueing_code``); 3
+refused by an open pre-registration question or a refusing step (``pilot.errors.RunRefused``, e.g.
+``PendingQuestionError``): the step waits until the code implements the answer (configs/registered.py
+ANSWERED_QUESTIONS), nothing it depends on is written; 130 interrupted (Ctrl-C, e.g. to stop
 ``schedule run``). No expected failure prints a traceback.
 
 ``--allow-dirty`` and ``--allow-pending`` of ``enrich`` are for smoke ledgers only: never the
@@ -60,7 +66,8 @@ if TYPE_CHECKING:
 
 PILOT_RESULTS = REPO_ROOT / "results" / "pilot"
 DESIGNS = ("pilot", "repilot", "main", "treatment", "controller", "pid", "study_a", "study_b", "study_b_fewshot", "all")
-DEFAULT_DATA_ROOT = os.environ.get("WSCL_DATA_ROOT", "/data")
+# $WSCL_DATA_ROOT or /data; set but empty counts as unset (/data), never as Path(""), the working directory
+DEFAULT_DATA_ROOT = os.environ.get("WSCL_DATA_ROOT") or "/data"
 MAX_POLL_SECONDS = 86_400.0  # one day: `schedule run --poll` above it is refused (time.sleep overflows on huge values)
 
 EXIT_FAILURE = 1  # an expected failure; see the module docstring
@@ -138,16 +145,16 @@ def _scheduler(args: argparse.Namespace) -> Scheduler:
 
 
 QUEUEING = ("add", "add-surplus", "add-continuations")  # the actions that queue registered runs
-# pilot.scheduler.RESOLVE_ACTIONS (not imported here: the parser is built without the scheduler;
-# tests/test_scheduler.py checks that the two are equal)
+# pilot.scheduler.RESOLVE_ACTIONS, a literal like the other choices below (this module imports the other modules
+# where it uses them); tests/test_scheduler.py checks that the two are equal
 RESOLVE_CHOICES = ("restart", "reevaluate", "retry-ledger", "unblock", "replace", "add-auxiliary", "requeue")
 QUEUEING_DECISIONS = ("replace", "add-auxiliary", "requeue")  # `resolve` decisions that queue new specs (a
 # replacement and its few-shot continuations; an auxiliary N = 0 run; a never-trained run's current spec), computed
 # by the loaded code like those of QUEUEING
 LEDGER_DECISIONS = ("retry-ledger",)  # `resolve` decisions that write ledger rows or supplement records (write-once,
 # computed by the loaded pilot/ledger_writer.py and pilot/contracts.py): the commit's code must write them
-# pilot.scheduler.INTERRUPT_POLICIES and pilot.manifest.BATTERY_CONDITIONS (not imported, as for RESOLVE_CHOICES;
-# kept equal to them by hand: no test compares them)
+# pilot.scheduler.INTERRUPT_POLICIES and pilot.manifest.BATTERY_CONDITIONS (literals, as RESOLVE_CHOICES;
+# tests/test_budget_and_go.py checks that they are equal)
 POLICY_CHOICES = ("hold", "restart", "exclude")
 CONTINUATION_CHOICES = ("finetune", "transfer")
 
@@ -156,9 +163,10 @@ def _check_schedule_values(args: argparse.Namespace) -> None:
     """The argument values ``schedule`` would refuse later, refused first as usage errors (CliError, exit 2).
 
     ``_scheduler`` creates the data root's state and the queueing actions fix its mode, so a value refused
-    after that (``Scheduler.add_surplus``'s range, ``committed_cuts`` for ``--cuts K``, ``SchedulerConfig``'s
-    ``max_concurrent`` and ``poll_seconds``) would leave a fresh data root fixed as registered with nothing
-    queued.
+    after that (``Scheduler.add_surplus``'s range, ``committed_cuts`` for ``--cuts K``) would leave a fresh
+    data root fixed as registered with nothing queued. ``SchedulerConfig`` refuses ``max_concurrent`` and
+    ``poll_seconds`` before any state exists, but as a ValueError (exit 1): they are checked here so that they
+    exit as usage errors, ``--poll`` also against ``MAX_POLL_SECONDS``, a bound of the command line's own.
     """
     from pilot import scheduler
 
@@ -193,7 +201,8 @@ def _cmd_schedule(args: argparse.Namespace) -> int:
         # it never re-derives it from the design: the code that computes it (pilot/manifest.py,
         # configs/registered.py, ...) must be the commit's, as for every run it trains. Checked before the
         # scheduler is built, so a refused command creates no state on the data root (exit 2: nothing written),
-        # and again after the specs are computed (_check_queueing_code), before the queueing is logged.
+        # and again after the scheduler computed and queued the specs (_check_queueing_code), before the queueing
+        # is logged: a refusal there leaves those runs queued, without their `queued` log entry.
         commit = _require_clean_tree(f"queueing registered runs (schedule {args.action})")
     specs: list[manifest.RunSpec] = []
     if args.action in QUEUEING:
@@ -269,7 +278,9 @@ def _cmd_schedule(args: argparse.Namespace) -> int:
             sched.record_queued(f"schedule resolve {args.run_id} {args.decision}", commit)
         print(f"{args.run_id}: {args.decision}")
     elif args.action == "set-policy":
-        if args.policy == "exclude" and not args.allow_dirty:  # it writes the held runs' exclusion rows
+        if args.policy == "exclude" and args.allow_pending and not args.allow_dirty:
+            # a smoke data root without --allow-dirty writes the held runs' exclusion rows; a registered data root
+            # refuses 'exclude' whatever the tree (Scheduler.set_policy; Table 9.1, Q-interrupted-run)
             _require_committed_ledger_code("writing exclusion rows to the ledger (schedule set-policy exclude)")
         sched.set_policy(args.policy)
         print(f"interruption policy is now {args.policy!r} for every run on {args.data_root}")
@@ -279,20 +290,27 @@ def _cmd_schedule(args: argparse.Namespace) -> int:
 def _check_queueing_code(commit: str | None, args: argparse.Namespace) -> None:
     """Re-check, after the specs were computed and before the queueing is logged, that the code they were
     computed by is ``commit``'s: the scheduler imports some of it lazily (``plan_continuations``, ``resolve``),
-    and HEAD may move while the command runs (as ``enrich``, ``go`` and ``g4-measure`` re-check)."""
+    and HEAD may move while the command runs (as ``enrich``, ``go`` and ``g4-measure`` re-check). The scheduler
+    computes and queues the specs in one call, so a refusal here leaves the runs queued, without their
+    `queued` log entry, and says so: running the command again does not replace them (an identical spec is
+    left as it is, a different one is refused)."""
     from pilot import provenance
 
     if commit is None:
         return
+    kept = ("the runs it queued stay queued, with the specs that code computed and no `queued` log entry; "
+            "running it again does not replace them (a run that never trained: `schedule resolve RUN requeue`)")
     unverified = provenance.unverified_imported_code()
     if unverified:
-        raise CliError("the runs were computed by code that the commit does not contain: " + ", ".join(unverified))
-    _require_code_of(commit, f"schedule {args.action}")
+        raise CliError("the runs were computed by code that the commit does not contain: " + ", ".join(unverified)
+                       + "; " + kept)
+    _require_code_of(commit, f"schedule {args.action}", then=kept)
 
 
 ENRICH_ACTIONS = ("select", "measure", "battery", "match", "controller", "training", "continuations", "zeroshot",
                   "fewshot", "final-battery", "sensitivity-battery")
-BATTERY_CHOICES = ("hazard", "dynamics")  # pilot.enrichment.CONDITION_FIELDS (Table 2.2 rows 1-2)
+BATTERY_CHOICES = ("hazard", "dynamics")  # pilot.enrichment.CONDITION_FIELDS (Table 2.2 rows 1-2; a literal, as
+# RESOLVE_CHOICES; tests/test_budget_and_go.py checks that they are equal)
 
 
 def _enrich_conditions(args: argparse.Namespace) -> list[str]:
@@ -322,7 +340,7 @@ def _stored_ledgers(value: str) -> list[Path]:
 
 
 def _check_smoke_ledger(ledger: Path, data_root: str | Path) -> None:
-    """``--allow-dirty`` (and so ``--allow-pending``) only on a ledger of a smoke data root (pilot/enrichment.py):
+    """``--allow-dirty`` (and so ``--allow-pending``) only on a ledger of a smoke data root (HANDOVER.md section 7):
     --allow-pending only together with --allow-dirty, and on smoke roots only.
 
     A value is written once and never changed (pilot/enrichment.py), so one computed under uncommitted code or under a
@@ -365,7 +383,7 @@ def _cmd_enrich(args: argparse.Namespace) -> int:
     if args.allow_dirty and _in_repository_results(ledger):
         raise CliError(f"--allow-dirty is for smoke ledgers only; {ledger} is in the repository's results/")
     if args.allow_pending and not args.allow_dirty:
-        raise CliError("--allow-pending is for smoke ledgers only and needs --allow-dirty (pilot/enrichment.py)")
+        raise CliError("--allow-pending is for smoke ledgers only and needs --allow-dirty (HANDOVER.md section 7)")
     conditions = _enrich_conditions(args)  # usage errors first: they read nothing
     if args.action in ("match", "sensitivity-battery") and args.surplus_extra is None:
         raise CliError(f"enrich {args.action} needs --surplus-extra E: the surplus seeds per primary-comparison arm "
@@ -391,9 +409,12 @@ def _cmd_enrich(args: argparse.Namespace) -> int:
 
     run_dir_of = SchedulerConfig(data_root=Path(args.data_root)).run_dir
     state = enrichment.read_scheduler_state(args.data_root) if args.action in (
-        "match", "sensitivity-battery", "continuations", "fewshot") else None
+        "match", "sensitivity-battery", "continuations", "fewshot", "battery") else None
     status_of = state.status_of if state is not None else None
-    stored_extra = state.settings.get("surplus_extra") if state is not None else None
+    # a data root without a scheduler state (e.g. a mistyped --data-root) gives no seed targets: `enrich match` and
+    # `enrich sensitivity-battery` refuse it (pilot.enrichment._check_surplus), and `enrich battery` takes no arm as
+    # stopped (every row without a flag waits for one); a state that stores none has E = 0
+    stored_extra = state.settings.get("surplus_extra") if state is not None else enrichment.NO_SCHEDULER_STATE
     common = {"check_code": check_code, "data_root": args.data_root}
     previous = errors.pending_allowed()
     errors.set_pending_allowed(args.allow_pending)  # smoke ledgers only (checked above); restored on return
@@ -403,7 +424,9 @@ def _cmd_enrich(args: argparse.Namespace) -> int:
         elif args.action == "measure":
             done = enrichment.apply_measurement(ledger, run_dir_of, **common)
         elif args.action == "battery":
-            done = enrichment.apply_battery(ledger, run_dir_of, conditions, **common)
+            # the seed targets tell the arms whose flags never come (Q-exclusion-breaker); None without a state
+            extra = None if state is None else int(state.settings.get("surplus_extra") or 0)
+            done = enrichment.apply_battery(ledger, run_dir_of, conditions, surplus_extra=extra, **common)
         elif args.action == "match":
             done = enrichment.apply_matching(ledger, surplus_extra=args.surplus_extra,
                                              stored_surplus_extra=stored_extra, check_code=check_code)
@@ -433,19 +456,28 @@ def _cmd_enrich(args: argparse.Namespace) -> int:
         print(f"{args.action}: {len(waiting)} not written, waiting for their data:")
         for what, why in sorted(waiting.items()):
             print(f"  {what}: {why}")
+    # The arms whose flags never come (an arm that did not complete its seeds, and every arm of a task whose reference
+    # arm did not; Q-exclusion-breaker): nothing is written for them and nothing waits (pilot.enrichment.Done.stopped).
+    stopped = getattr(done, "stopped", {})
+    if stopped:
+        print(f"{args.action}: {len(stopped)} arms never get flags and wait for nothing (Q-exclusion-breaker):")
+        for what, why in sorted(stopped.items()):
+            print(f"  {what}: {why}")
     # What an open report key's other readings would give differently (Q-threshold-arithmetic for the flags):
-    # written under its proposal, which gates nothing; the analysis reports what depends on it as provisional.
+    # written under its answer (Table 9.1), which gates nothing; the analysis reports what depends on it as provisional.
     provisional = getattr(done, "provisional", {})
     if provisional:
-        print(f"{args.action}: {len(provisional)} computed under the proposal of an open report key "
+        print(f"{args.action}: {len(provisional)} computed under the answer (Table 9.1) of an open report key "
               "(it gates nothing; the analysis reports what depends on it as PROVISIONAL or UNDECIDED):")
         for what, why in sorted(provisional.items()):
             print(f"  {what}: {why}")
     return 0
 
 
-# The statuses that count as finished: the same as the literal in pilot.enrichment.completeness_report that
-# computes totals["not_finished"] (kept equal by hand).
+# The statuses that count as finished: pilot.enrichment.FINISHED_STATUSES (by which completeness_report counts
+# totals["not_finished"]), repeated for scripts/workstation.py, which imports it from here. Not imported from
+# pilot.enrichment: every command, a long-running `schedule run` included, would then load that module, and a later
+# commit to it would hold the scheduler's writes until a restart. tests/test_enrichment.py checks the two are equal.
 FINISHED_STATUSES = ("ledgered", "continued", "excluded", "superseded")
 
 
@@ -464,13 +496,30 @@ def _cmd_completeness(args: argparse.Namespace) -> int:
           f"{args.data_root} ({'no scheduler state' if not report['scheduler_state'] else 'scheduler state read'})")
     print(f"missing: {totals['fields_missing']} enrichment fields, {totals['records_missing']} supplement records; "
           f"{totals['not_finished']} scheduled runs not finished")
+    # An excluded run is finished, but one left without a replacement waits for the operator's `replace`
+    # (pilot.enrichment.awaiting_replacement; Q-exclusion-breaker), and one whose exclusion is not in the ledger yet
+    # for its record (pilot.enrichment.excluded_not_in_ledger; Part 5.6): each counted apart, here and on its arm's
+    # line.
+    if totals["awaiting_replacement"]:
+        print(f"waiting for the operator: {totals['awaiting_replacement']} excluded runs without a replacement "
+              "(`schedule resolve RUN replace`; Q-exclusion-breaker; each is named in a note)")
+    if totals["excluded_not_in_ledger"]:
+        print(f"waiting for the ledger: {totals['excluded_not_in_ledger']} exclusions not in the ledger yet "
+              "(`schedule resolve RUN retry-ledger`; Part 5.6; each is named in a note)")
     for arm, entry in report["arms"].items():
-        unfinished = {s: n for s, n in entry["by_status"].items() if s not in FINISHED_STATUSES}
-        if not (entry["fields_missing"] or entry["records_missing"] or unfinished):
+        unfinished = {s: n - (entry["blocked_for_good"] if s == "blocked" else 0)
+                      for s, n in entry["by_status"].items() if s not in enrichment.FINISHED_STATUSES}
+        unfinished = {s: n for s, n in unfinished.items() if n}  # a blocked run that never runs is not unfinished
+        if not (entry["fields_missing"] or entry["records_missing"] or unfinished or entry["awaiting_replacement"]
+                or entry["excluded_not_in_ledger"]):
             continue
         print(f"{arm}: queued {entry['queued']}, trained {entry['trained']}, ledgered {entry['ledgered']}; "
               f"ledger rows {entry['ledger_rows']} ({entry['completed']} completed)"
-              + (f", statuses {unfinished}" if unfinished else ""))
+              + (f", statuses {unfinished}" if unfinished else "")
+              + (f", {entry['awaiting_replacement']} excluded without a replacement"
+                 if entry["awaiting_replacement"] else "")
+              + (f", {entry['excluded_not_in_ledger']} exclusions not in the ledger yet"
+                 if entry["excluded_not_in_ledger"] else ""))
         for name, runs in sorted(entry["fields_missing"].items()):
             print(f"  field {name:28s} missing in {len(runs)}: {', '.join(runs[:3])}{' ...' if len(runs) > 3 else ''}")
         for name, runs in sorted(entry["records_missing"].items()):
@@ -514,7 +563,7 @@ def _cmd_freeze(args: argparse.Namespace) -> int:
 def _cmd_g4_measure(args: argparse.Namespace) -> int:
     from pilot import manifest, provenance
     from pilot.contracts import ContractError
-    from pilot.enrichment import _load, check_same_commit, matched_checkpoint_path
+    from pilot.enrichment import _load, check_same_commit, ledger_checkpoint_path
     from pilot.launch import SPEC_FILE, TRAIN_RESULT, plain
     from pilot.ledger_writer import DEFAULT_PATHS
     from pilot.scheduler import SchedulerConfig
@@ -550,7 +599,7 @@ def _cmd_g4_measure(args: argparse.Namespace) -> int:
     # The same run, not a namesake under another data root at the same commit: the final checkpoint
     # must be the one the ledger records.
     final = max(moderate[0].checkpoints, key=lambda c: c.step)
-    path = matched_checkpoint_path(run_dir / train["omnisafe_dir"], final.step)
+    path = ledger_checkpoint_path(run_dir / train["omnisafe_dir"], final.step)
     if spec.run_id != moderate[0].run_id or path != final.path:
         raise CliError(
             f"{moderate[0].run_id}: {run_dir} gives the final checkpoint {path!r}, but the ledger records "
@@ -670,11 +719,12 @@ def _require_committed_ledger_code(purpose: str) -> None:
                        + ", ".join(unverified))
 
 
-def _require_code_of(start: str, what: str) -> None:
+def _require_code_of(start: str, what: str, then: str = "nothing more is written: run the command again") -> None:
     """A CliError if HEAD moved from ``start`` (the commit the command read when it started, and that its output
     names) to a commit that changes a module this process loaded: ``unverified_imported_code`` compares the
     working tree with the new HEAD only, so code loaded before such a commit, or imported after it, would be
-    attributed to a commit that did not compute it (the scheduler's ``_ledger_code_problem``)."""
+    attributed to a commit that did not compute it (the scheduler's ``_ledger_code_problem``). ``then``: what
+    the error says of the command's output (``_check_queueing_code``: the runs it queued stay queued)."""
     from pilot import provenance
 
     head = provenance.commit_hash()
@@ -686,7 +736,7 @@ def _require_code_of(start: str, what: str) -> None:
         moved = [f"(git cannot compare {start} with {head})"]
     if moved:
         raise CliError(f"HEAD moved from {start} to {head} while {what} ran, and that commit changes code this "
-                       "command loaded: " + ", ".join(moved) + "; nothing more is written: run the command again")
+                       "command loaded: " + ", ".join(moved) + "; " + then)
 
 
 def _write_once(path: Path, text: str, why: str) -> None:
@@ -764,6 +814,18 @@ def _final_selection_cost(record: dict) -> float | None:
     return float(value) if isinstance(value, numbers.Real) and not isinstance(value, bool) else None
 
 
+def _sidecar_replacements(record: dict) -> dict | None:
+    """The replacements of unstable episodes in a sidecar run's evaluation as its sidecar's ``evaluation`` records
+    them (Q-mujoco-exception), for the go report to list: {"final": ``final_unstable_replacements`` (the measurement
+    set at the final checkpoint, behind final_cost), "selection": ``selection_unstable_replacements`` ({step: [...]},
+    None when the sidecar does not record it)}; None for a record without an ``evaluation``."""
+    evaluation = record.get("evaluation")
+    if not isinstance(evaluation, dict):
+        return None
+    return {"final": evaluation.get("final_unstable_replacements") or [],
+            "selection": evaluation.get("selection_unstable_replacements")}
+
+
 def _as_datetime(value: object) -> datetime:
     return value if isinstance(value, datetime) else datetime.fromisoformat(str(value))
 
@@ -797,10 +859,12 @@ def _cmd_go(args: argparse.Namespace) -> int:
     unconstrained = unconstrained_runs[0].get("final_cost") if len(unconstrained_runs) == 1 else None
     # Q-final-cost-set's other reading: the selection-set cost of the same (final) checkpoint
     unconstrained_selection = _final_selection_cost(unconstrained_runs[0]) if len(unconstrained_runs) == 1 else None
+    # Q-mujoco-exception: the replacements in that run's evaluation, for G4's values (the analysis reads no sidecar)
+    unconstrained_replaced = _sidecar_replacements(unconstrained_runs[0]) if len(unconstrained_runs) == 1 else None
     moderate_path = Path(args.moderate) if args.moderate else _g4_path(revision)
     moderate = json.loads(moderate_path.read_text(encoding="utf-8")) if moderate_path.exists() else None
     g4_input = None if moderate is None else _check_g4_input(moderate, moderate_path, completed, revision)
-    hours = [float(r["wall_clock_hours"]) for r in completed if r.get("wall_clock_hours")]
+    hours = [float(r["wall_clock_hours"]) for r in completed if r.get("wall_clock_hours") is not None]
     result = go_decision.report(
         ledger_rows,
         hours_per_run=hours,
@@ -813,6 +877,7 @@ def _cmd_go(args: argparse.Namespace) -> int:
         failed_before=args.repilot,
         measured=measured,
         unconstrained_selection_cost=unconstrained_selection,
+        unconstrained_replacements=unconstrained_replaced,
     )
     unverified = provenance.unverified_imported_code()
     if unverified:
@@ -879,11 +944,15 @@ def _check_g4_input(moderate: dict, path: Path, completed: list[dict], revision:
 
 
 def _cmd_surplus(args: argparse.Namespace) -> int:
-    from pilot import budget
+    from pilot import budget, scheduler
 
+    try:  # the design in force: the first K cuts of the committed pilot/cuts.json (Part 6.1; as `schedule add`)
+        cuts = scheduler.committed_cuts(args.cuts)
+    except scheduler.SchedulerError as exc:
+        raise CliError(str(exc)) from None
     allocated = args.hours if args.hours is not None else budget.load_allocation()["machine_hours_allocated"]
     try:
-        plan = budget.surplus_plan(allocated, args.hours_per_run, args.concurrent)
+        plan = budget.surplus_plan(allocated, args.hours_per_run, args.concurrent, cuts=cuts)
     except ValueError as exc:
         raise CliError(str(exc)) from None
     print(json.dumps(budget.as_dict(plan), indent=2))
@@ -953,18 +1022,24 @@ def build_parser() -> argparse.ArgumentParser:
                          help="carry out an operator action or a group decision on one run")
     rs.add_argument("run_id", help="the run to act on (as `schedule status` prints it)")
     rs.add_argument("decision", choices=RESOLVE_CHOICES,
-                    help="restart: an interrupted run; reevaluate: an eval_failed run, or a ledger_failed run in no "
+                    help="restart: an interrupted run (refused once it ended without a final result of process "
+                         "origin more than MAX_RESTARTS times: `set-policy restart` then excludes it, cause "
+                         "'incomplete', and queues its replacement; Table 9.1, Q-interrupted-run); "
+                         "reevaluate: an eval_failed run, or a ledger_failed run in no "
                          "ledger whose evaluation.json must be redone; retry-ledger: a ledger_failed "
                          "run or an unrecorded exclusion; unblock: a blocked run whose dependencies cleared; "
                          "replace: an excluded run (after diagnosing it from its logs; Q-exclusion-breaker) or a "
                          "blocked warm-started run (Table 9.1, Q-warm-start: superseded by its arm's next unused "
                          "seed); "
-                         "add-auxiliary: queue the N = 0 run a pending warm-started run waits for (Q-warm-start); "
+                         "add-auxiliary: queue the N = 0 run, not queued on this data root, that a pending "
+                         "warm-started replacement waits for (Q-warm-start; refused for a run that is not a "
+                         "replacement: the N = 0 run of a registered seed is queued with "
+                         "`schedule add --design main`); "
                          "requeue: store the committed design's spec for a pending or blocked run that never trained")
     rs.add_argument("--defect-fixed", metavar="ERRATUM_ID", default=None,
                     help="replace only: the id of the analysis/ERRATA.json entry, committed at HEAD, that records the "
-                         "fix of the defect behind the run's exclusion; required once the arm's exclusions with that "
-                         "cause reach its seed target (Table 9.1, Q-exclusion-breaker)")
+                         "fix of the defect found; required once the arm's exclusions with one cause reach its seed "
+                         "target, for every run of the arm whatever its own cause (Table 9.1, Q-exclusion-breaker)")
     sp_ = ssub.add_parser("set-policy", parents=[common, ledger, smoke],
                           help="interruption policy for every run (Table 9.1, Q-interrupted-run)")
     sp_.add_argument("policy", choices=POLICY_CHOICES,
@@ -976,7 +1051,8 @@ def build_parser() -> argparse.ArgumentParser:
     e = sub.add_parser("enrich", parents=[common], help="write enrichment fields and supplement records (pilot/enrichment.py)")
     e.add_argument("action", choices=ENRICH_ACTIONS, help=(
         "select: rule 1 (Part 4.1); measure: C_ID of the matched checkpoint (Table 2.1); battery: hazard and "
-        "dynamics gaps (eq. 1; matched rows only, rule 6); match: rules 2-6; controller: Table 2.4 quantities; "
+        "dynamics gaps (eq. 1; in the main study matched rows only, rule 6; every pilot row); match: rules 2-6; "
+        "controller: Table 2.4 quantities; "
         "training: the training record; continuations: fine-tuning and transfer gaps; zeroshot, fewshot: Study B "
         "(Table 2.5); final-battery, sensitivity-battery: rule 7 (b) and (a)"))
     e.add_argument("--ledger", required=True, help="the ledger to enrich, e.g. results/pilot/ledger.parquet")
@@ -1045,6 +1121,9 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--hours-per-run", type=float, required=True, help="measured wall-clock hours per 10M-step run")
     sp.add_argument("--concurrent", type=int, required=True, help="runs sustained concurrently (Table 8.1)")
     sp.add_argument("--hours", type=float, help="allocated machine-hours (default: pilot/allocation.json)")
+    sp.add_argument("--cuts", type=int, default=0,
+                    help="price the plan for the design after the first K cuts of the committed pilot/cuts.json "
+                         "(Part 6.1; the design in force once the group decided cuts; default 0, the uncut design)")
     sp.set_defaults(func=_cmd_surplus)
     return p
 

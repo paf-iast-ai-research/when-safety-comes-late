@@ -300,9 +300,24 @@ def test_supplied_test_batch(tmp_path) -> None:
     assert meta["batch_file"] is None and meta["n_states"] == 32 and meta["obs_dim"] == 4
 
 
-@pytest.mark.parametrize("problem", ["twice", "epoch", "width", "nan", "float32_overflow", "one_d", "exists",
-                                     "unmeasurable", "missing_batch", "unknown_task", "unreadable_batch",
-                                     "meta_unwritable", "row_unwritable"])
+@pytest.mark.parametrize("block", ["absent", "not_a_mapping"])
+def test_an_absent_or_malformed_pilot_cfgs_block_reads_as_empty(tmp_path, block) -> None:
+    """``cfgs.pilot_cfgs`` is read by ``pilot.dependencies.pilot_cfgs``, the reader pilot.dependencies, the mixin and
+    metrics.hook share: absent or not a mapping, it reads as empty, so run_id and onset_step are None (never an
+    exception)."""
+    algo = fake_algo(tmp_path)
+    if block == "absent":
+        del algo._cfgs["pilot_cfgs"]
+    else:
+        algo._cfgs["pilot_cfgs"] = "not-a-mapping"
+    H.install_plasticity_hook(algo)
+    meta = json.loads((tmp_path / H.PLASTICITY_META_FILE).read_text(encoding="utf-8"))
+    assert meta["run_id"] is None and meta["onset_step"] is None
+
+
+@pytest.mark.parametrize("problem", ["twice", "epoch", "steps_per_epoch_zero", "width", "nan", "float32_overflow",
+                                     "one_d", "exists", "unmeasurable", "missing_batch", "unknown_task",
+                                     "unreadable_batch", "meta_unwritable", "row_unwritable"])
 def test_install_refusals(tmp_path, monkeypatch, problem) -> None:
     """Every configuration, batch or file problem at install is a RunRefused (exit 5), never a crash.
 
@@ -316,6 +331,8 @@ def test_install_refusals(tmp_path, monkeypatch, problem) -> None:
         H.install_plasticity_hook(algo)
     elif problem == "epoch":
         _epoch(algo)
+    elif problem == "steps_per_epoch_zero":  # every checkpoint's step would be 0: no row after the step-0 row
+        algo._cfgs.algo_cfgs["steps_per_epoch"] = 0
     elif problem == "width":
         kwargs["batch"] = np.zeros((8, 59), dtype=np.float32)
     elif problem == "nan":
@@ -350,6 +367,37 @@ def test_install_refusals(tmp_path, monkeypatch, problem) -> None:
         assert sorted(p.name for p in tmp_path.iterdir()) == before  # nothing written by a refused install
         assert algo._logger.torch_save.__func__ is Logger.torch_save  # no wrapper left behind
         assert getattr(algo, H.RECORDER_ATTRIBUTE, None) is None
+
+
+def test_the_observation_width_falls_back_to_the_environments(tmp_path) -> None:
+    """An actor without ``_obs_dim`` (not an OmniSafe Actor, which sets it from its 1-D Box and raises
+    NotImplementedError for any other space, ``omnisafe/models/base.py:66-69``): the width is the environment's."""
+    algo = fake_algo(tmp_path)
+    del algo._actor_critic.actor._obs_dim
+    algo._env.observation_space = SimpleNamespace(shape=(59,))
+    with pytest.raises(RunRefused, match="has 60 observation components; the run's actor takes 59"):
+        H.install_plasticity_hook(algo)
+    algo._env.observation_space = SimpleNamespace(shape=(60,))
+    H.install_plasticity_hook(algo)
+    assert json.loads((tmp_path / H.PLASTICITY_META_FILE).read_text(encoding="utf-8"))["obs_dim"] == 60
+
+
+def test_a_removal_that_fails_does_not_hide_the_reason_of_the_refusal(tmp_path, monkeypatch) -> None:
+    """``start`` removes the files it created best effort: if a removal fails, the refusal still names the error that
+    stopped the install."""
+    algo = fake_algo(tmp_path)
+
+    def no_space(self, row):
+        raise OSError(28, "No space left on device")
+
+    def cannot_remove(self, *args, **kwargs):
+        raise PermissionError(13, "Permission denied", str(self))
+
+    monkeypatch.setattr(H.PlasticityRecorder, "_append", no_space)
+    monkeypatch.setattr(Path, "unlink", cannot_remove)
+    with pytest.raises(RunRefused, match="No space left on device"):
+        H.install_plasticity_hook(algo)
+    assert getattr(algo, H.RECORDER_ATTRIBUTE, None) is None
 
 
 def test_a_refused_start_removes_only_the_files_it_created(tmp_path, monkeypatch) -> None:

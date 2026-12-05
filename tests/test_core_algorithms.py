@@ -129,6 +129,21 @@ def test_without_pilot_cfgs_only_omnisafes_cadence_saves() -> None:
         assert _saved_epochs(algo) == [0, 0, 4]
 
 
+def test_the_mixin_reads_pilot_cfgs_as_pilot_dependencies_does() -> None:
+    """The mixin once had a reader of its own, which returned a block that is not a mapping (a list) and ignored one
+    given as an attribute; it now reads ``cfgs.pilot_cfgs`` with ``pilot.dependencies.pilot_cfgs``."""
+    from types import SimpleNamespace
+
+    from pilot import dependencies
+
+    block = {"plasticity": True}
+    for cfgs, expected in ((cfg({"pilot_cfgs": block}), block), (SimpleNamespace(pilot_cfgs=block), block),
+                           (cfg({"pilot_cfgs": ["not", "a", "mapping"]}), {}), (cfg({}), {}), (SimpleNamespace(), {})):
+        mixin = FullStateCheckpointMixin()
+        mixin._cfgs = cfgs  # type: ignore[attr-defined]
+        assert mixin._pilot_cfgs() == dependencies.pilot_cfgs(cfgs) == expected
+
+
 @pytest.mark.parametrize("pilot_cfgs, message", [
     ({"extra_checkpoint_steps": [3_000]}, "not a whole epoch"),
     ({"extra_checkpoint_steps": [-2_000]}, "is negative"),

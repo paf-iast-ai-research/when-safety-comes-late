@@ -27,7 +27,7 @@ What Table 9.1 decides (each continuation spec carries the keys as run gates):
   (``pilot.manifest.CONTINUATION_BASE_ALGO``).
 * Q-transfer-obs: the Goal and Button tasks observe different components (60 against 76 inputs for
   Point, 72 against 88 for Car), and Table 2.2 does not name SafetyCarGoal1-v0's held-out task (Table
-  9.1: SafetyCarButton1-v0, ``pilot.manifest.TRANSFER_TASK_PROPOSALS``). The mapping is by component
+  9.1: SafetyCarButton1-v0, ``pilot.manifest.TRANSFER_TASKS_ANSWERED``). The mapping is by component
   name (``transfer_map``, read at run time from Safety-Gymnasium's observation dictionary, never
   from hard-coded offsets): the first layer's columns of a shared component are copied, a
   component only the target has starts at zero weight (``TARGET_ONLY_WEIGHT``), a component only
@@ -79,8 +79,8 @@ from pilot.manifest import BATTERY_CONDITIONS, CONTINUATION_BASE_ALGO, STUDY_A_P
 CONTINUATION_FILE = "continuation.json"
 CONDITIONS = BATTERY_CONDITIONS  # Table 2.2: ("finetune", "transfer")
 CONDITION_STEPS = {"finetune": R.FINETUNE_STEPS, "transfer": R.TRANSFER_STEPS}  # Table 2.2; Table 8.2
-# ``Onset/Active`` in every epoch (a diagnostic of contract 3, pilot/contracts.py): 0 for fine-tuning (no cost term,
-# the multiplier frozen at zero), 1 for transfer (constrained from its first epoch), as envs.onset logs it.
+# ``Onset/Active`` in every epoch (a diagnostic of contract 3; HANDOVER.md section 8): 0 for fine-tuning (no cost
+# term, the multiplier frozen at zero), 1 for transfer (constrained from its first epoch), as envs.onset logs it.
 CONDITION_ACTIVE = {"finetune": 0.0, "transfer": 1.0}
 # The first Linear layer of each network, the only tensors whose shape depends on the observation size.
 ACTOR_FIRST_WEIGHTS = ("mean.0.weight", "mean.trunk.0.weight")  # plain and injected actor (HANDOVER.md section 8)

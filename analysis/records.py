@@ -8,8 +8,10 @@ Owner: Role 4, Analysis and results (Muhammad Abdullah).
   affects (named in ``affects``, or depending on one of its ``keys`` through analysis.questions).
   The go amendment records ``analysis_code_hash`` (Part 5.8 freeze).
 * ``ERRATA.json``: Part 5.8, the script "is not edited between the go decision and the final analysis
-  except to fix errors, each of which is recorded in Part 9". The report states whether the analysis
-  code has the go hash or the hash reached from it by a chain of recorded errata (each
+  except to fix errors, each of which is recorded in Part 9". It also records the defects in the code
+  or environment fixed under Q-exclusion-breaker (docs/DECISIONS.md), the pilot included; their two
+  code hashes are equal when the fix changes no file ``code_hash`` covers. The report states whether
+  the analysis code has the go hash or the hash reached from it by a chain of recorded errata (each
   ``code_hash_before`` the previous ``code_hash_after``); any other hash is flagged.
 * ``code_hash`` (answered in Table 9.1, Q-exploratory-labels): the analysis code is analysis/*.py and
   every in-repository module the analysis loads, directly or transitively, function-level imports

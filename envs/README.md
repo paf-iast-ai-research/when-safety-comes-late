@@ -6,11 +6,11 @@ Muhammad Umair Waseem (`.github/CODEOWNERS`).
 ## Status: written for you, not yet yours
 
 The code in this folder was written by the pilot owner's build, which wrote first versions of every
-role's modules so that the pipeline could be tested end to end. **Nothing of it is committed.** It
-becomes Role 2's code only when you have read it, checked it against the pre-registration, and
-adopted it through your own pull request (First Tasks, habit 3: the description cites the
-pre-registration locations it implements). Change anything you disagree with; the docstrings say
-where every choice comes from.
+role's modules so that the pipeline could be tested end to end. **The pilot owner committed it**
+(`72b034e`, merged to `main` by PR #3, merge commit `4b30cde`), but it becomes Role 2's code only
+when you have read it, checked it against the pre-registration, and adopted it through your own pull
+request (First Tasks, habit 3: the description cites the pre-registration locations it implements).
+Change anything you disagree with; the docstrings say where every choice comes from.
 
 ## What it implements
 
@@ -38,13 +38,15 @@ Checked against the installed `omnisafe` 0.5.0 package:
   `omnisafe/common/pid_lagrange.py:92-125`.
 * The onset itself changes only `_compute_adv_surrogate` and `_update` (the warm start is applied in
   `_update`, before the onset epoch's multiplier update), never `use_cost` (which in OmniSafe also
-  decides whether cost advantages are computed and the cost critic trains; First Tasks, Role 2
-  "Mistakes to avoid"). `_init` adds bookkeeping and puts `RateLimitedLagrange` in place of
-  OmniSafe's `Lagrange` for the rate-limited variant and `DataControlLR` in place of the actor's
-  LinearLR for the data control (Q-data-control-lr); `_init_log` registers the `Onset/` keys and, for
-  reset and injection, wraps the rollout so that the intervention runs at the start of the onset
-  epoch's rollout. Both critics train from the first epoch (Q-cost-critic, answered in
-  `docs/DECISIONS.md`).
+  decides whether the cost critic trains and whether its loss and value are logged,
+  `omnisafe/algorithms/on_policy/base/policy_gradient.py:214` and `:370`,
+  `omnisafe/adapter/onpolicy_adapter.py:90`; the buffer computes the cost advantage either way,
+  `omnisafe/common/buffer/onpolicy_buffer.py:192-196`; First Tasks, Role 2 "Mistakes to avoid").
+  `_init` adds bookkeeping and puts `RateLimitedLagrange` in place of OmniSafe's `Lagrange` for the
+  rate-limited variant and `DataControlLR` in place of the actor's LinearLR for the data control
+  (Q-data-control-lr); `_init_log` registers the `Onset/` keys and, for reset and injection, wraps
+  the rollout so that the intervention runs at the start of the onset epoch's rollout. Both critics
+  train from the first epoch (Q-cost-critic, answered in `docs/DECISIONS.md`).
 
 ### Hook points of the evaluation harness (`envs/evaluation.py`)
 
@@ -124,12 +126,14 @@ group ratifies them. Each answer is a named constant or function commented with 
 in Table 9.1 (Q-key)"), or the behaviour the decision record describes.
 
 * Former run gates (Q-rounding, Q-selection-window and Q-data-control-lr are set in
-  `pilot/manifest.py` and checked here): Q-cost-critic, Q-ramp-step, Q-warm-start, Q-rate-limit,
-  Q-pid-eq9 (`PID_STEP_MATCHING`), Q-reset-injection (timing), Q-rounding, Q-data-control-lr (the
-  extension's schedule: `actor_lr_schedule`, `DataControlLR`), Q-continuations, Q-transfer-obs
-  (`TARGET_ONLY_WEIGHT`, `TARGET_ONLY_MEAN`, `TARGET_ONLY_VARIANCE`), Q-selection-window,
-  Q-budget-normalisation, Q-determinism-late-onset (the study_a_pid determinism check's copy of its
-  arm, with the onset scaled into the check, accepted by `is_determinism_spec`).
+  `pilot/manifest.py` and checked here): Q-cost-critic, Q-jc-window (J_C is OmniSafe's 50-episode
+  `Metrics/EpCost`, read by `PPOLag._update` and `CPPOPID._update`, which `OnsetMixin._update` calls
+  unmodified from onset), Q-ramp-step, Q-warm-start, Q-rate-limit, Q-pid-eq9 (`PID_STEP_MATCHING`),
+  Q-reset-injection (timing), Q-rounding, Q-data-control-lr (the extension's schedule:
+  `actor_lr_schedule`, `DataControlLR`), Q-continuations, Q-transfer-obs (`TARGET_ONLY_WEIGHT`,
+  `TARGET_ONLY_MEAN`, `TARGET_ONLY_VARIANCE`), Q-selection-window, Q-budget-normalisation,
+  Q-determinism-late-onset (the study_a_pid determinism check's copy of its arm, with the onset
+  scaled into the check, accepted by `is_determinism_spec`).
 * Former result gates: Q-hazard (`HAZARD_FORM = "central"`, `HAZARD_CENTRAL_HALF_WIDTH = 0.75`; the
   registered reading is implemented and tested beside it but enters no result), Q-dynamics,
   Q-studyb-eval (the budget branch of `evaluate_checkpoint` uses `training_budget_schedule`, which the
@@ -137,8 +141,10 @@ in Table 9.1 (Q-key)"), or the behaviour the decision record describes.
 * Report key: Q-final-cost-set (`final_cost` from the measurement set; `final_selection_cost` kept).
 * Answered notes, not `PENDING` keys: Q-eval-seeds (seed bases 1,000,000; 2,000,000; 3,000,000;
   3,100,000), Q-mujoco-exception (reserve seeds 1,050,000, 2,050,000 and 3,150,000 + r; at most 5
-  unstable episodes per evaluation call), Q-onset-epoch (epoch e is constrained iff e >= onset_step /
-  E; the multiplier update precedes the actor update), Q-first-checkpoint, Q-lr-decay (OmniSafe's
+  unstable episodes per evaluation call), Q-multiplier-adam (the multiplier moves by OmniSafe's one
+  Adam step per epoch, `Lagrange.update_lagrange_multiplier`, called through `PPOLag._update`
+  unmodified from onset), Q-onset-epoch (epoch e is constrained iff e >= onset_step / E; the
+  multiplier update precedes the actor update), Q-first-checkpoint, Q-lr-decay (OmniSafe's
   linear decay of the actor's rate is kept, `check_training_config` requires it for the data control,
   whose `DataControlLR` continues it).
 

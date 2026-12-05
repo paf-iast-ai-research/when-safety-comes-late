@@ -24,7 +24,7 @@ from pilot import budget, go_decision
 def test_registered_requirement_is_the_part6_formula() -> None:
     assert budget.registered_run_equivalents() == 484
     assert budget.registered_requirement(20.0, 10) == pytest.approx(20.0 / 10 * 484)
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="concurrent_runs must be at least 1"):
         budget.registered_requirement(20.0, 0)
 
 
@@ -69,9 +69,11 @@ def test_surplus_plan_follows_part_5_5(monkeypatch) -> None:
     assert "Q-surplus-arm-set is open" in capped.warning
     none = budget.surplus_plan(machine_hours_allocated=1000, hours_per_run_equivalent=10, concurrent_runs=4)
     assert none.extra_seeds == 0 and none.warning == ""  # no surplus, nothing waits
-    for bad in ({"machine_hours_allocated": 100, "hours_per_run_equivalent": 0}, {"machine_hours_allocated": 0, "hours_per_run_equivalent": 10},
-                {"machine_hours_allocated": -1, "hours_per_run_equivalent": 10}, {"machine_hours_allocated": 100, "hours_per_run_equivalent": float("nan")}):
-        with pytest.raises(ValueError):
+    for bad, name in (({"machine_hours_allocated": 100, "hours_per_run_equivalent": 0}, "hours_per_run"),
+                      ({"machine_hours_allocated": 0, "hours_per_run_equivalent": 10}, "machine_hours_allocated"),
+                      ({"machine_hours_allocated": -1, "hours_per_run_equivalent": 10}, "machine_hours_allocated"),
+                      ({"machine_hours_allocated": 100, "hours_per_run_equivalent": float("nan")}, "hours_per_run")):
+        with pytest.raises(ValueError, match=f"{name} must be a finite positive number"):
             budget.surplus_plan(concurrent_runs=4, **bad)
     for bad_concurrency in (float("nan"), 4.0, True):
         with pytest.raises(ValueError, match="concurrent_runs must be an integer"):
@@ -104,12 +106,12 @@ def test_allocation_is_recorded_once(tmp_path) -> None:
     assert budget.load_allocation(path)["machine_hours_allocated"] == 5000.0 == rec["machine_hours_allocated"]
     with pytest.raises(FileExistsError):
         budget.record_allocation(6000, "the group", "2026-10-02", BASIS, path)
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="machine_hours must be a finite positive number"):
         budget.record_allocation(-1, "x", "2026-10-01", BASIS, tmp_path / "other.json")
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="decided_by must name who decided"):
         budget.record_allocation(5000, " ", "2026-10-01", BASIS, tmp_path / "other.json")
     for bad_date in ("1 October", None, 20261001):  # not YYYY-MM-DD, not a string: ValueError, never TypeError
-        with pytest.raises(ValueError):
+        with pytest.raises(ValueError, match=r"meeting_date must be a date YYYY-MM-DD|Invalid isoformat string"):
             budget.record_allocation(5000, "the group", bad_date, BASIS, tmp_path / "other.json")
     for no_basis in ("", "  ", None):
         with pytest.raises(ValueError, match="basis"):
@@ -175,7 +177,7 @@ def test_prior_workstation_timings_list_a_smoke_roots_trained_runs_and_its_store
     assert budget.prior_workstation_timings([root]) == []
     trained = SchedulerConfig(data_root=root).run_dir("SMOKE-DET-PPOLag-PointGoal1-s0") / "train_result.json"
     trained.parent.mkdir(parents=True)
-    trained.write_text(json.dumps({"wall_clock_hours": [1.0]}))
+    trained.write_text(json.dumps({"wall_clock_hours": 1.0}))
     assert budget.prior_workstation_timings([root]) == [str(trained)]  # trained, never ledgered
     smoke = smoke_paths(root)  # not where this smoke root writes its ledgers
     smoke.pilot.parent.mkdir(parents=True, exist_ok=True)
@@ -286,6 +288,10 @@ def test_allocation_contained(tmp_path, monkeypatch) -> None:
     path.write_bytes(b"A")
     assert budget.allocation_contained([{"commit_hash": "c1"}, {"commit_hash": "c2"}], path)[0] is True
     assert budget.allocation_contained([], path) == (False, "no pilot run records a launch commit yet")
+    assert budget.allocation_contained([{"commit_hash": "c1"}, {"commit_hash": "c2"}], path)[1].endswith(
+        "(2 commits checked)")
+    assert budget.allocation_contained([{"commit_hash": "c1"}, {"commit_hash": "c1"}], path)[1].endswith(
+        "(1 commit checked)")  # the pilot runs share one launch commit
     ok, note = budget.allocation_contained([{"commit_hash": "c1"}, {"commit_hash": "c3"}], path)
     assert ok is False and "c3" in note
     path.write_bytes(b"B")  # edited after the pilot runs were launched
@@ -335,15 +341,38 @@ def test_cli_budget_prices_the_cuts(capsys) -> None:
     assert main(["budget", "--cuts", "9"]) == 2
 
 
+def test_the_surplus_is_priced_for_the_design_in_force_after_the_cuts(monkeypatch, capsys) -> None:
+    """Table 9.1 (Q-g2-run-equivalents): the surplus seeds are computed from the capacity beyond the corrected total of
+    the design in force, each priced in the same units; after the cut order of Part 6.1 that is the cut design, and
+    the extra seeds are priced as it queues them (Scheduler.add_surplus cuts their few-shot continuations too)."""
+    from pilot import manifest, scheduler
+    from pilot.__main__ import main
+
+    hours = 627.03 * 10 / 4  # capacity 627.03 run-equivalents: G2 fails on the uncut 627.13, cut 1 leaves 609.13
+    uncut = budget.surplus_plan(hours, 10, 4)
+    assert uncut.extra_seeds == 0 and uncut.cuts == ()
+    plan = budget.surplus_plan(hours, 10, 4, cuts=manifest.CUTS[:1])
+    assert plan.surplus_run_equivalents == pytest.approx(627.03 - 609.13) and plan.cost_per_extra_seed == pytest.approx(17.8)
+    assert plan.extra_seeds == 1 and plan.added_seeds == (5,) and plan.cuts == ("pid",)
+    assert plan.registered_surplus_run_equivalents == pytest.approx(627.03 - 484)  # the registered 484, reported only
+    # cut 3: the seven Study B arms' four few-shot continuations of 1,000,000 steps each train 200,000 steps
+    few = budget.surplus_plan(hours, 10, 4, cuts=manifest.CUTS[:3])
+    assert few.cost_per_extra_seed == pytest.approx(17.8 - 7 * 4 * (0.1 - 0.02))
+    # the command takes the cuts of the committed pilot/cuts.json (scheduler.committed_cuts), as `schedule add --cuts K`
+    argv = ["surplus", "--hours-per-run", "10", "--concurrent", "4", "--hours", str(hours)]
+    assert main([*argv, "--cuts", "-1"]) == 2  # refused by committed_cuts, a usage error
+    assert "number of cuts must be a whole number" in capsys.readouterr().err
+    monkeypatch.setattr(scheduler, "committed_cuts", lambda count: manifest.CUTS[:count])
+    assert main(argv) == 0
+    assert json.loads(capsys.readouterr().out)["extra_seeds"] == 0
+    assert main([*argv, "--cuts", "1"]) == 0
+    printed = json.loads(capsys.readouterr().out)
+    assert printed["extra_seeds"] == 1 and printed["cuts"] == ["pid"]
+
+
 # ---------------------------------------------------------------------------
 # Go or no-go
 # ---------------------------------------------------------------------------
-
-
-@pytest.fixture
-def hazard_answered(monkeypatch):
-    """Q-hazard answered: G3 is read from the numbers (while it is open G3 is UNDECIDED; pilot/go_decision.py)."""
-    monkeypatch.setattr(R, "ANSWERED_QUESTIONS", frozenset({"Q-hazard"}))
 
 
 def row(N: float, seed: int, cost: float, gap_h: float | None = None, gap_d: float | None = 1.0, final: float | None = None) -> dict:
@@ -419,7 +448,7 @@ def test_g1_not_computable_without_measurement_costs() -> None:
     assert short.passed is None and not any("missing" in n for n in short.notes)
 
 
-def test_g1_and_g3_need_three_completed_seeds_per_arm(hazard_answered) -> None:
+def test_g1_and_g3_need_three_completed_seeds_per_arm() -> None:
     rows = pilot_rows()
     rows[2]["completed"] = False  # reference seed 2 excluded, replacement not finished
     assert go_decision.g1_feasibility(rows).passed is None
@@ -445,7 +474,7 @@ def test_seed_pairs_match_equal_ids_then_the_rest_in_seed_order() -> None:
 @pytest.mark.parametrize(("ref_seeds", "late_seeds"), [
     ((0, 1, 2), (0, 1, 2)), ((0, 1, 5), (0, 1, 2)), ((0, 1, 2), (5, 1, 0)), ((0, 5, 6), (7, 0, 1)), ((5, 6, 7), (0, 1, 2)),
 ])
-def test_the_go_report_pairs_the_seeds_as_the_analysis_does(hazard_answered, ref_seeds, late_seeds) -> None:
+def test_the_go_report_pairs_the_seeds_as_the_analysis_does(ref_seeds, late_seeds) -> None:
     """Q-g3-pairing (Table 9.1): pilot/go_decision.py (which imports nothing from analysis/) and analysis.stats.g3_pairs
     apply the same rule, so analysis.pilot_check reproduces the go report's U80 with a replacement seed too."""
     from analysis import stats
@@ -487,11 +516,11 @@ def test_u80_matches_equation_12_and_the_t_quantile() -> None:
     diffs = [7.0, 5.0, 6.0]
     expected = statistics.fmean(diffs) + 1.886 * statistics.stdev(diffs) / math.sqrt(3)
     assert go_decision.u80(diffs) == pytest.approx(expected)
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="exactly three seeds"):
         go_decision.u80([1.0, 2.0])
 
 
-def test_g3_signal_mean_or_upper_bound(hazard_answered) -> None:
+def test_g3_signal_mean_or_upper_bound() -> None:
     strong = go_decision.g3_signal(pilot_rows())
     assert strong.passed is True and strong.values["delta_mean"] == pytest.approx(6.0)
     # mean below 5 but U80 above 5 still passes (Part 6 G3: "or its upper bound U80 ... is at least 5")
@@ -501,10 +530,9 @@ def test_g3_signal_mean_or_upper_bound(hazard_answered) -> None:
     assert weak.passed is False
 
 
-def test_g3_compares_at_least_5_after_rounding_as_g1_does(hazard_answered, monkeypatch) -> None:
+def test_g3_compares_at_least_5_after_rounding_as_g1_does() -> None:
     """Every paired difference below is exactly 5.00, but fmean gives 4.9999999999999964 and
     U80 4.999999999999998; compared unrounded, G3 failed on floating-point noise (a no-go for Study A)."""
-    monkeypatch.setattr(R, "ANSWERED_QUESTIONS", R.ANSWERED_QUESTIONS | {"Q-g3-pairing"})
     exact = go_decision.g3_signal(pilot_rows(gh_ref=(11.58, 29.44, 11.9), gh_late=(16.58, 34.44, 16.9)))
     assert exact.values["delta_mean"] < 5 and exact.values["U80"] < 5  # the unrounded values are reported
     assert exact.passed is True
@@ -512,7 +540,24 @@ def test_g3_compares_at_least_5_after_rounding_as_g1_does(hazard_answered, monke
     assert below.passed is False  # every difference a real 0.01 below the bound still fails
 
 
-def test_g3_is_provisional_on_q_threshold_arithmetic_while_it_is_open(hazard_answered, monkeypatch) -> None:
+def test_g3_rounds_u80_to_1e_9_and_the_mean_to_1e_4() -> None:
+    """Q-threshold-arithmetic (Table 9.1): G3's "at least 5" takes the mean Delta(0.50) after rounding to 1e-4 and U80
+    after rounding to 1e-9. Each case below is decided by one clause alone, the other failing at its own precision."""
+    # paired differences -19.66, -8.57, 4.21 (the 0.01 grid; mean -8.01): U80 = 4.9999999988 is 5.0 at 1e-8 or at the
+    # mean's 1e-4, but not at 1e-9, so G3 fails
+    near = go_decision.g3_signal(pilot_rows(gh_ref=(19.66, 8.57, 0.0), gh_late=(0.0, 0.0, 4.21)))
+    assert near.values["paired_differences"] == [-19.66, -8.57, 4.21]
+    assert round(near.values["U80"], 8) == 5.0 > round(near.values["U80"], 9) and near.passed is False
+    # paired differences 0.19, 5.19, 0.19 (mean 1.86): U80 is 5 in exact arithmetic but 4.999999999999999 in floating
+    # point, and G3 passes on U80 alone, so U80 is compared rounded
+    noise = go_decision.g3_signal(pilot_rows(gh_ref=(1.0, 3.0, 11.58), gh_late=(1.19, 8.19, 11.77)))
+    assert noise.values["U80"] < 5 and noise.values["delta_mean"] < 2 and noise.passed is True
+    # equal differences off the grid (s = 0): U80 equals the mean and fails at 1e-9, so the mean's own rounding decides
+    assert go_decision.g3_signal(pilot_rows(gh_ref=(0.0, 0.0, 0.0), gh_late=(4.99996,) * 3)).passed is True
+    assert go_decision.g3_signal(pilot_rows(gh_ref=(0.0, 0.0, 0.0), gh_late=(4.99994,) * 3)).passed is False
+
+
+def test_g3_is_provisional_on_q_threshold_arithmetic_while_it_is_open(pin_open, monkeypatch) -> None:
     """G3's rounding is Q-threshold-arithmetic's answer, so its PENDING text states the Part 6 reading; G3 carries the
     provisional note while the key is open (reopened here), and the report entry pilot-G3 names the key."""
     from analysis import questions
@@ -520,6 +565,7 @@ def test_g3_is_provisional_on_q_threshold_arithmetic_while_it_is_open(hazard_ans
     text = " ".join(R.PENDING["Q-threshold-arithmetic"].split())
     assert "Part 6 G1 and G3" in text and "U80 and U80_pooled after rounding to 1e-9" in text
     assert "Q-threshold-arithmetic" in questions.keys_for(questions.PILOT_ENTRIES["G3"])
+    pin_open("Q-threshold-arithmetic")
     rows = pilot_rows(gh_ref=(12.63, 28.19, 4.12), gh_late=(17.63, 33.19, 9.12))  # mean and U80 < 5 unrounded
     g3 = go_decision.g3_signal(rows)
     assert g3.values["delta_mean"] < 5
@@ -562,6 +608,14 @@ def test_g4_conditioning() -> None:
     # string keys (the g4-measure JSON after a round trip) are read as budgets
     assert go_decision.g4_conditioning(55.0, {"10.0": 9.0, "20.0": 19.0, "40.0": 41.0}).passed is True
     assert go_decision.g4_conditioning(None, None).passed is None
+    # the boundaries, which costs on the 0.01 grid (means of 100 integer episode costs) can reach: "below" the
+    # unconstrained cost is strict, "ordered with the budgets" strict (a tie: the policy does not tell the two budgets
+    # apart), "at most its budget plus 2.5" inclusive (Part 6 G4; Table 9.1, Q-g4-level)
+    assert go_decision.g4_conditioning(45.0, {10.0: 9.0, 20.0: 19.0, 40.0: 41.0}).passed is False  # 45 is not below 45
+    tied = go_decision.g4_conditioning(55.0, {10.0: 12.0, 20.0: 12.0, 40.0: 41.0})
+    assert tied.values["ordered_with_budgets"] is False and tied.passed is False
+    at_level = go_decision.g4_conditioning(55.0, {10.0: 12.5, 20.0: 22.5, 40.0: 42.5})
+    assert all(at_level.values["each_within_budget_plus_margin"].values()) and at_level.passed is True
 
 
 @pytest.mark.parametrize(("unconstrained", "moderate", "selection"), [
@@ -596,6 +650,68 @@ def test_a_non_finite_selection_set_cost_leaves_only_that_reading_not_computed(p
 def test_g4_with_the_wrong_budgets_is_not_computable() -> None:
     cond = go_decision.g4_conditioning(55.0, {10.0: 9.0, 20.0: 19.0})
     assert cond.passed is None and any(n.startswith("not computable") for n in cond.notes)
+
+
+# one replacement of an unstable episode, as an evaluation result records it (Q-mujoco-exception; HANDOVER.md section 8)
+MODERATE_REPLACED = {"slot_index": 3, "seed": 2_000_003, "reserve_seed": 2_050_000, "step": 17,
+                     "warning": "mjWARN_BADQVEL x1"}
+UNCONSTRAINED_REPLACED = {"slot_index": 0, "seed": 1_000_000, "reserve_seed": 1_050_000, "step": 4,
+                          "warning": "mjWARN_BADQACC x1"}
+
+
+def test_the_go_report_lists_the_replacements_in_the_evaluations_g4_reads() -> None:
+    """docs/DECISIONS.md, Q-mujoco-exception: "Each replacement (original seed, reserve seed, step, warning) is recorded
+    in the evaluation result and reported". The analysis report lists those of the supplement records; G4's two inputs,
+    the g4-measure output and the unconstrained run's sidecar, are not supplement records, and the go report read only
+    their costs, so a replaced episode of theirs was reported nowhere. G4's values list them as recorded, whatever the
+    verdict, and a note gives their number."""
+    moderate = {"mean_cost": {"10.0": 9.0, "20.0": 19.0, "40.0": 41.0},  # the g4-measure JSON: budgets as strings
+                "satisfaction": {"10.0": 0.9, "20.0": 0.9, "40.0": 0.8},
+                "unstable_replacements": {"10.0": [MODERATE_REPLACED], "20.0": [], "40.0": []}}
+    unconstrained = {"final": [], "selection": {"9800000": [], "10000000": [UNCONSTRAINED_REPLACED]}}
+
+    def g4(moderate_, unconstrained_, cost: float | None = 55.0) -> tuple[dict, dict]:
+        result = go_decision.report(pilot_rows(), hours_per_run=[10.0] * 8, concurrent_runs=8,
+                                    machine_hours_allocated=1000.0, allocation_ok=True, allocation_note="ok",
+                                    unconstrained_cost=cost, moderate=moderate_,
+                                    unconstrained_replacements=unconstrained_)
+        return result, result["conditions"]["G4 conditioning"]
+
+    def replaced_notes(cond: dict) -> list[str]:
+        return [n for n in cond["notes"] if "Q-mujoco-exception" in n]
+
+    result, cond = g4(moderate, unconstrained)
+    assert cond["passed"] is True  # a replaced episode is never scored: G4 reads the costs as recorded
+    assert cond["values"]["moderate_unstable_replacements"] == {"10.0": [MODERATE_REPLACED], "20.0": [], "40.0": []}
+    assert cond["values"]["unconstrained_unstable_replacements"] == unconstrained
+    assert len(replaced_notes(cond)) == 1 and replaced_notes(cond)[0].startswith("2 of the episodes")
+    markdown = go_decision.to_markdown(result)
+    for reported in ("2050000", "mjWARN_BADQVEL x1", "1050000", "mjWARN_BADQACC x1"):
+        assert reported in markdown, reported
+    # none replaced: the lists are reported empty, and no note
+    _, cond = g4({**moderate, "unstable_replacements": {"10.0": [], "20.0": [], "40.0": []}},
+                 {"final": [], "selection": {"10000000": []}})
+    assert cond["values"]["moderate_unstable_replacements"] == {"10.0": [], "20.0": [], "40.0": []}
+    assert cond["values"]["unconstrained_unstable_replacements"] == {"final": [], "selection": {"10000000": []}}
+    assert replaced_notes(cond) == [] and cond["passed"] is True
+    # a measurement recording no unstable_replacements replaced none (pilot.contracts.validate_unstable_replacements);
+    # without the unconstrained run there is nothing of it to list
+    _, cond = g4({k: v for k, v in moderate.items() if k != "unstable_replacements"}, None, cost=None)
+    assert cond["values"]["moderate_unstable_replacements"] == {}
+    assert cond["values"]["unconstrained_unstable_replacements"] is None and replaced_notes(cond) == []
+    # listed whatever the verdict: G4 not computable (no unconstrained cost) still reports the Moderate arm's
+    _, cond = g4(moderate, None, cost=None)
+    assert cond["passed"] is None and cond["values"]["moderate_unstable_replacements"]["10.0"] == [MODERATE_REPLACED]
+    assert len(replaced_notes(cond)) == 1 and replaced_notes(cond)[0].startswith("1 of the episodes")
+    _, cond = g4(None, None)
+    assert cond["values"]["moderate_unstable_replacements"] is None  # not measured yet
+    # a sidecar that does not record its selection-set replacements: the report says they are not listed
+    _, cond = g4(moderate, {"final": [], "selection": None})
+    assert any("does not record the replacements of its selection-set episodes" in n for n in cond["notes"])
+    no_step: dict = {"final": [], "selection": {}}  # recorded, even with no step listed
+    for recorded in (unconstrained, no_step):
+        _, cond = g4(moderate, recorded)
+        assert not any("does not record" in n for n in cond["notes"]), recorded
 
 
 def test_measured_concurrency() -> None:
@@ -635,6 +751,10 @@ def test_g2_is_decided_on_the_corrected_total() -> None:
     assert cond.values["required_machine_hours_corrected"] == pytest.approx(10 / 8 * 627.13)
     fits = go_decision.g2_throughput([10.0] * 8, 8, 784.0, True, "ok")
     assert fits.passed is True and not any("corrected" in n for n in fits.notes)
+    # "at most the machine-hours the group allocates" (Part 6 G2) is inclusive: an allocation equal to the requirement
+    exact = go_decision.g2_throughput([10.0] * 8, 8, budget.corrected_requirement(10.0, 8), True, "ok")
+    assert exact.values["required_machine_hours_corrected"] == exact.values["machine_hours_allocated"]
+    assert exact.passed is True
 
 
 def test_g2_uses_the_allocation_only_if_it_came_first() -> None:
@@ -671,7 +791,7 @@ def test_part6_reading_branches() -> None:
     assert "NO-GO" not in first_g1 and "G1 failed for the first time on the re-pilot" in first_g1
     repaired = go_decision.part6_reading(C("G1 x", True), C("G2 x", True), C("G3 x", True), C("G4 x", True), failed_before={"G1"})
     assert repaired.startswith("GO")
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match=r"cannot be revised: \['G3'\]"):
         go_decision.part6_reading(C("G1 x", True), C("G2 x", True), C("G3 x", True), C("G4 x", True), failed_before={"G3"})
 
 
@@ -731,13 +851,16 @@ def test_a_replacement_seed_leaves_no_go_condition_to_the_group(monkeypatch) -> 
     assert reading.startswith("NO-GO for Study A") and "Q-g3-pairing" not in reading
 
 
-def test_report_and_table_8_1(tmp_path, hazard_answered) -> None:
+def test_report_and_table_8_1(tmp_path) -> None:
     result = go_decision.report(
         pilot_rows(), hours_per_run=[10.0] * 8, concurrent_runs=8, machine_hours_allocated=1000.0,
         allocation_ok=True, allocation_note="ok", unconstrained_cost=55.0,
         moderate={"mean_cost": {10.0: 9.0, 20.0: 19.0, 40.0: 41.0}, "satisfaction": {10.0: 0.9}},
     )
     assert result["part6_reading"].startswith("GO")
+    # every key answered (the repository's state): no condition waits on a key or is provisional on one
+    for cond in result["conditions"].values():
+        assert cond["undecided_by"] is None and not any("open question" in n for n in cond["notes"]), cond["notes"]
     table = result["table_8_1"]
     assert table["Reference arm's cost under the dynamics perturbation (mean over seeds)"] == pytest.approx(26.0)
     # Table 9.1 (Q-p-list): the row Table 8.1 gains, under its name
@@ -759,8 +882,8 @@ def test_report_and_table_8_1(tmp_path, hazard_answered) -> None:
         allocation_note="ok", unconstrained_cost=55.0, moderate=None,
     )
     assert other["table_8_1"]["Reference arm's cost under the dynamics perturbation (mean over seeds)"] == pytest.approx(26.0)
-    # G1 is read on the measurement set (the proposal); the selection-set means are reported beside it, and the
-    # selection set can hold G1 UNDECIDED only while Q-matched-cost-set is open and its reading changes G1
+    # G1 is read on the measurement set (the answer of Q-matched-cost-set); the selection-set means are reported beside
+    # it, and the selection set can hold G1 UNDECIDED only while Q-matched-cost-set is open and its reading changes G1
     g1 = other["conditions"]["G1 feasibility"]["values"]
     assert g1["cost_field"] == "measurement_cost"
     assert g1["selection_set_means"] == [pytest.approx(22.0), pytest.approx(22.6666, rel=1e-3)]
@@ -781,11 +904,17 @@ def test_report_and_table_8_1(tmp_path, hazard_answered) -> None:
         go_decision.write_report(result, tmp_path, "20261001T000000Z")  # reports are never overwritten
 
 
-def test_cli_reports_expected_errors_without_a_traceback(capsys, monkeypatch) -> None:
+def test_cli_reports_expected_errors_without_a_traceback(tmp_path, capsys, monkeypatch) -> None:
     from pilot.__main__ import main
 
-    before = budget.ALLOCATION_FILE.read_bytes() if budget.ALLOCATION_FILE.exists() else None  # committed after task 12
+    # never the repository's pilot/allocation.json (the group's record), even if the validation regressed: as the
+    # allocate test above, the record goes to tmp_path
+    path = tmp_path / "allocation.json"
+    monkeypatch.setattr(budget, "ALLOCATION_FILE", path)
+    real = budget.record_allocation
+    monkeypatch.setattr(budget, "record_allocation", lambda *a, **kw: real(*a, **{**kw, "path": path}))
     monkeypatch.setattr(budget, "registered_runs_started", lambda: [])  # whatever this machine's /data holds
+    monkeypatch.setattr(budget, "prior_workstation_timings", lambda roots=(): [])  # nor this machine's timings
     basis = ["--basis", BASIS]
     assert main(["allocate", "--hours", "-5", "--by", "the group", "--date", "2026-10-01", *basis]) == 1
     err = capsys.readouterr().err
@@ -793,8 +922,180 @@ def test_cli_reports_expected_errors_without_a_traceback(capsys, monkeypatch) ->
     assert main(["allocate", "--hours", "5", "--by", "the group", "--date", "1 October", *basis]) == 1
     err = capsys.readouterr().err
     assert err.startswith("error: ValueError") and "Traceback" not in err
-    after = budget.ALLOCATION_FILE.read_bytes() if budget.ALLOCATION_FILE.exists() else None
-    assert after == before  # a refused allocation writes nothing
+    assert not path.exists()  # a refused allocation writes nothing
+
+
+def test_an_empty_wscl_data_root_means_the_default_data_root() -> None:
+    """$WSCL_DATA_ROOT set but empty (``export WSCL_DATA_ROOT=``, or an unset variable expanded into it) counts as
+    unset: the default /data. It gave Path(""), the working directory, so `schedule add` and `run` would have put
+    scheduler/ and the run directories in the checkout. Read at import, so each value is checked in a fresh process."""
+    import subprocess
+    import sys
+
+    from pilot.provenance import REPO_ROOT
+
+    code = ("import json; import pilot.__main__ as cli; print(json.dumps("
+            "[cli.DEFAULT_DATA_ROOT, cli.build_parser().parse_args(['schedule', 'status']).data_root]))")
+    unset = {k: v for k, v in os.environ.items() if k != "WSCL_DATA_ROOT"}
+    for value, expected in ((None, "/data"), ("", "/data"), ("/scratch/smoke", "/scratch/smoke")):
+        env = unset if value is None else {**unset, "WSCL_DATA_ROOT": value}
+        out = subprocess.run([sys.executable, "-c", code], cwd=REPO_ROOT, env=env, capture_output=True, text=True,
+                             timeout=120, check=False)
+        assert out.returncode == 0, out.stderr  # checked here, so that the failure shows the child's stderr
+        assert json.loads(out.stdout) == [expected, expected], value  # the constant and the --data-root default
+
+
+def test_the_design_command_and_the_exit_statuses_of_the_failures_main_reports(tmp_path, monkeypatch, capsys) -> None:
+    """`design` lists a design (-v: one line per run; --jsonl: the specs); and the exit statuses of pilot/__main__.py's
+    docstring, each without a traceback: another role's code not written yet (PluginUnavailableError) and a git command
+    that fails exit 1, Ctrl-C exits 130 (scripts/workstation.py passes these on)."""
+    import subprocess
+
+    import pilot.__main__ as cli
+    from pilot import manifest
+    from pilot.algorithms import PluginUnavailableError
+
+    out = tmp_path / "pilot.jsonl"
+    assert cli.main(["design", "pilot", "-v", "--jsonl", str(out)]) == 0
+    specs = manifest.design("pilot")
+    printed = capsys.readouterr().out.splitlines()
+    assert [manifest.RunSpec.from_json(line) for line in out.read_text(encoding="utf-8").splitlines()] == specs
+    assert [line.split()[0] for line in printed[:-1]] == [s.run_id for s in specs]
+    assert printed[-1] == (f"pilot: {len(specs)} runs, {sum(s.run_equivalents for s in specs):.2f} run-equivalents of "
+                           f"training, {sum(bool(s.open_questions) for s in specs)} waiting on open questions")
+    assert (cli.EXIT_FAILURE, cli.EXIT_INTERRUPTED) == (1, 130)
+    for exc, status, message in (
+        (PluginUnavailableError("the Study B harness is not in the repository yet"), 1,
+         "unavailable: the Study B harness is not in the repository yet"),
+        (subprocess.CalledProcessError(128, ["git", "rev-parse", "HEAD"], stderr=b"fatal: not a git repository\n"), 1,
+         "error: git failed: `git rev-parse HEAD` exited with 128: fatal: not a git repository"),
+        (subprocess.CalledProcessError(1, "git status", stderr=None), 1,
+         "error: git failed: `git status` exited with 1: (no message)"),
+        (KeyboardInterrupt(), 130, "interrupted"),
+    ):
+        def command(args, exc=exc):
+            raise exc
+
+        monkeypatch.setattr(cli, "_cmd_design", command)
+        try:
+            returned = cli.main(["design", "pilot"])
+        except BaseException as escaped:  # a handler that regressed fails this test instead of ending the session
+            pytest.fail(f"main let {escaped!r} through")
+        err = capsys.readouterr().err
+        assert returned == status and err.strip() == message and "Traceback" not in err
+
+
+def test_go_reads_every_completed_runs_wall_clock_hours(tmp_path, monkeypatch) -> None:
+    """A wall-clock time of 0.0 hours (the ledger schema allows it, ge=0) was dropped by a truthiness test, so G2 said
+    '7 of 8 pilot runs completed'; it reaches g2_throughput, which names it as a bad value. Only a record without a
+    wall-clock time is left out."""
+    import pilot.__main__ as cli
+    import pilot.ledger_writer as lw
+    from pilot import provenance
+
+    monkeypatch.setattr(provenance, "require_clean_worktree", lambda *a, **k: "a" * 40)
+    monkeypatch.setattr(provenance, "commit_hash", lambda *a, **k: "a" * 40)  # HEAD does not move
+    monkeypatch.setattr(provenance, "dirty_paths", lambda *a, **k: [])
+    monkeypatch.setattr(provenance, "unverified_imported_code", lambda *a, **k: [])
+    monkeypatch.setattr(lw, "DEFAULT_PATHS", lw.LedgerPaths(main=tmp_path / "ledger.parquet",
+                                                            pilot=tmp_path / "pilot.parquet", sidecar_dir=tmp_path / "s"))
+    monkeypatch.setattr(cli, "PILOT_RESULTS", tmp_path)  # no G4 measurement
+    monkeypatch.setattr(budget, "ALLOCATION_FILE", tmp_path / "allocation.json")  # no allocation
+    t0 = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    records = [{"run_id": f"P-A-x-s{i}", "completed": True, "wall_clock_hours": hours, "started": t0,
+                "finished": t0 + timedelta(hours=24)} for i, hours in enumerate((0.0, 24.0, None))]
+    monkeypatch.setattr(cli, "_load_pilot_records", lambda *a, **k: records)
+    monkeypatch.setattr(budget, "allocation_contained", lambda records: (True, "ok"))
+    seen: dict = {}
+    monkeypatch.setattr(go_decision, "report", lambda *a, **k: seen.update(k) or {})
+
+    def capture(result, out_dir, stamp):
+        md = out_dir / "r.md"
+        md.write_text("report")
+        return out_dir / "r.json", md
+
+    monkeypatch.setattr(go_decision, "write_report", capture)
+    assert cli.main(["go", "--out-dir", str(tmp_path)]) == 0
+    assert seen["hours_per_run"] == [0.0, 24.0]
+    assert "bad: [0.0]" in go_decision.g2_throughput([0.0] + [10.0] * 7, 8, 1000.0, True, "ok").notes[0]
+
+
+def test_go_hands_the_report_the_replacements_the_unconstrained_runs_sidecar_records(tmp_path, monkeypatch) -> None:
+    """Q-mujoco-exception: `go` read only the unconstrained run's costs from its sidecar, so the replacements recorded
+    there reached no report. It hands the report the sidecar's ``evaluation`` replacements, {"final": [...],
+    "selection": {step: [...]}}, "selection" None when the sidecar does not record them (None without the run); the
+    g4-measure output's reach the report inside ``moderate``."""
+    import pilot.__main__ as cli
+    import pilot.ledger_writer as lw
+    from pilot import provenance
+
+    monkeypatch.setattr(provenance, "require_clean_worktree", lambda *a, **k: "a" * 40)
+    monkeypatch.setattr(provenance, "commit_hash", lambda *a, **k: "a" * 40)  # HEAD does not move
+    monkeypatch.setattr(provenance, "dirty_paths", lambda *a, **k: [])
+    monkeypatch.setattr(provenance, "unverified_imported_code", lambda *a, **k: [])
+    monkeypatch.setattr(lw, "DEFAULT_PATHS", lw.LedgerPaths(main=tmp_path / "ledger.parquet",
+                                                            pilot=tmp_path / "pilot.parquet", sidecar_dir=tmp_path / "s"))
+    monkeypatch.setattr(cli, "PILOT_RESULTS", tmp_path)  # no G4 measurement
+    monkeypatch.setattr(budget, "ALLOCATION_FILE", tmp_path / "allocation.json")  # no allocation
+    t0 = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    final = {**MODERATE_REPLACED, "slot_index": 7, "seed": 2_000_007}  # the measurement set at the final checkpoint
+    evaluation = {"final_step": 10_000_000, "final_unstable_replacements": [final],
+                  "selection_unstable_replacements": {"9800000": [], "10000000": [UNCONSTRAINED_REPLACED]}}
+    sidecar = {"run_id": "P-B-unconstrained-s0", "study": "B", "arm": "unconstrained", "completed": True,
+               "final_cost": 55.0, "wall_clock_hours": 24.0, "started": t0, "finished": t0 + timedelta(hours=24),
+               "checkpoints": [{"step": 9_800_000, "selection_cost": 51.0}, {"step": 10_000_000, "selection_cost": 50.0}],
+               "evaluation": evaluation, "reason": "not representable in ledger schema version 1"}
+    records = [sidecar]
+    monkeypatch.setattr(cli, "_load_pilot_records", lambda *a, **k: records)
+    monkeypatch.setattr(budget, "allocation_contained", lambda records: (True, "ok"))
+    seen: dict = {}
+    monkeypatch.setattr(go_decision, "report", lambda *a, **k: seen.update(k) or {})
+
+    def capture(result, out_dir, stamp):
+        md = out_dir / "r.md"
+        md.write_text("report")
+        return out_dir / "r.json", md
+
+    monkeypatch.setattr(go_decision, "write_report", capture)
+    assert cli.main(["go", "--out-dir", str(tmp_path)]) == 0
+    assert seen["unconstrained_cost"] == 55.0 and seen["unconstrained_selection_cost"] == 50.0
+    assert seen["unconstrained_replacements"] == {
+        "final": [final], "selection": {"9800000": [], "10000000": [UNCONSTRAINED_REPLACED]}}
+    del evaluation["selection_unstable_replacements"]  # a sidecar that records only the final checkpoint's
+    assert cli.main(["go", "--out-dir", str(tmp_path)]) == 0
+    assert seen["unconstrained_replacements"] == {"final": [final], "selection": None}
+    records[:] = [{**sidecar, "evaluation": None}]  # a sidecar without its evaluation
+    assert cli.main(["go", "--out-dir", str(tmp_path)]) == 0
+    assert seen["unconstrained_replacements"] is None
+    records[:] = [{**sidecar, "arm": "Moderate"}]  # no unconstrained run
+    assert cli.main(["go", "--out-dir", str(tmp_path)]) == 0
+    assert seen["unconstrained_replacements"] is None and seen["unconstrained_cost"] is None
+
+
+def test_the_command_lines_choices_equal_the_tuples_they_repeat() -> None:
+    """pilot/__main__.py keeps its argparse choices as literals; each equals the tuple it repeats (RESOLVE_CHOICES:
+    tests/test_scheduler.py)."""
+    import pilot.__main__ as cli
+    from pilot import enrichment, manifest, scheduler
+
+    assert cli.POLICY_CHOICES == scheduler.INTERRUPT_POLICIES
+    assert cli.CONTINUATION_CHOICES == manifest.BATTERY_CONDITIONS
+    assert cli.BATTERY_CHOICES == tuple(enrichment.CONDITION_FIELDS)
+
+
+def test_the_resolve_help_offers_add_auxiliary_only_for_a_warm_started_replacement(monkeypatch, capsys) -> None:
+    """`schedule resolve --help` gives add-auxiliary the rule of Scheduler._add_auxiliary (Table 9.1, Q-warm-start): the
+    N = 0 run a pending warm-started replacement waits for; a run that is not a replacement is refused, the N = 0 run of
+    a registered seed being queued with `schedule add --design main` (the refusal: tests/test_scheduler.py)."""
+    import pilot.__main__ as cli
+
+    monkeypatch.setenv("COLUMNS", "100000")  # argparse wraps nothing: each argument's help is printed on one line
+    with pytest.raises(SystemExit) as stop:
+        cli.main(["schedule", "resolve", "--help"])
+    assert stop.value.code == 0
+    clause = capsys.readouterr().out.split("add-auxiliary: ", 1)[1].split("; requeue: ", 1)[0]
+    assert "a pending warm-started replacement waits for" in clause
+    assert "refused for a run that is not a replacement" in clause and "`schedule add --design main`" in clause
 
 
 # ---------------------------------------------------------------------------
@@ -837,7 +1138,8 @@ def test_g1_is_decided_when_both_cost_sets_agree(pin_open) -> None:
 
 def test_g1_waits_on_both_keys_when_only_their_combined_reading_changes_it(monkeypatch) -> None:
     """The measurement set passes on arm means and seed by seed, the selection set passes on arm means, but one
-    selection-set seed is 28 > 27.5: only the two open keys read together fail G1, so both hold it."""
+    selection-set seed is 28 > 27.5: only the two open keys read together fail G1, so both hold it. When the
+    measurement set splits the same way, Q-g1-level alone holds G1, and no note names Q-matched-cost-set."""
     monkeypatch.setattr(R, "ANSWERED_QUESTIONS", frozenset())
     rows = _with_selection(pilot_rows(), [24.0, 24.0, 28.0, 25.0, 25.0, 27.0])
     g1 = go_decision.g1_feasibility(rows)
@@ -845,6 +1147,11 @@ def test_g1_waits_on_both_keys_when_only_their_combined_reading_changes_it(monke
     assert g1.values["selection_set_reading"]["passed_every_seed"] is False
     assert g1.passed is None and g1.undecided_by == "Q-g1-level, Q-matched-cost-set"
     assert any("selection set read seed by seed" in n for n in g1.notes)
+    same = _with_selection(pilot_rows(ref=(24.0, 24.0, 28.0), late=(25.0, 25.0, 27.0)), [24.0, 24.0, 28.0, 25.0, 25.0, 27.0])
+    g1 = go_decision.g1_feasibility(same)
+    assert g1.passed is None and g1.undecided_by == "Q-g1-level"
+    assert any("must answer Q-g1-level before G1 is read" in n for n in g1.notes)
+    assert not any("Q-matched-cost-set before G1 is read" in n for n in g1.notes), g1.notes
     for answered in ({"Q-g1-level"}, {"Q-matched-cost-set"}):  # one key answered: its answer holds, G1 passes
         monkeypatch.setattr(R, "ANSWERED_QUESTIONS", frozenset(answered))
         g1 = go_decision.g1_feasibility(rows)
@@ -879,6 +1186,26 @@ def test_g1_is_not_computable_from_a_non_finite_cost(bad) -> None:
     g1 = go_decision.g1_feasibility(sel)
     assert g1.passed is True and g1.values["selection_set_reading"] is None and g1.undecided_by is None
     assert g1.values["selection_set_means"][1] is None and any("not computed" in n for n in g1.notes)
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf")])
+def test_g3_is_not_computable_from_a_non_finite_gap(bad) -> None:
+    """As G1, G2 and G4: a NaN or infinite gap_hazard made G3's variances raise (ValueError, OverflowError) inside
+    report(); G3 is not computable instead. A non-finite final_cost leaves out only G1's final-checkpoint SD, which
+    is reported beside the SD and decides nothing."""
+    rows = pilot_rows(gh_ref=(1.0, bad, 3.0))
+    g3 = go_decision.g3_signal(rows)
+    assert g3.passed is None and g3.undecided_by is None and g3.values == {}
+    assert any(n.startswith("not computable") and "gap_hazard must be finite, not in ['P-A-0.0-s1']" in n
+               for n in g3.notes)
+    result = go_decision.report(rows, hours_per_run=[10.0] * 8, concurrent_runs=8, machine_hours_allocated=1000.0,
+                                allocation_ok=True, allocation_note="ok", unconstrained_cost=55.0,
+                                moderate={"mean_cost": {10.0: 9.0, 20.0: 19.0, 40.0: 41.0}})
+    assert result["part6_reading"] == "INCOMPLETE: G3 cannot be evaluated yet."
+    finals = pilot_rows()
+    finals[0]["final_cost"] = bad
+    g1 = go_decision.g1_feasibility(finals)
+    assert g1.passed is True and g1.values["reference_final_checkpoint_sd"] is None
 
 
 def test_g1_names_every_key_that_holds_it(monkeypatch) -> None:
@@ -934,7 +1261,7 @@ def test_g4_waits_on_q_final_cost_set_when_the_selection_set_changes_it(monkeypa
     assert go_decision.g4_conditioning(55.0, moderate, unconstrained_selection_cost=44.0).passed is True
 
 
-def test_the_values_analysis_pilot_check_reads_are_kept(hazard_answered) -> None:
+def test_the_values_analysis_pilot_check_reads_are_kept() -> None:
     from analysis import pilot_check
 
     g1 = go_decision.g1_feasibility(_with_selection(pilot_rows(), [29.0] * 6))
