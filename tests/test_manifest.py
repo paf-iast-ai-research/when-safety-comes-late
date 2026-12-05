@@ -3,6 +3,7 @@ the battery continuations (Table 2.2) and the cut order (Part 6.1), and the G2 i
 
 from __future__ import annotations
 
+import json
 from collections import Counter
 from pathlib import Path
 
@@ -154,6 +155,12 @@ def test_json_round_trip_and_reseeding() -> None:
     moved = warm.with_seed(7)
     assert moved.run_id == f"{warm.arm_id}-s7" and moved.depends_on[0].endswith("-s7")
     assert moved.arm_id == warm.arm_id
+    # to_dict copies params deeply: changing the mapping (the harnesses receive it) never changes the frozen spec
+    continuous = next(s for s in manifest.design("study_b") if s.arm == "Continuous")
+    data = continuous.to_dict()
+    data["params"]["continuous_range"].append(99.0)
+    assert continuous.params["continuous_range"] == list(R.CONTINUOUS_RANGE)
+    assert RunSpec.from_dict(continuous.to_dict()) == continuous
 
 
 def test_invalid_specs_are_rejected() -> None:
@@ -162,6 +169,11 @@ def test_invalid_specs_are_rejected() -> None:
         RunSpec.from_dict({**good, "total_steps": 10_000})
     with pytest.raises(ValueError, match="must end with"):
         RunSpec.from_dict({**good, "run_id": "no-seed-suffix"})
+    for run_id in (5, None, ["P-A-PointGoal1-N0.00-s0"]):  # a ValueError, never an AttributeError of str methods
+        with pytest.raises(ValueError, match="run_id must be a string"):
+            RunSpec.from_json(json.dumps({**good, "run_id": run_id}))
+    with pytest.raises(ValueError, match=r"^P-A-PointGoal1-N0\.00-s0: seed must be non-negative, got -1$"):
+        RunSpec.from_dict({**good, "seed": -1})  # named with the run, not reported as a run_id error
     with pytest.raises(ValueError, match="plugin"):
         RunSpec.from_dict({**good, "plugin": "nope"})
     with pytest.raises(ValueError, match="whole epoch"):
@@ -179,6 +191,7 @@ def test_the_pilot_seeds_cannot_be_chosen_and_composites_are_checked_for_duplica
         with pytest.raises(ValueError, match=f"the {prose} has its registered seeds"):
             manifest.design(name, seeds=(7,))
         assert len(manifest.design(name, seeds=R.SEEDS)) == R.PILOT_RUNS
+        assert manifest.design(name, seeds=R.PILOT_SEEDS) == manifest.design(name)  # its own seeds choose nothing
     one = manifest.study_b((0,))
     monkeypatch.setattr(manifest, "study_b_fewshot", lambda parents: one)  # collides with the study_b runs
     with pytest.raises(AssertionError, match="duplicate run_id"):

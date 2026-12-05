@@ -45,14 +45,16 @@ from __future__ import annotations
 import json
 import re
 from pathlib import Path
+from types import ModuleType
 from typing import Any, Iterator
 
 from pilot import provenance
 
 SUPPLEMENT_SUBDIR = "supplement"
+# Used with fullmatch ("$" would also match before a trailing newline).
 # A part names a record within its run: a condition ("hazard") or a few-shot budget ("b5", "b15").
-_PART = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]*$")
-_RUN_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]*-s[0-9]+$")  # a run_id ends with '-s<seed>'
+_PART = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]*")
+_RUN_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]*-s[0-9]+")  # a run_id ends with '-s<seed>'
 _REPRODUCIBLE = "code_commit"  # the only field a reproduced record may differ in (accept_reproduction)
 
 
@@ -72,7 +74,7 @@ def supplement_dir(ledger_path: Path | str) -> Path:
     return Path(ledger_path).parent / SUPPLEMENT_SUBDIR
 
 
-def _schema():
+def _schema() -> ModuleType:
     from results import supplement_schema
 
     return supplement_schema
@@ -82,10 +84,10 @@ def _check_names(kind: str, run_id: str, part: str | None) -> None:
     S = _schema()
     if not isinstance(kind, str) or kind not in S.KIND_MODELS:
         raise SupplementError(f"unknown supplement kind {kind!r}; choose from {list(S.KIND_MODELS)}")
-    if not isinstance(run_id, str) or not _RUN_ID.match(run_id):
+    if not isinstance(run_id, str) or not _RUN_ID.fullmatch(run_id):
         raise SupplementError(f"{run_id!r} is not a run_id (it must end with '-s<seed>')")
     if kind in S.PART_KINDS:
-        if not isinstance(part, str) or not _PART.match(part) or ".." in part:
+        if not isinstance(part, str) or not _PART.fullmatch(part) or ".." in part:
             raise SupplementError(f"a {kind} record needs a part (its condition or budget), got {part!r}")
     elif part is not None:
         raise SupplementError(f"a {kind} record has one file per run and no part, got {part!r}")

@@ -15,16 +15,21 @@ Design decisions (see docs/ledger_schema_memo.md):
   6. lambda_at_selection: most recent epoch at or before the checkpoint step.
 
 Checkpoint cadence. Checkpoints are saved every 200,000 steps, at onset,
-and at the end of training. Onset at N=0.25 lands on step 2,500,000 (total-
-steps matched) or 3,340,000 (constrained-steps matched, Q-rounding), neither
-a multiple of 200,000; the schema stores any non-negative integer step.
+and at the end of training; a Study A run with a late onset also saves
+onset + 200,000 steps (Q-manipulation-point), and a run whose total is off
+the 200,000-step grid saves its selection window, total - k x 200,000 for
+k = 1..9 (Q-selection-window). Onset at N=0.25 lands on step 2,500,000
+(total-steps matched) or 3,340,000 (constrained-steps matched, Q-rounding),
+neither a multiple of 200,000; the schema stores any non-negative integer
+step.
 
 Map keys. Parquet and PyArrow can store float64 map keys; this schema uses
 string keys on disk by design, so that the spelling of a float key is fixed
 ("5.0") and the composite sr_fewshot key ("5.0_200000") has the same map
 type. A mode="before" validator, which runs on every construction (not only
-on read), normalises both dict and list-of-(key, value) shapes and coerces
-the keys of the float-keyed fields to float.
+on read), normalises both dict and list-of-(key, value) shapes (and any
+other mapping, read as its items) and coerces the keys of the float-keyed
+fields to float.
 
 Path portability. Checkpoint paths stored in the ledger are POSIX strings,
 not host-native paths, so the ledger is portable across operating systems.
@@ -49,7 +54,8 @@ pilot.ledger_writer.ledger_transaction, which holds the ledger's lock.
 # 2026-10-02 (X-ledger-schema-amendment, docs/DECISIONS.md), to be ratified
 # with the other decisions and approved by Role 4's pull request before the
 # first pilot ledger row; with the corrections of 2026-10-02 that follow the
-# decisions of that day. See "Changes since the freeze" in
+# decisions of that day, and those of 2026-11-17 after a review of the
+# committed schema. See "Changes since the freeze" in
 # docs/ledger_schema_memo.md.
 
 from __future__ import annotations
@@ -57,6 +63,7 @@ from __future__ import annotations
 import math
 import os
 import tempfile
+from collections.abc import Mapping
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from typing import Annotated, Any, Dict, List, Literal, Optional
@@ -184,8 +191,8 @@ SELECTION_FIELDS = (
     "gap_transfer",
 )
 # Results of the matching rule and the evaluations, which a failed run
-# (completed=False; Part 5: excluded and repeated with the next seed) never
-# receives.
+# (completed=False; Part 5.6: excluded and repeated with the next unused
+# seed) never receives.
 COMPLETED_ONLY_FIELDS = (
     "matched_checkpoint_path",
     "matched_checkpoint_step",
@@ -217,22 +224,27 @@ def _normalise_map(v: Any, *, coerce_keys_to_float: bool) -> Any:
 
     PyArrow returns map columns as either a dict or a list of (key, value)
     tuples depending on the version and code path. Both shapes (and a tuple
-    of pairs) are accepted here. When ``coerce_keys_to_float`` is True, the
-    keys are converted to float; otherwise they are left as-is.
+    of pairs) are accepted here, and so is any other mapping (a
+    MappingProxyType, a UserDict), which is read as the list of its items:
+    Pydantic's lax dict validation would accept it as it is, past every
+    check below. When ``coerce_keys_to_float`` is True, the keys are
+    converted to float; otherwise they are left as-is.
 
-    Returns None for None, and the input unchanged if it is neither a dict
-    nor a list or tuple (Pydantic then reports the type error). Raises
-    ValueError for a list whose elements are not (key, value) pairs (each
-    must be a tuple or list of length 2; a dict of two entries is not one),
-    for an unhashable key, for a key that occurs twice in a list of pairs,
-    for a bytes key (in every map field), and, under float coercion, for a
-    key that is not numeric (a boolean key, and a string key holding '_' or
-    whitespace, such as '1_5', included) and for two keys that are equal
-    after coercion (for example '10' and '10.0'), so that no entry is
+    Returns None for None, and the input unchanged if it is neither a
+    mapping nor a list or tuple (Pydantic then reports the type error).
+    Raises ValueError for a list whose elements are not (key, value) pairs
+    (each must be a tuple or list of length 2; a dict of two entries is not
+    one), for an unhashable key, for a key that occurs twice in a list of
+    pairs, for a bytes key (in every map field), and, under float coercion,
+    for a key that is not numeric (a boolean key, and a string key holding
+    '_' or whitespace, such as '1_5', included) and for two keys that are
+    equal after coercion (for example '10' and '10.0'), so that no entry is
     silently dropped or misread.
     """
     if v is None:
         return v
+    if isinstance(v, Mapping) and not isinstance(v, dict):
+        v = list(v.items())
     if isinstance(v, (list, tuple)):
         pairs: Dict[Any, Any] = {}
         for item in v:
@@ -663,9 +675,13 @@ class LedgerRow(BaseModel):
     ) -> Optional[Dict[str, float]]:
         """Keys are 'budget_horizon' in the canonical spelling '5.0_200000'
         (pilot.contracts.fewshot_key), with an unseen budget and a horizon of
-        Table 2.5, so that one cell has one key."""
+        Table 2.5, so that one cell has one key. A budget's horizons are
+        those of its one continuation (Q-studyb-eval): Table 2.5's three, or
+        the first alone under Part 6.1 cut 3 ("keeping only the first
+        horizon")."""
         if v is None:
             return v
+        held: Dict[float, set] = {}
         for key in v:
             if not isinstance(key, str) or "_" not in key:
                 raise ValueError(
@@ -699,6 +715,16 @@ class LedgerRow(BaseModel):
                 raise ValueError(
                     f"sr_fewshot key must be in the canonical spelling "
                     f"{canonical!r}, got {key!r}"
+                )
+            held.setdefault(budget, set()).add(horizon)
+        cut = {min(VALID_FEWSHOT_HORIZONS)}
+        for budget, horizons in held.items():
+            if horizons != VALID_FEWSHOT_HORIZONS and horizons != cut:
+                raise ValueError(
+                    f"sr_fewshot holds horizons {sorted(horizons)} at budget "
+                    f"{budget}, not the horizons of one continuation: "
+                    f"{sorted(VALID_FEWSHOT_HORIZONS)} (Table 2.5) or "
+                    f"{sorted(cut)} alone (Part 6.1 cut 3; Q-studyb-eval)"
                 )
         return v
 
@@ -831,7 +857,8 @@ class LedgerRow(BaseModel):
                 if getattr(self, name) is not None:
                     raise ValueError(
                         f"completed=False cannot have {name}: a failed run "
-                        "is excluded and repeated with the next seed (Part 5)"
+                        "is excluded and repeated with the next unused seed "
+                        "(Part 5.6)"
                     )
         if self.finished is not None and self.finished < self.started:
             raise ValueError(

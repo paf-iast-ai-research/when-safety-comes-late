@@ -15,9 +15,9 @@ environment, one process), and compares. ``--plugin`` chooses the configuration
   study_b            the Moderate arm of Study B (Role 5's budget-conditioned plug-in, Table 3.4)
   unconstrained_ppo  the pilot's unconstrained PPO run (Part 3.6)
 
-Each is seed 0 of the arm with its run_id, length, open questions (the exempt keys below) and
-(study_a_pid) onset changed; the report records every change from the arm ("arm", "changed_from_arm",
-"late_onset_rule"). The open questions of the arm that change no update
+Each but ppolag (no arm of the design) is seed 0 of an arm, with its run_id, length, open questions
+(the exempt keys below) and (study_a_pid) onset changed; the report records every change from the arm
+("arm", "changed_from_arm", "late_onset_rule"). The open questions of the arm that change no update
 (pilot.scheduler.DETERMINISM_EXEMPT_KEYS: the Study B ordering keys and Q-plasticity-definitions) do
 not hold the check.
 
@@ -29,7 +29,8 @@ The comparisons:
 
   default form (First Tasks, stronger): every non-timing column of progress.csv for every epoch
       (episode cost, return, losses, multiplier, ...) and every tensor of every checkpoint
-      (actor, critics, optimiser states, normaliser, multiplier), bit for bit; 2 epochs = 40,000 steps.
+      (actor, critics, optimiser states, normaliser, multiplier), bit for bit (a tensor's bytes, a float's
+      IEEE bytes: identical NaNs are equal, -0.0 is not 0.0); 2 epochs = 40,000 steps.
   --registered-form (Table 3.1 as written; through envs.evaluation.evaluate_checkpoint, Role 2's
       harness, contract 6 in pilot/contracts.py): identical evaluation cost at the first scheduled
       checkpoint (200,000 steps = epoch-10.pt; epoch-0.pt is the untrained initial policy, and
@@ -48,7 +49,8 @@ that is reopened.
 Writes ledger/determinism/determinism-<UTC time>.json and .md (determinism-<plugin>-<UTC time> for a
 plug-in other than ppolag); the report records the plug-in. Exit code 0 only if the check passed:
 identical results, the same config hash, and both runs trained on the commit the report names, which
-is still HEAD at the end, from a clean tree (not required with --allow-dirty).
+is still HEAD at the end, from a clean tree that is still clean at the end ("same_commit"; the clean
+tree is not required with --allow-dirty).
 
     python scripts/determinism_check.py                 # on the workstation, from a clean commit
     python scripts/determinism_check.py --registered-form --plugin study_a
@@ -65,6 +67,7 @@ import csv
 import hashlib
 import json
 import os
+import struct
 import subprocess
 import sys
 import tempfile
@@ -81,6 +84,7 @@ from pilot.launch import MULTIPLIER_COLUMN, plain  # noqa: E402
 from pilot.manifest import RunSpec  # noqa: E402
 from pilot.scheduler import (  # noqa: E402
     DETERMINISM_CHECK_PLUGINS,
+    DETERMINISM_DIR,
     DETERMINISM_LATE_ONSET,
     DETERMINISM_REGISTERED_FORM,
     determinism_arm,
@@ -89,9 +93,12 @@ from pilot.scheduler import (  # noqa: E402
     determinism_spec,
 )
 
-OUT_DIR = REPO / "ledger" / "determinism"
+OUT_DIR = REPO / DETERMINISM_DIR
+# A report's "check" without --registered-form (scripts/workstation.py reads it from here)
+DEFAULT_FORM = "bitwise form (First Tasks, Role 1 step 10)"
 TIME_COLUMNS = ("Time/Total", "Time/Rollout", "Time/Update", "Time/Epoch", "Time/FPS")
 BUDGET_PLUGINS = ("study_b",)  # budget-conditioned: its evaluation depends on Q-studyb-eval (envs/evaluation.py)
+LOG_TAIL_LINES = 20  # the lines of a launcher's log that a run without a train_result.json is reported with
 
 
 def make_spec(total_steps: int, plugin: str = "ppolag") -> RunSpec:
@@ -130,7 +137,11 @@ def train_once(spec: RunSpec, run_dir: Path, allow_dirty: bool, allow_pending: b
     with open(run_dir / "launch.log", "wb") as log:
         code = subprocess.run(cmd, cwd=REPO, env=env, stdout=log, stderr=subprocess.STDOUT).returncode
     if not (run_dir / "train_result.json").exists():
-        raise SystemExit(f"the launcher exited {code} without a train_result.json; see {run_dir / 'launch.log'}")
+        # The run directory goes with the check's temporary directory (kept only with --keep): the end of the log,
+        # where the launcher's error is, goes into the message
+        tail = (run_dir / "launch.log").read_text(encoding="utf-8", errors="replace").splitlines()[-LOG_TAIL_LINES:]
+        raise SystemExit(f"the launcher exited {code} without a train_result.json; the end of its log "
+                         f"{run_dir / 'launch.log'} (kept only with --keep):\n" + "\n".join(tail))
     result = json.loads((run_dir / "train_result.json").read_text(encoding="utf-8"))
     if code != 0 or result["status"] != "completed":
         raise SystemExit(f"training failed in {run_dir}: {result.get('failure_cause')} {result.get('detail', '')[-500:]}")
@@ -171,8 +182,21 @@ def checkpoint_contents(omnisafe_dir: Path) -> dict[str, dict]:
     return contents
 
 
+def _bits(value: Any) -> Any:
+    """A checkpoint leaf as the bitwise form compares it: a tensor's bytes, a float's IEEE bytes (identical NaNs
+    are equal, -0.0 is not 0.0), any other value itself."""
+    import torch
+
+    if isinstance(value, torch.Tensor):
+        return value.detach().cpu().contiguous().numpy().tobytes()
+    if isinstance(value, float):
+        return struct.pack("<d", value)
+    return value
+
+
 def compare(a_dir: Path, b_dir: Path) -> dict:
-    """The bitwise form: every non-timing progress.csv value and every checkpoint value of two runs, compared."""
+    """The bitwise form: every non-timing progress.csv value and every checkpoint value of two runs, compared bit
+    for bit (``_bits``)."""
     import torch
 
     rows_a, rows_b = progress_rows(a_dir), progress_rows(b_dir)
@@ -199,10 +223,11 @@ def compare(a_dir: Path, b_dir: Path) -> dict:
                 differences.append(f"{name}{key}: types differ ({type(va).__name__} vs {type(vb).__name__})")
             elif isinstance(va, torch.Tensor):
                 tensors += 1
-                if va.dtype != vb.dtype or va.shape != vb.shape or not torch.equal(va, vb):
+                raw = _bits(va)
+                if va.dtype != vb.dtype or va.shape != vb.shape or raw != _bits(vb):
                     differences.append(f"{name}{key}: tensors differ")
-                digest.update(va.detach().cpu().contiguous().numpy().tobytes())
-            elif va != vb:
+                digest.update(raw)
+            elif _bits(va) != _bits(vb):
                 differences.append(f"{name}{key}: {va!r} vs {vb!r}")
     # Every multiplier column (Study B logs one per training level; contract 3), besides cost and return.
     per_epoch = [
@@ -310,14 +335,17 @@ def main(argv: list[str] | None = None) -> int:
     same_config = train_a.get("config_hash") is not None and train_a.get("config_hash") == train_b.get("config_hash")
     # Both runs must have trained on the commit the report names, from a clean tree, and HEAD must still be that
     # commit: a commit landing between runA and runB (separate launcher processes) would otherwise give a pass for
-    # code neither run, or only one, trained on.
+    # code neither run, or only one, trained on. The tree must also still be clean at the end, as the scheduler's
+    # gate (pilot.scheduler.determinism_report_plugin, "worktree_dirty") and scripts/workstation.py require: a tracked
+    # file changed while the check ran fails it as a moved HEAD does ("same_commit" false), not as runs that differ.
     run_commits = [train_a.get("commit_hash"), train_b.get("commit_hash")]
     runs_dirty = [train_a.get("worktree_dirty"), train_b.get("worktree_dirty")]
     end_commit = provenance.commit_hash()
+    worktree_dirty = bool(provenance.dirty_paths())
     same_code = (run_commits == [commit, commit] and end_commit == commit
-                 and (args.allow_dirty or runs_dirty == [False, False]))
+                 and (args.allow_dirty or (runs_dirty == [False, False] and not worktree_dirty)))
     report = {
-        "check": DETERMINISM_REGISTERED_FORM if args.registered_form else "bitwise form (First Tasks, Role 1 step 10)",
+        "check": DETERMINISM_REGISTERED_FORM if args.registered_form else DEFAULT_FORM,
         "plugin": args.plugin,
         "passed": bool(result["identical"] and same_config and same_code),
         "same_config_hash": same_config,
@@ -326,7 +354,7 @@ def main(argv: list[str] | None = None) -> int:
         "run_commits": run_commits,
         "runs_worktree_dirty": runs_dirty,
         "commit_at_end": end_commit,
-        "worktree_dirty": bool(provenance.dirty_paths()),
+        "worktree_dirty": worktree_dirty,
         # A rehearsal (uncommitted code, or open questions bypassed) never releases the scheduler's gate.
         "rehearsal_only": bool(args.allow_dirty or args.allow_pending),
         "allow_pending": bool(args.allow_pending),

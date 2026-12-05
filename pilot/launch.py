@@ -32,8 +32,14 @@ epochs already trained when a plug-in or hook refuses during training (the train
 many and the traceback), unless training had already gone non-finite, which Part 5.6 excludes like
 any other non-finite run. The evaluation stage exits the same way: a refusal leaves the run trained,
 and a harness (or a repository module it imports) that is not written yet is EXIT_UNAVAILABLE. Any
-other exception (an evaluation that breaks contract 1, a library missing from the environment)
-propagates, so Python exits 1, which the scheduler records as eval_failed or launch_failed.
+other exception raised from the plug-in's factory to the end of training is a run outcome, never an
+exit 1: ``classify_training`` classifies it by Part 5.6 and train_result.json records it (EXIT_FAILED,
+or EXIT_COMPLETED when the run is complete). Any other exception that escapes a stage (an evaluation
+that breaks contract 1; a library missing from the environment when the plug-in is imported, or in
+the evaluation stage; a train_result.json that cannot be written) propagates, so Python exits 1:
+the scheduler records eval_failed (evaluation), launch_failed (training, before the claim) or, after
+the claim with no train_result.json, an end without a final result of process origin (Table 9.1,
+Q-interrupted-run; pilot/scheduler.py).
 
 ``--allow-pending`` (smoke tests only, on a smoke data root) lets both stages run with open
 questions: it skips the spec's run gates and opens the result gates of ``pilot.errors`` for this
@@ -91,7 +97,7 @@ read_progress = rundir.read_progress
 # progress.csv columns of OmniSafe's losses (Loss/Loss_pi, ...), checked for non-finite values (Part 5.6).
 LOSS_PREFIX = "Loss/"
 
-# Exit codes of both stages. Any other exception propagates, and Python exits 1 (module docstring).
+# Exit codes of both stages. An exception that escapes a stage propagates, and Python exits 1 (module docstring).
 EXIT_COMPLETED = 0
 # Also argparse's exit status for a usage error; callers tell the two apart by train_result.json
 # (written for every failed run, never for a usage error) and the claim, never by the code alone.
@@ -111,8 +117,6 @@ CONFIG_SOURCE = provenance.REPO_ROOT / "configs" / "omnisafe" / "SOURCE.json"
 # such a module does not define yet, means that code is not written yet, so the stage is
 # unavailable (exit 4), not failed.
 PluginUnavailableError = algorithms.PluginUnavailableError
-REPOSITORY_PACKAGES = algorithms.REPOSITORY_PACKAGES
-is_repository_module = algorithms.is_repository_module
 is_missing_repository_import = algorithms.is_missing_repository_import
 
 
@@ -373,11 +377,13 @@ def classify_training(
     status is 'completed' or 'failed'; failure_cause is one of the ledger's causes
     (crash, incomplete, non_finite_loss, non_finite_multiplier) or None. ``state_cause`` is
     ``nonfinite_state`` of the algorithm when training raised. An exception whose model and
-    multiplier are finite is a crash, whatever its message: a NaN that reaches torch.distributions
-    from an observation or the normaliser is not a non-finite loss. A run is complete only when
-    every epoch is logged and the final checkpoint loads. A log that cannot be read counts as nothing
-    logged; a last TotalEnvSteps that is not a number counts as zero steps (the run is incomplete).
-    Neither is an error of this function.
+    multiplier are finite is a crash, whatever its message (a NaN that reaches torch.distributions
+    from an observation or the normaliser is not a non-finite loss), unless the run is complete:
+    an error after the last epoch and the final checkpoint does not undo them, so the run is kept
+    (Part 5.6: "A run that completes is kept"). A run is complete only when every epoch is logged
+    and the final checkpoint loads. A log that cannot be read counts as nothing logged; a last
+    TotalEnvSteps that is not a number counts as zero steps (the run is incomplete). Neither is an
+    error of this function.
     """
     omnisafe_dir, rows = _read_log(run_dir)
     logged = _log_nonfinite(rows)
@@ -535,16 +541,17 @@ def train(spec: RunSpec, run_dir: Path, *, allow_dirty: bool = False, allow_pend
 
     The first SIGTERM, SIGINT or SIGHUP (INTERRUPT_SIGNALS) from the installation of the handlers (right
     after the claim) to the end of training ends the run as an interruption (EXIT_INTERRUPTED,
-    train_result.json status "interrupted"). Any other signal (a second one, or one after training
-    ended) is only recorded.
+    train_result.json status "interrupted"), unless every epoch is logged and the final checkpoint
+    loads (the run is kept, Part 5.6) or the log already shows a non-finite loss or multiplier (the
+    failure stands). Any other signal (a second one, or one after training ended) is only recorded.
     On every exit from here on, the caller's original handlers are restored and the recorded signals
     are re-delivered to them, after train_result.json is written when it can be.
 
     A spec with ``depends_on`` has its dependencies resolved before the claim
-    (``pilot.dependencies.resolve``: each a completed run with the expected spec, a continuation's
-    parent checkpoint present and the one the spec names, and not a smoke run unless this one is
-    too; RunRefused otherwise). They are passed to the plug-in in ``cfgs.pilot_cfgs.dependencies``
-    and recorded in train_result.json (pilot/dependencies.py).
+    (``pilot.dependencies.resolve``: each a completed run whose spec.json names the expected run_id,
+    a continuation's parent checkpoint present and the one the spec names, and not a smoke run unless
+    this one is too; RunRefused otherwise). They are passed to the plug-in in
+    ``cfgs.pilot_cfgs.dependencies`` and recorded in train_result.json (pilot/dependencies.py).
     ``allow_pending`` (smoke tests only) also opens the result gates of ``pilot.errors`` while the
     plug-in is built and trained.
     """
@@ -676,10 +683,10 @@ def _train_claimed(
         elif nonfinite is not None:
             # Training had already gone non-finite when the refusal came (for example the injection's
             # bit-identity check at onset meets NaN weights, metrics.interventions.plasticity_injection:
-            # torch.equal(nan, nan) is False). Part 5.6 excludes that run; discarding it instead would relaunch it, reproduce
-            # the NaN with the same seed (Table 3.1), and never let the exclusion (and its
-            # replacement seed) start. So it is classified like any other training error, and the
-            # refusal is kept in the detail.
+            # torch.equal(nan, nan) is False). Part 5.6 excludes that run; discarding it instead would
+            # relaunch it, reproduce the NaN with the same seed (Table 3.1), and never let the exclusion
+            # (and its replacement seed) start. So it is classified like any other training error, and
+            # the refusal is kept in the detail.
             exception = exc
             refused_after = f"{type(exc).__name__}: {exc}"
             print(f"{refused_after}\nraised during training after a non-finite state ({nonfinite}); the run is "
@@ -692,7 +699,8 @@ def _train_claimed(
             # (Table 3.1 determinism), on the commit that fixes the refusal. A record of the attempt
             # goes to the train log (stderr) first.
             _discard_attempt(run_dir, exc, learning=learning)
-            if is_missing_repository_import(exc):  # a repository module, or a name of one, imported during training
+            # a repository module, or a name of one, imported during training
+            if isinstance(exc, ImportError) and is_missing_repository_import(exc):
                 raise PluginUnavailableError(
                     f"training of {spec.run_id} imported {exc.name!r} (or a name from it), which is not in the "
                     f"repository yet: {exc}"
@@ -772,6 +780,10 @@ def _discard_attempt(run_dir: Path, exc: BaseException, *, learning: bool) -> No
     When training had started, the train log first records how many epochs are discarded and the
     traceback, because the refusal was raised deep inside a plug-in or hook (for example an
     intervention refused at onset, HANDOVER.md section 8) and the output that would show it is removed.
+    Whatever part of the output cannot be removed (for example a file still busy on a network mount)
+    is named in the train log, to be removed by hand: the scheduler relaunches a pending run only
+    into a directory holding nothing but spec.json, and this launcher refuses a directory with
+    output. The claim is removed in every case.
     """
     if learning:
         try:
@@ -784,8 +796,18 @@ def _discard_attempt(run_dir: Path, exc: BaseException, *, learning: bool) -> No
             + "".join(traceback.format_exception(type(exc), exc, exc.__traceback__)),
             file=sys.stderr,
         )
-    shutil.rmtree(run_dir / OMNISAFE_SUBDIR, ignore_errors=True)
+    failures: list[str] = []
+
+    def not_removed(function: Any, path: str, exc_info: Any) -> None:
+        if not isinstance(exc_info[1], FileNotFoundError):  # no output yet, or already gone: nothing to remove
+            failures.append(f"{path}: {exc_info[1]}")
+
+    shutil.rmtree(run_dir / OMNISAFE_SUBDIR, onerror=not_removed)
     (run_dir / CLAIM_FILE).unlink(missing_ok=True)
+    if failures:
+        print(f"could not remove {run_dir / OMNISAFE_SUBDIR} ({failures[0]}; {len(failures)} path(s) not removed); "
+              "remove it by hand before the run is relaunched: the scheduler and this launcher refuse a run "
+              "directory that holds output", file=sys.stderr)
 
 
 def evaluate(spec: RunSpec, run_dir: Path, *, allow_dirty: bool = False, allow_pending: bool = False) -> int:
@@ -873,8 +895,8 @@ def evaluate(spec: RunSpec, run_dir: Path, *, allow_dirty: bool = False, allow_p
 
 
 def _step_keyed(mapping: dict[Any, Any]) -> dict[str, Any]:
-    """``mapping`` with every checkpoint-step key as the digit string JSON stores (``contracts._step_key``)."""
-    return {str(contracts._step_key(k)): v for k, v in mapping.items()}
+    """``mapping`` with every checkpoint-step key as the digit string JSON stores (``contracts.step_key``)."""
+    return {str(contracts.step_key(k)): v for k, v in mapping.items()}
 
 
 def _refuse_existing_evaluation(spec: RunSpec, run_dir: Path) -> None:
@@ -903,7 +925,7 @@ def _check_evaluation_record(spec: RunSpec, evaluation: dict[str, Any]) -> None:
         if record is None:
             raise contracts.ContractError(f"{spec.run_id}: the evaluation holds no per-episode costs and returns "
                                           "(episode_costs, episode_returns; contract 1, results/supplement_schema.py)")
-        ledger_writer._validated_record("evaluation", record)
+        ledger_writer.validated_record("evaluation", record)
     except ledger_writer.LedgerWriteError as exc:
         raise contracts.ContractError(str(exc)) from exc
 

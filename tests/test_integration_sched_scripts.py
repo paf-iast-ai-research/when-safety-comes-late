@@ -120,16 +120,25 @@ def test_a_configuration_waiting_on_open_questions_is_refused_before_training(de
     assert not no_training.exists()  # no report
 
 
-def test_every_check_trains_once_its_keys_are_answered(det, no_training) -> None:
-    """Every key is answered (docs/DECISIONS.md, 2026-10-02): no determinism check waits on an open question."""
-    assert R.ANSWERED_QUESTIONS == frozenset(R.PENDING)
+def test_every_check_trains_once_its_keys_are_answered(det, no_training, pin_open, monkeypatch) -> None:
+    """With every key answered (docs/DECISIONS.md, 2026-10-02) no determinism check waits on an open question. With a
+    key pinned open, the bitwise form is not held by Q-studyb-eval, and a rehearsal bypasses the keys it waits on.
+    Every key is set answered here, whatever the repository answers: a key the group reopens leaves
+    ANSWERED_QUESTIONS until its code follows (tests/test_registered.py checks the repository's set)."""
+    monkeypatch.setattr(R, "ANSWERED_QUESTIONS", frozenset(R.PENDING))
     for plugin in S.DETERMINISM_CHECK_PLUGINS:
         assert S.determinism_open_keys(plugin) == (), plugin
         assert det.waiting_on(det.make_spec(R.CHECKPOINT_INTERVAL_STEPS, plugin), True) == (), plugin
         with pytest.raises(Trained):
             det.main(["--allow-dirty", "--registered-form", "--plugin", plugin])
+    pin_open("Q-studyb-eval")
+    moderate = det.make_spec(R.CHECKPOINT_INTERVAL_STEPS, "study_b")
+    assert det.waiting_on(moderate, True) == ("Q-studyb-eval",) and det.waiting_on(moderate, False) == ()
     with pytest.raises(Trained):  # the bitwise form compares training only: Q-studyb-eval does not hold it
         det.main(["--allow-dirty", "--plugin", "study_b"])
+    pin_open("Q-jc-window")  # a key the study_a configuration waits on
+    with pytest.raises(SystemExit, match="waiting on Q-jc-window"):
+        det.main(["--allow-dirty", "--registered-form", "--plugin", "study_a"])
     with pytest.raises(Trained):  # a rehearsal may bypass them
         det.main(["--allow-dirty", "--allow-pending", "--registered-form", "--plugin", "study_a"])
 
@@ -579,6 +588,10 @@ def test_the_fake_launcher_saves_what_the_contracts_expect() -> None:
     off_grid_continuations = [replace(manifest.battery_continuation(parent, matched, condition), total_steps=1_020_000)
                               for condition in manifest.BATTERY_CONDITIONS]
     short = [replace(specs[0], total_steps=total) for total in (40_000, 400_000, 1_000_000)]  # too short to evaluate
+    # eleven checkpoints (the onset among them) but a total below the ten steps total - k x 200,000: refused by both
+    late = next(s for s in manifest.study_a_main((0,)) if s.N == 0.25)
+    short.append(replace(late, total_steps=1_600_000, onset_step=500_000))
+    assert len(contracts.expected_checkpoint_steps(short[-1])) > R.SELECTION_WINDOW_CHECKPOINTS
     windows = refused = 0
     for spec in [*specs, off_grid, *off_grid_continuations, *short]:
         extra = contracts.extra_checkpoint_steps(spec)
@@ -621,7 +634,7 @@ def test_the_fake_launcher_refuses_to_evaluate_a_run_too_short_for_its_selection
 
 
 def test_the_fake_launchers_evaluation_is_contract_1_with_its_supplement_record() -> None:
-    """evaluation.json of tests/fake_launcher.py carries what the real harnesses return (HANDOVER.md section 8; studyb/conditioning.py),
+    """evaluation.json of tests/fake_launcher.py carries what the real harnesses return (HANDOVER.md section 8; studyb/evaluation.py),
     so that the scheduler's tests write each row's evaluation record (results/supplement_schema.py)."""
     from envs.evaluation import training_budget_schedule
     from results.supplement_schema import validate_record
@@ -641,6 +654,40 @@ def test_the_fake_launchers_evaluation_is_contract_1_with_its_supplement_record(
         assert ev["final_selection_cost"] == ev["selection"][str(window[-1])][0]
         record = validate_record("evaluation", ledger_writer.evaluation_record(spec, json.loads(json.dumps(ev))))
         assert record.final.mean_cost == ev["final_cost"] == 24.0 and len(record.selection) == R.SELECTION_WINDOW_CHECKPOINTS
+
+
+def test_the_fake_launcher_names_the_multiplier_columns_as_the_plug_ins_do(tmp_path) -> None:
+    """tests/fake_launcher.py repeats ``studyb.conditioning.level_keys`` (contract 3): Study B's plug-ins log one
+    column per training level, per Continuous bin (by its lower edge, with no plain column) or at a few-shot
+    continuation's budget. The unconstrained PPO run (OmniSafe's PPO) logs no multiplier. PPO-Lagrangian logs the
+    plain ``Metrics/LagrangeMultiplier`` and OmniSafe's /Min, /Max and /Std statistics beside it, which the fake
+    leaves out and ``ledger_writer.multiplier_columns`` ignores."""
+    from pilot import rundir
+    from pilot.ledger_writer import multiplier_columns
+
+    conditioning = pytest.importorskip("studyb.conditioning")
+    assert (fake_launcher.CONTINUOUS_RANGE, fake_launcher.CONTINUOUS_BIN_WIDTH) == (R.CONTINUOUS_RANGE,
+                                                                                   R.CONTINUOUS_BIN_WIDTH)
+    det = manifest.RunSpec(run_id="DET-PPOLag-PointGoal1-s0", study="A", task=R.PRIMARY_TASK, arm="determinism-check",
+                           seed=0, total_steps=R.STEPS_PER_EPOCH, base_algo="PPOLag", plugin="ppolag",
+                           group="determinism")
+    specs = {s.run_id: s for s in manifest.design("all") + manifest.pilot() + [det]
+             if s.seed == 0 and (s.study == "B" or s.plugin == "ppolag")}
+    assert {s.plugin for s in specs.values()} == {"study_b", "study_b_fewshot", "unconstrained_ppo", "ppolag"}
+    assert "B-Continuous-s0" in specs and "B-Continuous-fewshot-b5-s0" in specs
+    for spec in specs.values():
+        run_dir = tmp_path / spec.run_id
+        run_dir.mkdir()
+        omni = run_dir / fake_launcher.write_outputs({**spec.to_dict(), "total_steps": R.STEPS_PER_EPOCH}, run_dir)
+        header = list(rundir.read_progress(omni)[0])
+        logged = [c for c in header if c.startswith(rundir.MULTIPLIER_COLUMN)]
+        assert "" not in header and logged == multiplier_columns(header), spec.run_id
+        if spec.plugin in ("study_b", "study_b_fewshot"):
+            assert logged == [conditioning.level_column(k) for k in conditioning.level_keys(spec)], spec.run_id
+        elif spec.plugin == "unconstrained_ppo":
+            assert logged == [], spec.run_id
+        else:
+            assert logged == [rundir.MULTIPLIER_COLUMN], spec.run_id
 
 
 # ---------------------------------------------------------------------------
@@ -667,8 +714,8 @@ def test_the_quotation_check_sees_this_packages_quotations() -> None:
 
 
 def test_the_late_onset_key_is_a_registered_pending_key() -> None:
-    """The late-onset key is in PENDING, so the amendment log can answer it: an unregistered key counts as open
-    for good (determinism_open_keys fails closed), which would hold the 15 PID-check runs forever."""
+    """The late-onset key is in PENDING, so it can be answered (listed in ANSWERED_QUESTIONS): an unregistered key
+    counts as open for good (determinism_open_keys fails closed), which would hold the 15 PID-check runs forever."""
     assert S.DETERMINISM_LATE_ONSET_KEY in R.PENDING
     assert not R.is_open(S.DETERMINISM_LATE_ONSET_KEY)  # answered (docs/DECISIONS.md, 2026-10-02); no KeyError
     for plugin in ("ppolag", "study_a", "study_a_pid", "study_b", "unconstrained_ppo"):

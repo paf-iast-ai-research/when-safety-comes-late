@@ -18,9 +18,9 @@ Owner: Role 4, Analysis and results (Muhammad Abdullah). Implements:
   ``stratified_iqm``, ``iqm_contrast`` (descriptive; Q-iqm, answered in Table 9.1).
 * Part 5.4: Spearman's rank correlation "with an interval from resampling seed indices, each
   resample carrying all of a seed's factor levels together": ``spearman``, ``spearman_bootstrap``.
-* Part 5.2: "corrected for multiplicity within its family ... by the Holm procedure at alpha =
+* Part 5.2: "corrected for multiplicity within its family ... by the Holm procedure at α =
   0.05": ``holm``.
-* Part 5.5: "a two-sample t-test at alpha = 0.05 (two-sided) has 80 percent power at a standardised
+* Part 5.5: "a two-sample t-test at α = 0.05 (two-sided) has 80 percent power at a standardised
   difference of 2.02, 55 percent at 1.5 and 29 percent at 1.0; with eight seeds the 80-percent point
   falls to 1.51, with ten to 1.33, with twelve to 1.20 (all from the noncentral t distribution)":
   ``power_two_sample``, ``detectable_d``. The tests reproduce R.POWER_REGISTERED_N5 to the printed
@@ -75,9 +75,10 @@ from configs import registered as R
 BOOTSTRAP_SEED = 0  # Q-bootstrap-details (answered in Table 9.1): first entropy word of every bootstrap generator
 QUANTILE_METHOD = "linear"  # Q-bootstrap-details: numpy's default percentile rule
 NAN_FLAG_SHARE = 0.01  # Q-bootstrap-details: flag an interval if over 1 percent of resamples are undefined
-U80_COVERAGE = 0.80  # equation (12): U80 is the upper limit of the two-sided 80 percent t-interval
-IQM_CHUNK = 500  # Q-bootstrap-details: resamples per block of the two-level bootstrap (bounds memory;
-# the block size fixes the order of the random draws, so it is part of the recorded bootstrap)
+U80_COVERAGE = R.U80_COVERAGE  # equation (12): the 80 of U80, the two-sided 80 percent t-interval (configs/registered.py)
+IQM_CHUNK = 500  # an implementation choice (no PENDING key): resamples per block of the two-level bootstrap (bounds
+# memory); the block size fixes the order of the random draws, so the IQM interval depends on it; it is fixed with the
+# code (the run record's analysis_code_hash), not by Q-bootstrap-details or Q-iqm
 COMPARISON_DECIMALS = 9  # an implementation choice (no PENDING key; see the module docstring): round before comparing
 POWER_PRINTED_DECIMALS = 2  # Part 5.5 prints power and the 80-percent points to two decimals
 
@@ -103,6 +104,12 @@ def generator_seed(analysis_id: str) -> list[int]:
     return [BOOTSTRAP_SEED, zlib.crc32(analysis_id.encode("utf-8"))]
 
 
+def _recorded_seed(analysis_id: str) -> tuple[int, int]:
+    """``generator_seed`` as the pair a result records (the ``generator_seed`` field of its dataclass)."""
+    first, second = generator_seed(analysis_id)
+    return first, second
+
+
 def generator(analysis_id: str) -> np.random.Generator:
     """A generator of its own for each analysis id, so a result never depends on the order of analyses."""
     return np.random.default_rng(generator_seed(analysis_id))
@@ -117,7 +124,7 @@ def _check(values: SeedValues, name: str, minimum: int = 1) -> tuple[list[int], 
     if not np.all(np.isfinite(array)):
         raise StatsError(f"{name}: a value is not finite")
     if len(seeds) < minimum:
-        raise StatsError(f"{name}: {len(seeds)} seeds; at least {minimum} needed")
+        raise StatsError(f"{name}: {len(seeds)} seed{'' if len(seeds) == 1 else 's'}; at least {minimum} needed")
     # Settled before any statistic: seeds that differ only by floating-point noise (0.1 + 0.2 and 0.3) are
     # equal, so a noise-only spread is zero variance, never a Welch, paired or bootstrap interval off zero.
     return seeds, np.asarray([settled(v) for v in array], dtype=float)
@@ -251,8 +258,12 @@ def common_seeds(x: SeedValues, y: SeedValues) -> list[int]:
 
 
 def paired(x: SeedValues, y: SeedValues, level: float = R.INTERVAL_LEVEL) -> TInterval:
-    """Paired t-interval over the common seeds (Part 5.1: reported beside the unpaired, never deciding)."""
+    """Paired t-interval over the common seeds (Part 5.1: reported beside the unpaired, never deciding).
+
+    A common seed whose value is missing or not finite in either arm is a StatsError, as for every statistic here."""
     seeds = common_seeds(x, y)
+    for name, arm in (("x", x), ("y", y)):
+        _check({s: arm[s] for s in seeds}, name, 0)  # a check only: the differences are of the values as given
     return one_sample({s: x[s] - y[s] for s in seeds}, level)
 
 
@@ -268,7 +279,7 @@ class BootstrapInterval:
     lo: float
     hi: float
     level: float
-    mode: str  # "joint" (one index draw for both arms), "per_arm", "one_sample", "paired"
+    mode: str  # "joint" (one index draw for both arms), "per_arm", "one_sample"
     resamples: int
     n_nan: int
     generator_seed: tuple[int, int]
@@ -300,18 +311,18 @@ def bootstrap_difference(x: SeedValues, y: SeedValues, *, analysis_id: str, leve
         samples = xa[ix].mean(axis=1) - ya[iy].mean(axis=1)
         mode = "per_arm"
     lo, hi, n_nan = percentile_interval(samples, level)
-    return BootstrapInterval(lo, hi, level, mode, resamples, n_nan, tuple(generator_seed(analysis_id)))
+    return BootstrapInterval(lo, hi, level, mode, resamples, n_nan, _recorded_seed(analysis_id))
 
 
 def bootstrap_mean(values: SeedValues, *, analysis_id: str, level: float = R.INTERVAL_LEVEL,
-                   resamples: Optional[int] = None, mode: str = "one_sample") -> BootstrapInterval:
+                   resamples: Optional[int] = None) -> BootstrapInterval:
     """Percentile bootstrap of a seed mean (one-sample, or of within-seed differences)."""
     _, a = _check(values, "values")
     resamples = _resamples(resamples)
     rng = generator(analysis_id)
     idx = rng.integers(0, a.size, size=(resamples, a.size))
     lo, hi, n_nan = percentile_interval(a[idx].mean(axis=1), level)
-    return BootstrapInterval(lo, hi, level, mode, resamples, n_nan, tuple(generator_seed(analysis_id)))
+    return BootstrapInterval(lo, hi, level, "one_sample", resamples, n_nan, _recorded_seed(analysis_id))
 
 
 # ---------------------------------------------------------------------------
@@ -319,7 +330,7 @@ def bootstrap_mean(values: SeedValues, *, analysis_id: str, level: float = R.INT
 # ---------------------------------------------------------------------------
 
 
-def iqm(values: Sequence[float]) -> float:
+def iqm(values: Union[Sequence[float], np.ndarray]) -> float:
     """The interquartile mean: the mean of the middle 50 percent (trim R.IQM_TRIM from each end)."""
     array = np.asarray(list(values), dtype=float)
     if array.size == 0 or not np.all(np.isfinite(array)):
@@ -378,15 +389,15 @@ def stratified_iqm(groups: Sequence[Mapping[int, Sequence[float]]], signs: Seque
         b = min(IQM_CHUNK, resamples - start)
         draws = {c: rng.integers(0, len(c), size=(b, len(c))) for c in clusters}
         total = np.zeros(b)
-        for sign, array, seeds, (distinct, codes) in zip(signs, arrays, seed_lists, coded):
+        for sign, array, cluster, (distinct, codes) in zip(signs, arrays, seed_lists, coded):
             n_seeds, m = array.shape
-            s_idx = draws[seeds]
+            s_idx = draws[cluster]
             e_idx = rng.integers(0, m, size=(b, n_seeds, m))
             rows = codes.reshape(n_seeds, m)[s_idx[:, :, None], e_idx].reshape(b, n_seeds * m)
             total += sign * _trim_mean_rows(rows, distinct, R.IQM_TRIM)
         samples[start:start + b] = total
     lo, hi, _ = percentile_interval(samples, level)
-    return IqmResult(float(estimate), lo, hi, level, resamples, tuple(generator_seed(analysis_id)))
+    return IqmResult(float(estimate), lo, hi, level, resamples, _recorded_seed(analysis_id))
 
 
 def _trim_mean_rows(codes: np.ndarray, distinct: np.ndarray, proportion: float) -> np.ndarray:
@@ -568,7 +579,7 @@ def spearman_bootstrap(points_by_seed: Mapping[Hashable, Sequence[tuple[float, f
     else:
         p_boot = math.nan
     return SpearmanResult(rho, lo, hi, level, p_boot, int(X.size), len(seeds), resamples, n_nan,
-                          tuple(generator_seed(analysis_id)))
+                          _recorded_seed(analysis_id))
 
 
 # ---------------------------------------------------------------------------
@@ -690,9 +701,10 @@ def g3_pairs(late: Mapping[int, float], reference: Mapping[int, float]) -> list[
     """The (late seed, reference seed) pairs of equation (12)'s paired form (Q-g3-pairing, answered in Table 9.1).
 
     "s is the sample SD of the three per-seed differences gap_hazard(N = 0.50) - gap_hazard(N = 0), paired by
-    seed id. If a replacement seed leaves fewer than three seed-matched pairs, the runs left unpaired are paired
-    in increasing seed order (each arm's remaining runs sorted by seed, then matched one to one)". The seed-matched
-    pairs come first, by seed; a run left over when the arms hold different counts is not paired.
+    seed id (t quantile 0.90, 2 degrees of freedom). If a replacement seed leaves fewer than three seed-matched
+    pairs, the runs left unpaired are paired in increasing seed order (each arm's remaining runs sorted by seed, then
+    matched one to one)". The seed-matched pairs come first, by seed; a run left over when the arms hold different
+    counts is not paired.
     """
     common = sorted(set(late) & set(reference))
     rest_late = sorted(set(late) - set(common))
@@ -710,9 +722,14 @@ def u80(values: Sequence[float]) -> float:
 
 
 def u80_pooled(late: Sequence[float], reference: Sequence[float]) -> float:
-    """Equation (12) with the pooled s of the two arms, as the go report computes it (pilot/go_decision.py): a
-    descriptive figure only, never deciding G3 (Q-g3-pairing, answered in Table 9.1)."""
+    """The pooled-SD figure of the go report (pilot/go_decision.py): mean difference + 1.886 s_p / sqrt(3), s_p the
+    pooled SD of the two arms; a descriptive figure only, not a reading of equation (12), never deciding G3
+    (Q-g3-pairing, answered in Table 9.1). Like ``u80``, it holds only for exactly the pilot's three runs per arm
+    (equation (12)'s t quantile and sqrt(3)); StatsError otherwise."""
     n = len(R.PILOT_SEEDS)
+    if len(late) != n or len(reference) != n:
+        raise StatsError(f"the pooled U80 uses equation (12)'s constants for exactly {n} seeds per arm "
+                         f"(R.PILOT_SEEDS); got {len(late)} and {len(reference)}")
     delta = statistics.fmean(late) - statistics.fmean(reference)
     s = math.sqrt((statistics.variance(reference) + statistics.variance(late)) / 2)
     return delta + R.U80_T_QUANTILE * s / math.sqrt(n)

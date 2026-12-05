@@ -36,7 +36,6 @@ that need them.
 from __future__ import annotations
 
 import csv
-import hashlib
 import json
 import math
 import os
@@ -137,14 +136,6 @@ class Dependency:
         if not math.isfinite(value):
             raise RunRefused(f"dependency {self.run_id}: the multiplier at step {step} is {value}")
         return value
-
-
-def _sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with open(path, "rb") as fh:
-        for block in iter(lambda: fh.read(1 << 20), b""):
-            digest.update(block)
-    return digest.hexdigest()
 
 
 def _read_json(path: Path, what: str) -> dict[str, Any]:
@@ -316,19 +307,25 @@ def to_config(deps: Mapping[str, Dependency], spec: RunSpec) -> dict[str, dict[s
         if dep_id == spec.params.get("parent_run_id") and spec.params.get("parent_step") is not None:
             step = _whole_step(spec.params["parent_step"], f"{spec.run_id}: parent_step")
             entry["checkpoint_step"] = step
-            entry["checkpoint_sha256"] = _sha256(dep.checkpoint(step))
+            entry["checkpoint_sha256"] = rundir.file_sha256(dep.checkpoint(step))
         out[dep_id] = entry
     return out
 
 
-def _pilot_cfgs(cfgs: Any) -> Mapping[str, Any]:
-    pilot_cfgs = cfgs.get("pilot_cfgs") if isinstance(cfgs, Mapping) else getattr(cfgs, "pilot_cfgs", None)
-    return pilot_cfgs if isinstance(pilot_cfgs, Mapping) else {}
+def pilot_cfgs(cfgs: Any) -> Mapping[str, Any]:
+    """``cfgs.pilot_cfgs`` (set by the launcher, ``pilot.launch.pilot_config``), or an empty mapping.
+
+    The reader this module, ``pilot.algorithms.FullStateCheckpointMixin._pilot_cfgs`` and ``metrics.hook`` share
+    (other code reads the block directly): ``cfgs`` is a mapping (OmniSafe's Config) or has the attribute; a block
+    that is not a mapping reads as empty.
+    """
+    block = cfgs.get("pilot_cfgs") if isinstance(cfgs, Mapping) else getattr(cfgs, "pilot_cfgs", None)
+    return block if isinstance(block, Mapping) else {}
 
 
 def from_cfgs(cfgs: Any) -> dict[str, Dependency]:
     """The dependencies the launcher resolved for this run (``cfgs.pilot_cfgs.dependencies``)."""
-    block = _pilot_cfgs(cfgs).get("dependencies") or {}
+    block = pilot_cfgs(cfgs).get("dependencies") or {}
     if not isinstance(block, Mapping):
         raise RunRefused(f"pilot_cfgs.dependencies is not a mapping: {block!r}")
     out: dict[str, Dependency] = {}
@@ -445,12 +442,11 @@ def restore_learner(
         raise RunRefused(f"{spec.run_id}: cfgs.seed {cfgs.seed} is not the spec's seed {spec.seed}")
     schedule_epochs, schedule_steps = actor_schedule_length(cfgs, spec)
     resolved = from_cfgs(cfgs)  # refuses a block that is not a mapping, or an entry without its fields
-    block = _pilot_cfgs(cfgs).get("dependencies") or {}
-    record = block.get(parent_id) if isinstance(block, Mapping) else None
+    record = (pilot_cfgs(cfgs).get("dependencies") or {}).get(parent_id)  # a mapping: from_cfgs checked the block
     if not isinstance(record, Mapping) or record.get("checkpoint_step") != parent_step or not record.get("checkpoint_sha256"):
         raise RunRefused(f"{spec.run_id}: pilot_cfgs.dependencies records no checkpoint of {parent_id} at step {parent_step}")
     path = resolved[parent_id].checkpoint(int(parent_step))
-    digest = _sha256(path)
+    digest = rundir.file_sha256(path)
     if digest != record["checkpoint_sha256"]:
         raise RunRefused(f"{spec.run_id}: {path} changed since the launcher recorded it (sha256 {digest})")
     if obs_map is not None:

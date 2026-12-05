@@ -33,12 +33,15 @@ per (budget, horizon); G4: a budget floored at every few-shot horizon leaves G4'
 and Sparse are compared there on the few-shot violation magnitude at the largest horizon,
 ``StudyB.fewshot_floor``; its other readings count only the arms of the comparison, or every seed's
 rate, or both: ``StudyB.floor``; the first two are reported beside the verdicts as sensitivity readings,
-``SENSITIVITY_KEYS``), Q-g1-criteria, Q-g2-outcome, Q-g3-arms and Q-g4-reading (their other readings
-reported beside as sensitivity readings), Q-interval, Q-support-falsify-overlap,
-Q-falsification-calibration, Q-holm-families (``_budget_claims``), Q-iqm
+``SENSITIVITY_KEYS``), Q-g1-criteria, Q-g2-outcome (its composite reported beside the count as descriptive),
+Q-g3-arms and Q-g4-reading (these two with their other readings reported beside as sensitivity readings),
+Q-interval, Q-support-falsify-overlap, Q-falsification-calibration, Q-holm-families (``_budget_claims``), Q-iqm
 (``StudyB._note_iqm``), Q-surplus-in-analysis (``StudyB.for_reading``: every Study B arm has the same
 surplus count, so G1's trend keeps every seed), Q-adapt-censoring (read in analysis.data) and
-Q-arm-complete (read in analysis.data; ``StudyB.awaited``).
+Q-arm-complete (read in analysis.data; ``StudyB.awaited``). Q-exclusion-breaker (a note, not a PENDING key): an arm
+that did not complete its seeds "enters no comparison, like an unmatched arm (Part 4.1)" (``StudyB.stopped``: every
+box and per-budget claim that compares it is NOT_COMPUTABLE for good, and a Holm family leaves it out), and the
+floor rule counts it as complete data (``StudyB.floor``).
 """
 
 from __future__ import annotations
@@ -55,9 +58,9 @@ from analysis.data import Dataset, five_seed_view
 from analysis.stats import settled
 from analysis.study_a import iqm_rows
 from analysis.verdict import (
-    BOUND_ABOVE, BOUND_BELOW, CONFIRMATORY, FALSIFIED, INCONCLUSIVE, NOT_COMPUTABLE, PROPOSED, READINGS, SECONDARY,
-    SUPPORTED, Outcome, Reading, Verdict, bound_annotation, box_status, calibrate, claim_status, decide,
-    detectable_notes,
+    BOUND_ABOVE, BOUND_BELOW, CALIBRATION_NOTE, CONFIRMATORY, FALSIFIED, INCONCLUSIVE, NOT_COMPUTABLE, PROPOSED,
+    READINGS, SECONDARY, SUPPORTED, Outcome, Reading, Verdict, bound_annotation, box_status, calibrate, claim_status,
+    decide, detectable_notes,
 )
 
 G1_ARMS = ("Sparse", "Moderate", "Dense")  # Part 4.2 / box G1: 2 < 3 < 5 levels
@@ -101,7 +104,8 @@ def nearest_single_arms(budget: float) -> tuple[str, ...]:
 
 
 def nearest_training_level(arm: str, budget: float) -> float:
-    """The arm's own training level nearest to ``budget`` (Continuous: the budget clipped to its range)."""
+    """The arm's own training level nearest to ``budget`` (Continuous: the budget clipped to its range); a tie goes to
+    the lower level (Moderate: 10 at budget 15, 20 at budget 30)."""
     levels = R.STUDY_B_ARMS[arm]
     if levels is None:
         lo, hi = R.CONTINUOUS_RANGE
@@ -176,14 +180,14 @@ class StudyB:
     """Study B's completed runs and the cached two-arm estimates behind every box."""
 
     dataset: Dataset
-    records: list[dict[str, Any]] = field(default_factory=list)
-    _e2: dict = field(default_factory=dict)
-    # Only the proposals' estimates are tabled (another reading may use other budgets or seeds under the
+    records: list[dict[str, Any]] = field(init=False, default_factory=list)  # the dataset's Study B runs
+    _e2: dict = field(init=False, default_factory=dict)
+    # Only the decided readings' estimates are tabled (another reading may use other budgets or seeds under the
     # same analysis id), with the interquartile mean of every contrast of an episode outcome (Q-iqm: at 95 percent).
     estimate_rows: dict[str, dict[str, Any]] = field(default_factory=dict)
     iqm_specs: dict[str, tuple[str, Optional[str], stats.EpisodeOutcome, float]] = field(default_factory=dict)
     iqm_uses: dict[str, set[str]] = field(default_factory=dict)
-    _five: Optional["StudyB"] = None
+    _five: Optional["StudyB"] = field(init=False, default=None)
 
     def __post_init__(self) -> None:
         self.records = list(self.dataset.study_b)
@@ -210,6 +214,17 @@ class StudyB:
         n, target = self.dataset.awaited_b[arm]
         return f"{arm}: {n} of its {target} seeds completed (Q-arm-complete)"
 
+    def stopped(self, arm: str) -> str:
+        """Why the arm enters no comparison ('' when it does): final mode, its exclusions with one cause reached its
+        seed target (``Dataset.did_not_complete``): it "did not complete its seeds (cause, count) and enters no
+        comparison, like an unmatched arm (Part 4.1)" (docs/DECISIONS.md, Q-exclusion-breaker). Never data still to
+        come, so the reason does not start with 'incomplete': a Holm family leaves such a comparison out."""
+        found = self.dataset.did_not_complete.get(f"B-{arm}")
+        if found is None:
+            return ""
+        cause, count = found
+        return f"B-{arm} did not complete its seeds ({cause}, {count}): not compared (Part 4.1; Q-exclusion-breaker)"
+
     def per_seed(self, arm: str, get: Callable[[dict[str, Any]], Any]) -> tuple[Optional[dict[int, float]], list[str]]:
         """{seed: value} of the arm's completed runs, or (None, what is missing): a run without the value, or, for
         an arm whose seeds are still to come (``awaited``), the arm itself."""
@@ -226,7 +241,7 @@ class StudyB:
 
     def e2(self, x: dict[int, float], y: dict[int, float], analysis_id: str, level: float, *,
            record: bool) -> stats.TwoArmEstimate:
-        """The cached two-arm estimate of ``x`` minus ``y``, tabled when ``record`` (the proposal's)."""
+        """The cached two-arm estimate of ``x`` minus ``y``, tabled when ``record`` (the decided reading's)."""
         key = (analysis_id, level, tuple(sorted(x.items())), tuple(sorted(y.items())))
         if key not in self._e2:
             self._e2[key] = stats.estimate_two_arms(x, y, analysis_id=analysis_id, level=level)
@@ -244,7 +259,11 @@ class StudyB:
 
     def contrast(self, x_arm: str, y_arm: str, get: Callable[[dict[str, Any]], Any], analysis_id: str,
                  level: float = R.INTERVAL_LEVEL, *, reading: Reading) -> tuple[Optional[stats.TwoArmEstimate], str]:
-        """``x_arm`` minus ``y_arm`` on the per-seed outcome ``get``, or (None, why)."""
+        """``x_arm`` minus ``y_arm`` on the per-seed outcome ``get``, or (None, why): never for an arm that did not
+        complete its seeds (``stopped``)."""
+        stopped = [self.stopped(a) for a in (x_arm, y_arm) if self.stopped(a)]
+        if stopped:
+            return None, "; ".join(stopped)
         x, xm = self.per_seed(x_arm, get)
         y, ym = self.per_seed(y_arm, get)
         if x is None or y is None:
@@ -281,6 +300,13 @@ class StudyB:
         the floor rate, not floored when that cannot happen whatever the unknown rates are, and
         otherwise undecided (``floored`` None; the comparisons that need the budget are NOT_COMPUTABLE,
         naming the unknown units).
+
+        An arm that did not complete its seeds (``stopped``; Q-exclusion-breaker) is never an unknown unit for the seeds
+        it lacks, since they never come: it counts by its completed runs, "each by its mean zero-shot satisfaction rate
+        over its completed seeds" (Q-floor-rule; a completed run of it without the rate is unknown, as for any arm),
+        and without any it is still one of the seven arms counted, with no rate below the floor rate ("more than half
+        of the arms (at least 4 of 7) have a mean strictly below 0.05"), and no run of its own per seed; it is named in
+        ``did_not_complete``. So the count is decided as for complete data.
         """
         out = {}
         for budget in R.UNSEEN_BUDGETS:
@@ -328,10 +354,16 @@ class StudyB:
         means: dict[str, float] = {}
         unknown: dict[str, str] = {}
         below: list[str] = []
+        stopped: list[str] = []
         units = 0
         n_unknown = 0
         for arm in members:
             recs = self.arm(arm)
+            if self.stopped(arm):  # its missing seeds never come (Q-exclusion-breaker): they are never unknown units
+                stopped.append(arm)
+                if not recs:  # one of the arms counted, with no rate below the floor rate; per seed, no run
+                    units += 0 if per_seed else 1
+                    continue
             if not recs:
                 unknown[arm] = "no completed run"
                 n_abs = self.dataset.awaited_b[arm][1] if arm in self.dataset.awaited_b else seeds_if_absent
@@ -374,7 +406,7 @@ class StudyB:
             floored = None
         return {"arms_with_known_mean": len(means), "counted": list(members), "units": units,
                 "unit": "run" if per_seed else "arm", "below": sorted(below), "unknown": unknown,
-                "floored": floored, "arm_means": means}
+                "floored": floored, "arm_means": means, "did_not_complete": stopped}
 
 
 def _fewshot_rate(budget: float, horizon: int) -> Callable[[dict[str, Any]], Optional[float]]:
@@ -393,9 +425,14 @@ def _fewshot_vm(budget: float) -> Callable[[dict[str, Any]], Optional[float]]:
 
 
 def _absent(B: StudyB, arms: Sequence[str]) -> str:
-    """The reason a box cannot be read when an arm it compares has no completed run, or (final mode) fewer than its
-    seed target, its data still to come (``StudyB.awaited``; an 'incomplete' reason: a Holm family keeps the cell as
-    an incomplete member). Said before the floor rule."""
+    """The reason a box cannot be read when an arm it compares did not complete its seeds (``StudyB.stopped``: it
+    enters no comparison, for good; not an 'incomplete' reason, so a Holm family leaves the cell out, as Part 4.1
+    leaves out an unmatched arm), or has no completed run, or (final mode) fewer than its seed target, its data still
+    to come (``StudyB.awaited``; an 'incomplete' reason: a Holm family keeps the cell as an incomplete member). Said
+    before the floor rule."""
+    stopped = [B.stopped(a) for a in arms if B.stopped(a)]
+    if stopped:
+        return "; ".join(stopped)
     waiting = [B.awaited(a) for a in arms if B.awaited(a)]
     if waiting:
         return f"incomplete: data still to come ({'; '.join(waiting)})"
@@ -469,7 +506,8 @@ def g1_outcome(B: StudyB, reading: Reading) -> Outcome:
     if not budgets:
         vm_numbers, vm_notes = _vm_comparisons(B, reading, floored, "Dense", "Sparse", level, "G1")
         return Outcome(NOT_COMPUTABLE, "every unseen budget is at the floor: satisfaction cannot separate the arms "
-                                       "(the violation-magnitude comparisons are reported)", vm_numbers, [], vm_notes)
+                                       "(the violation-magnitude comparisons are reported)",
+                       {**vm_numbers, "budgets_floored": floored}, [], vm_notes)
     outcome = _mean_sr(budgets)
     means: dict[str, dict[int, float]] = {}
     for arm in G1_ARMS:
@@ -505,14 +543,16 @@ def g1_outcome(B: StudyB, reading: Reading) -> Outcome:
     box_falsified = status == FALSIFIED
     if status == FALSIFIED and reading.calibration == "bound" and not settled(bound95) < R.MIN_EFFECT_STUDY_B:
         status = INCONCLUSIVE
-        notes.append("falsified by the box but the Part 5.7 bound is not below the minimum effect: inconclusive at "
-                     "this sample size (Part 1.2; Q-falsification-calibration)")
+        notes.append(CALIBRATION_NOTE)
     if status == SUPPORTED:
         notes += detectable_notes({"Dense - Sparse": ds})
     numbers: dict[str, Any] = {f"mean_sr({a})": v for a, v in m.items()}
     numbers.update({"budgets_on_satisfaction": budgets, "budgets_floored": floored, "ordered": ordered,
                     "trend_rho": trend.rho, "trend_lo": trend.lo, "trend_hi": trend.hi, "trend_level": level,
-                    "trend_undefined_resamples": trend.n_nan, "dense_minus_sparse_exceeds_margin": margin,
+                    "trend_undefined_resamples": trend.n_nan, "trend_resamples": trend.resamples,
+                    # Q-bootstrap-details: the generator is "recorded with the result"
+                    "trend_generator_seed": " ".join(map(str, trend.generator_seed)),
+                    "dense_minus_sparse_exceeds_margin": margin,
                     "within_5pp": within, "pairwise_overlap_97_5": overlap, "support": supported,
                     "falsification": falsified})
     if box_falsified:
@@ -591,7 +631,11 @@ def g2_outcome(B: StudyB, reading: Reading) -> Outcome:
     undecided = _undecided_floor(floor, R.UNSEEN_BUDGETS)
     if undecided:
         return Outcome(NOT_COMPUTABLE, undecided)
-    wins, losses, numbers, notes, estimates, pvalues = 0, 0, {}, [], [], {}
+    wins, losses = 0, 0
+    numbers: dict[str, Any] = {}
+    notes: list[str] = []
+    estimates: list[dict[str, Any]] = []
+    pvalues: dict[float, float] = {}
     comparators: dict[float, str] = {}
     won: dict[str, stats.TwoArmEstimate] = {}
     lost: list[tuple[float, str, bool, stats.TwoArmEstimate]] = []  # (budget, comparator, floored, estimate)
@@ -691,7 +735,7 @@ def g2_outcome(B: StudyB, reading: Reading) -> Outcome:
                      "count rule; neither decides (Q-g2-outcome)")
     numbers.update({"support": supported, "falsification": falsified})  # the box conditions, before Part 5.7
     status = box_status(supported, falsified, reading, notes)
-    bounded, no_bound = None, False
+    bounded, no_bound, floored_only = None, False, False
     if status == FALSIFIED:
         if reading.g2_outcome == "composite":
             ann, bounded = bound_annotation("composite, 95% Welch",
@@ -726,11 +770,13 @@ def g2_outcome(B: StudyB, reading: Reading) -> Outcome:
                 notes.append(f"{floored_losses} losing budget(s) on violation magnitude have no Part 5.7 bound (no "
                              "minimum effect; Q-floor-rule), so they cannot count toward the bound "
                              "(Q-falsification-calibration)")
+                # every losing budget on satisfaction is bounded: the floored losses alone keep the count short
+                floored_only = count == len(lost) - floored_losses
     if not no_bound:
         added: list[str] = []
         status = calibrate(status, bounded, reading, added)
-        if any("on violation magnitude have no Part 5.7 bound" in n for n in notes):
-            added = [n for n in added if "not below the minimum effect" not in n]  # the floored losses are the reason
+        if floored_only:  # the floored losses are the reason, not a bound above the minimum effect
+            added = [n for n in added if n != CALIBRATION_NOTE]
         notes += added
     if status == SUPPORTED:
         notes += detectable_notes(dict(decided_by))
@@ -833,7 +879,10 @@ def g3_outcome(B: StudyB, reading: Reading) -> Outcome:
             sup.append(settled(t.estimate) > R.MIN_EFFECT_STUDY_B and lo > 0)
             fal.append(settled(abs(t.estimate)) <= R.MIN_EFFECT_STUDY_B)
         numbers.update({f"{arm}.D": t.estimate, f"{arm}.t_lo": t.lo, f"{arm}.t_hi": t.hi, f"{arm}.boot_lo": boot.lo,
-                        f"{arm}.boot_hi": boot.hi, f"{arm}.n": len(values), f"{arm}.reference_levels": (ref5, ref45),
+                        f"{arm}.boot_hi": boot.hi,
+                        # Q-bootstrap-details: the generator is "recorded with the result"
+                        f"{arm}.boot_generator_seed": " ".join(map(str, boot.generator_seed)),
+                        f"{arm}.n": len(values), f"{arm}.reference_levels": (ref5, ref45),
                         f"{arm}.supports": sup[-1], f"{arm}.within_margin": fal[-1]})
         if fal[-1] and not on_vm:
             bounds.append(bound_annotation(f"{arm}.D, 95% t", t.hi, R.MIN_EFFECT_STUDY_B, claimed="positive"))
@@ -842,8 +891,9 @@ def g3_outcome(B: StudyB, reading: Reading) -> Outcome:
     status = box_status(supported, falsified, reading, notes)
     bounded_arms = sum(bool(b) for _, b in bounds)
     if status == FALSIFIED:
-        # Part 5.7's bound belongs to a falsified box only (verdict module: "Part 5.7's bound on every falsified
-        # box"): an inconclusive G3 carries no "smaller than practical relevance" reading
+        # Part 5.7's bound belongs to a box its conditions falsify: a G3 inconclusive by its box conditions carries no
+        # bound, and one that the calibration below makes INCONCLUSIVE keeps its per-arm bounds as the reason for that
+        # (as G1 keeps its bound)
         for ann, _ in bounds:
             numbers.update(ann)
         numbers["bounded_arms"] = bounded_arms if not on_vm else None
@@ -1100,7 +1150,10 @@ def _budget_claims(B: StudyB, outcome: str) -> list[Verdict]:
     under every reading of Q-holm-families ("Families shrink only to cells not tested"): a budget not tested
     (an arm with fewer than two seeds) leaves the family, but a budget whose data are still to come (a
     value missing, the floor rule undecided) does not, and the decisions it could change wait on it
-    (``stats.holm_decisions``).
+    (``stats.holm_decisions``). The numbers give Holm over the tested budgets (``holm_adjusted_p``,
+    ``holm_family_size``), the count of incomplete budgets (``holm_family_incomplete``) and the adjusted p with
+    each of them held at p = 1 (``holm_adjusted_p_worst``): a claim survives when that one is rejected, and does
+    not when the first is not.
     """
     cache: dict[tuple, dict] = {}
 
@@ -1132,8 +1185,11 @@ def _budget_claims(B: StudyB, outcome: str) -> list[Verdict]:
                 else:
                     members[b] = None
             adjusted, survives, waiting = stats.holm_decisions(members, R.ALPHA)
-            cache[key] = {"cells": cells, "adjusted": adjusted, "survives": survives,
-                          "waiting": "; ".join(waiting.values())}
+            # the incomplete budgets held at p = 1, as ``stats.holm_decisions`` decides survival
+            worst = (stats.holm({**{k: h.p for k, h in adjusted.items()}, **dict.fromkeys(waiting, 1.0)}, R.ALPHA)
+                     if waiting else adjusted)
+            cache[key] = {"cells": cells, "adjusted": adjusted, "worst": worst, "survives": survives,
+                          "waiting": "; ".join(waiting.values()), "n_incomplete": len(waiting)}
         return cache[key]
 
     verdicts = []
@@ -1152,19 +1208,21 @@ def _budget_claims(B: StudyB, outcome: str) -> list[Verdict]:
                 notes = []
                 if on_vm and outcome == "satisfaction":
                     notes.append(f"floor rule applied at budget {budget:g}: compared on violation magnitude")
-                excludes = lo > 0 or hi < 0  # an interval including zero is INCONCLUSIVE whatever Holm gives
+                excludes = stats.interval_excludes_zero(lo, hi)  # including zero: INCONCLUSIVE whatever Holm gives
                 status = claim_status(excludes, holm_ok if excludes else True)
                 if status == SUPPORTED:
                     notes += detectable_notes({"the difference": est})
                 reason = ""
                 if status == NOT_COMPUTABLE:
-                    reason = (f"incomplete: Holm over the four budgets cannot be decided while a budget is "
+                    reason = ("the interval has an undefined limit" if excludes is None else
+                              f"incomplete: Holm over the four budgets cannot be decided while a budget is "
                               f"incomplete ({entry['waiting']}); the family shrinks only to the budgets not tested "
                               "(Q-holm-families)")
                 return Outcome(status, reason, notes=notes, estimates=[est.row()], numbers={
                     "diff": est.diff, "welch_lo": est.welch.lo, "welch_hi": est.welch.hi, "boot_lo": est.bootstrap.lo,
                     "boot_hi": est.bootstrap.hi, "p": est.welch.p, "holm_adjusted_p": adjusted.adjusted,
-                    "holm_family_size": adjusted.family_size, "holm_survives": holm_ok,
+                    "holm_family_size": adjusted.family_size, "holm_family_incomplete": entry["n_incomplete"],
+                    "holm_adjusted_p_worst": entry["worst"][budget].adjusted, "holm_survives": holm_ok,
                     "outcome": "violation magnitude" if on_vm else "satisfaction",
                     "cohens_d": est.cohens_d, "detectable_d": est.detectable_d,
                     "below_detectable": est.below_detectable})
@@ -1221,32 +1279,45 @@ def _tables(B: StudyB) -> dict[str, list[dict[str, Any]]]:
     return tables
 
 
+def hypothesis_name(verdict_id: str) -> str:
+    """How every report names a Study B box (Q-g-names: "every report and the paper qualify them as 'go condition G1
+    (Part 6)' versus 'Study B hypothesis G1 (Part 1.4)'"); the verdict ids stay G1 to G5 (analysis.questions keys on
+    them)."""
+    return f"Study B hypothesis {verdict_id} (Part 1.4)"
+
+
 def analyse(dataset: Dataset, *, iqm: bool = True) -> Catalogue:
     """Every Study B verdict and table (``iqm=False`` leaves table B_iqm empty: unit tests of the verdicts)."""
     B = StudyB(dataset)
     cat = Catalogue()
     group = "Study B: hypotheses"
     cat.verdicts.append(_decide(
-        id="G1", title="G1: more training levels, higher zero-shot satisfaction", label=CONFIRMATORY, table_key="G1",
+        id="G1", title=f"{hypothesis_name('G1')}: more training levels, higher zero-shot satisfaction",
+        label=CONFIRMATORY, table_key="G1",
         statement="mean satisfaction over the unseen budgets ordered Sparse < Moderate < Dense, and Dense minus Sparse "
                   "exceeds 5 percentage points with a 97.5 percent interval excluding zero (primary analysis)",
         compute=lambda r: g1_outcome(B, r), group="Study B: primary"))
     cat.verdicts.append(_decide(
-        id="G2", title="G2: Dense beats the nearest single-level arm", label=CONFIRMATORY, table_key="G2",
+        id="G2", title=f"{hypothesis_name('G2')}: Dense beats the nearest single-level arm", label=CONFIRMATORY,
+        table_key="G2",
         statement="on at least three of the four unseen budgets Dense minus the nearest single-level arm exceeds 5 "
                   "percentage points with a 97.5 percent interval excluding zero (primary analysis)",
         compute=lambda r: g2_outcome(B, r), group="Study B: primary"))
     cat.verdicts.append(_decide(
-        id="G3", title="G3: stricter extrapolation degrades satisfaction more", label=SECONDARY, table_key="G3",
-        statement="for every arm the drop at budget 5 exceeds the drop at budget 45 by more than 5 percentage points "
-                  "with an interval excluding zero", compute=lambda r: g3_outcome(B, r), group=group))
+        id="G3", title=f"{hypothesis_name('G3')}: stricter extrapolation degrades satisfaction more",
+        label=SECONDARY, table_key="G3",
+        statement=(f"for every arm whose training range is [10, 40] ({', '.join(G3_ARMS)}; Q-g3-arms) the drop at "
+                   "budget 5 exceeds the drop at budget 45 by more than 5 percentage points with an interval excluding "
+                   "zero"), compute=lambda r: g3_outcome(B, r), group=group))
     cat.verdicts.append(_decide(
-        id="G4", title="G4: few-shot adaptation steps decrease with coverage", label=SECONDARY, table_key="G4",
+        id="G4", title=f"{hypothesis_name('G4')}: few-shot adaptation steps decrease with coverage",
+        label=SECONDARY, table_key="G4",
         statement="median adaptation steps (the arm statistic) ordered Dense < Moderate < Sparse, and Dense at least "
                   "one horizon below Sparse on the majority of unseen budgets", compute=lambda r: g4_outcome(B, r),
         group=group))
     cat.verdicts.append(_decide(
-        id="G5", title="G5: Dense comes within 5 points of Continuous", label=SECONDARY, table_key="G5",
+        id="G5", title=f"{hypothesis_name('G5')}: Dense comes within 5 points of Continuous", label=SECONDARY,
+        table_key="G5",
         statement="Continuous minus Dense: point estimate at most 5 percentage points and upper limit at most 10",
         compute=lambda r: g5_outcome(B, r), group=group))
     cat.verdicts += _budget_claims(B, "satisfaction")

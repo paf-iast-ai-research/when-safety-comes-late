@@ -1,13 +1,14 @@
 """The evaluation harness ``envs.evaluation`` (Role 2), fast tests without the simulation stack.
 
 Seed sets (Table 2.1, Table 2.2; Q-eval-seeds), ``append_budget`` (Table 2.5), the result gates
-(Q-hazard, Q-dynamics; HANDOVER.md section 10), argument checks, and the orchestration of the contract
-functions (pilot/contracts.py 1, 5, 6; HANDOVER.md section 8; pilot/scheduler.py) with ``load_policy``, ``run_episodes``,
-``hazard_definition`` and ``dynamics_definition`` replaced by stubs on a fake OmniSafe run directory
-(config.json and empty checkpoint files), the classes of refusals and failures (HANDOVER.md section 8;
-harness spec 7.10), and the Study B budget schedule (Q-studyb-eval). The tests that run the
-simulator are in ``test_envs_evaluation_sim.py`` (``omnisafe``) and ``test_envs_evaluation_slow.py``
-(``slow``).
+(Q-hazard, Q-dynamics; HANDOVER.md section 10), argument checks, the reserve-seed replacement of unstable
+episodes with its cap and bookkeeping (Q-mujoco-exception, Table 9.1; ``_checked``'s rule), and the
+orchestration of the contract functions (pilot/contracts.py 1, 5, 6; HANDOVER.md section 8; pilot/scheduler.py)
+and of ``evaluate_continuation`` with ``load_policy``, ``run_episodes``, ``hazard_definition`` and
+``dynamics_definition`` replaced by stubs on a fake OmniSafe run directory (config.json and empty checkpoint
+files), the classes of refusals and failures (HANDOVER.md section 8; harness spec 7.10), contract 6's
+Q-studyb-eval gate, and the Study B budget schedule (Q-studyb-eval). The tests that run the simulator are in
+``test_envs_evaluation_sim.py`` (``omnisafe``) and ``test_envs_evaluation_slow.py`` (``slow``).
 """
 
 from __future__ import annotations
@@ -239,8 +240,19 @@ def test_module_getattr_invents_no_other_names() -> None:
         E.NoSuchName  # noqa: B018  (module __getattr__ must not invent names)
 
 
+def test_the_module_docstring_names_every_private_helper_that_studyb_evaluation_calls() -> None:
+    """The module docstring lists the private helpers Role 5's ``studyb.evaluation`` calls ("change them together with
+    it"): exactly those it calls, so that none of them is changed as if it were private to this module."""
+    called = set(re.findall(r"\bE\.(_[a-z][a-z_]*)\(", (REPO / "studyb" / "evaluation.py").read_text(encoding="utf-8")))
+    assert {"_run_spec", "_checked"} <= called  # the pattern still finds the calls
+    doc = " ".join(E.__doc__.split())
+    sentence = doc[doc.index("``studyb.evaluation`` also calls the private helpers"):]
+    sentence = sentence[:sentence.index("change them together with it")]
+    assert set(re.findall(r"``(_[a-z][a-z_]*)``", sentence)) == called
+
+
 # ---------------------------------------------------------------------------------------------
-# Result gates (HANDOVER.md section 10; Q-hazard, Q-dynamics)
+# Result gates (HANDOVER.md section 10; Q-hazard, Q-dynamics) and argument checks
 # ---------------------------------------------------------------------------------------------
 
 
@@ -262,10 +274,12 @@ def test_battery_gates_pass_when_answered_or_under_allow_pending(tmp_path, monke
     spec = _pilot_spec()
     directory = _fake_run(tmp_path, spec)
     stubs = Stubs(monkeypatch)
-    with errors.allow_pending():
+    key = "Q-hazard" if condition == "hazard" else "Q-dynamics"
+    monkeypatch.setattr(R, "ANSWERED_QUESTIONS", frozenset())  # the key open, whatever the repository answers
+    assert R.is_open(key)
+    with errors.allow_pending():  # smoke tests: the open gate passes
         smoke = E.evaluate_battery(str(directory), spec.to_dict(), 10_000_000, [condition])
     assert math.isfinite(smoke[condition])
-    key = "Q-hazard" if condition == "hazard" else "Q-dynamics"
     monkeypatch.setattr(R, "ANSWERED_QUESTIONS", frozenset({key}))
     answered = E.evaluate_battery(str(directory), spec.to_dict(), 10_000_000, [condition])
     assert answered == smoke and len(stubs.calls) == 4
@@ -298,9 +312,11 @@ def test_run_episodes_argument_checks(monkeypatch) -> None:
         E.run_episodes(budgeted, [1])  # a budget-conditioned policy refuses to run without
     with pytest.raises(ValueError, match="2 episodes need 2 budgets"):
         E.run_episodes(budgeted, [1, 2], budgets=[25.0])
+    with pytest.raises(ValueError, match="1 episodes need 1 budgets"):  # one number, not one per episode
+        E.run_episodes(budgeted, [1], budgets=25.0)
     with pytest.raises(ValueError):
         E.run_episodes(budgeted, [1], budgets=[float("nan")])
-    for bad in ([-1], [2**32], [True], [1.5], "12"):
+    for bad in ([-1], [2**32], [True], [1.5], "12", 5):  # 5: one seed, not a sequence of them
         with pytest.raises(ValueError):
             E.run_episodes(plain, bad)
     with pytest.raises(ValueError, match="hazard condition only"):
@@ -314,7 +330,17 @@ def test_run_episodes_argument_checks(monkeypatch) -> None:
             E.run_episodes(plain, [1, 2, 3], condition="hazard", hazard_layout_seed=[3_000_000, 3_000_001])
         with pytest.raises(ValueError, match="unknown hazard form"):
             E.run_episodes(plain, [1], condition="hazard", hazard_layout_seed=3_000_000, hazard_form="ring")
+        for one in (True, 3e6):  # refused as one layout seed, not iterated
+            with pytest.raises(ValueError, match="a hazard layout seed must be a non-negative integer"):
+                E.run_episodes(plain, [1], condition="hazard", hazard_layout_seed=one)
     assert E.run_episodes(budgeted, [], budgets=[]) == []
+
+
+def test_a_hazard_layout_seed_is_named_as_one_in_errors() -> None:
+    with pytest.raises(ValueError, match="a hazard layout seed must be a non-negative integer"):
+        E.draw_hazard_layout("SafetyPointGoal1-v0", -1)
+    with pytest.raises(ValueError, match="an episode seed must be a non-negative integer"):
+        E._seed_list([-1])
 
 
 # ---------------------------------------------------------------------------------------------
@@ -433,12 +459,18 @@ def test_six_unstable_planned_episodes_fail_the_call_and_five_do_not(monkeypatch
         E.run_episodes(PLAIN, seeds)
 
 
-def test_seeds_outside_the_canonical_sets_have_no_reserve(monkeypatch) -> None:
-    _unstable_env(monkeypatch, {8: 2})
+def test_seeds_that_no_single_canonical_set_holds_have_no_reserve(monkeypatch) -> None:
+    """A test's seeds, or seeds of two canonical sets (``reserve_seeds`` empty): an unstable episode fails the call."""
+    two_sets = [E.selection_seeds()[0], E.measurement_seeds()[0]]  # each seed canonical, the two of different sets
+    _unstable_env(monkeypatch, {8: 2, two_sets[0]: 5})
     assert [r.seed for r in E.run_episodes(PLAIN, [7, 9])] == [7, 9]
-    with pytest.raises(E.MujocoInstabilityError, match="no canonical evaluation set .* no reserve") as info:
+    with pytest.raises(E.MujocoInstabilityError, match="no single canonical evaluation set .* no reserve") as info:
         E.run_episodes(PLAIN, [7, 8])
     assert (info.value.seed, info.value.step, info.value.unstable) == (8, 2, ())
+    assert E.reserve_seeds(two_sets) == []
+    with pytest.raises(E.MujocoInstabilityError, match="call's seeds lie in no single canonical") as info:
+        E.run_episodes(PLAIN, two_sets)  # the message names the call's seeds, not the unstable seed (a selection seed)
+    assert (info.value.seed, info.value.step, info.value.unstable) == (two_sets[0], 5, ())
 
 
 def test_a_replacement_keeps_the_pinned_hazard_layout_and_the_budget(monkeypatch) -> None:
@@ -601,13 +633,6 @@ def test_an_off_grid_checkpoint_inside_the_window_fails_the_evaluation_before_an
     assert _is_failure(info.value) and stubs.loads == [] and stubs.calls == []
 
 
-def test_a_hazard_layout_seed_is_named_as_one_in_errors() -> None:
-    with pytest.raises(ValueError, match="a hazard layout seed must be a non-negative integer"):
-        E.draw_hazard_layout("SafetyPointGoal1-v0", -1)
-    with pytest.raises(ValueError, match="an episode seed must be a non-negative integer"):
-        E._seed_list([-1])
-
-
 def test_evaluate_run_loads_every_window_checkpoint_before_the_first_episode(tmp_path, monkeypatch) -> None:
     """A damaged final checkpoint stops the call before any episode, as a failure (exit 1), not a refusal."""
     spec = _pilot_spec()
@@ -673,6 +698,31 @@ def test_evaluate_run_refuses_a_config_that_does_not_match(tmp_path, monkeypatch
     assert stubs.calls == []
 
 
+@pytest.mark.parametrize("value", [0, -R.STEPS_PER_EPOCH, True, 20_000.0, "20000", None])
+def test_a_steps_per_epoch_that_is_not_a_positive_integer_is_refused_by_every_entry_point(tmp_path, monkeypatch,
+                                                                                          value) -> None:
+    """The run's own ``algo_cfgs.steps_per_epoch`` names its checkpoints (epoch-{step // steps_per_epoch}.pt): a value
+    that is not a positive integer is a configuration problem, refused (exit 5) before any checkpoint is read, not a
+    ZeroDivisionError or TypeError in the checkpoint's name. ``load_policy`` (so ``evaluate_checkpoint`` and
+    ``evaluate_continuation``) and ``evaluate_battery`` use the run's own value; only ``evaluate_run`` also requires
+    the registered one."""
+    spec, continuation = _pilot_spec(), _finetune_spec()
+    directory = _fake_run(tmp_path, spec, **{"algo_cfgs.steps_per_epoch": value})
+    finetuned = _fake_run(tmp_path / "continuation", continuation, **{"algo_cfgs.steps_per_epoch": value})
+    message = rf"algo_cfgs\.steps_per_epoch {re.escape(repr(value))} is not a positive integer"
+    for call in (lambda: E.load_policy(directory, spec.total_steps), lambda: E.load_policy(directory, 200_000, spec),
+                 lambda: E.evaluate_checkpoint(str(directory), 200_000, 7),
+                 lambda: E.evaluate_continuation(str(finetuned), continuation.to_dict())):  # the real load_policy
+        with pytest.raises(E.EvaluationRefused, match=message):
+            call()
+    stubs = Stubs(monkeypatch)
+    for stubbed in (lambda: E.evaluate_run(str(directory), spec.to_dict()),
+                    lambda: E.evaluate_battery(str(directory), spec.to_dict(), spec.total_steps, [])):
+        with pytest.raises(E.EvaluationRefused, match=message):
+            stubbed()
+    assert stubs.loads == [] and stubs.calls == []  # refused before any checkpoint was loaded
+
+
 def test_evaluate_run_refuses_a_directory_without_config_and_an_invalid_spec(tmp_path, monkeypatch) -> None:
     Stubs(monkeypatch)
     spec = _pilot_spec()
@@ -725,6 +775,20 @@ def test_load_policy_refuses_a_model_cfgs_that_cannot_build_the_actor(tmp_path, 
     assert "the actor cannot be built" in str(info.value)
 
 
+def test_an_actor_builder_that_cannot_be_imported_makes_the_evaluation_unavailable(monkeypatch) -> None:
+    """``_build_actor`` imports Role 3's ``metrics.interventions`` lazily. A ``metrics`` module that cannot be found is
+    ``PluginUnavailableError`` (unavailable: the launcher's exit 4, HANDOVER.md section 8), whose message gives the
+    import error instead of saying that Role 3's module is not in the repository (it is)."""
+    from pilot.algorithms import PluginUnavailableError
+
+    monkeypatch.setitem(sys.modules, "metrics.interventions", None)  # its import now raises ModuleNotFoundError
+    with pytest.raises(PluginUnavailableError, match=r"metrics\.interventions\.build_actor .*cannot be imported") as info:
+        E._build_actor({}, 60, 2, {}, Path("epoch-1.pt"))
+    assert isinstance(info.value.__cause__, ModuleNotFoundError)
+    assert "import of metrics.interventions halted" in str(info.value)  # the import error itself
+    assert "not in the repository" not in str(info.value)
+
+
 def test_the_harness_record_lists_the_normaliser_only_when_the_run_has_one(tmp_path, monkeypatch) -> None:
     assert E._harness_record(True)["wrappers"] == ["TimeLimit", "ObsNormalize(frozen)", "ActionScale", "Unsqueeze"]
     plain = E._harness_record(False)
@@ -760,6 +824,11 @@ def test_evaluate_run_checks_what_run_episodes_returns(tmp_path, monkeypatch) ->
         E.EpisodeResult(seed=s, cost=float("nan"), ret=0.0, length=1000) for s in seeds])
     with pytest.raises(contracts.ContractError, match="nan"):
         E.evaluate_run(str(directory), spec.to_dict())
+    for length in (0, True, 1000.0):  # an episode has at least one step, counted by an int
+        monkeypatch.setattr(E, "run_episodes", lambda policy, seeds, length=length, **kw: [
+            dataclasses.replace(r, length=length) for r in real(policy, seeds, **kw)])
+        with pytest.raises(contracts.ContractError, match=rf"seed 1000000 gave length {re.escape(repr(length))}$"):
+            E.evaluate_run(str(directory), spec.to_dict())
 
 
 def _first_episode_replaced(run_episodes):
@@ -919,7 +988,7 @@ def test_evaluate_battery_argument_and_run_checks(tmp_path, monkeypatch) -> None
 def test_evaluate_checkpoint_runs_the_first_selection_seeds(tmp_path, monkeypatch) -> None:
     stubs = Stubs(monkeypatch)
     cost = E.evaluate_checkpoint(str(tmp_path), 200_000, 7)
-    assert stubs.loads == [(tmp_path, 200_000, None)]  # no spec: the determinism check has none
+    assert stubs.loads == [(tmp_path, 200_000, None)]  # no spec given: a plain checkpoint needs none
     assert stubs.calls == [{"step": 200_000, "seeds": E.selection_seeds()[:7]}]
     assert type(cost) is float and cost == statistics.fmean(float(s % 7) + 0.2 for s in E.selection_seeds()[:7])
     for bad in (0, 101, True, 2.0, -1):
@@ -928,11 +997,30 @@ def test_evaluate_checkpoint_runs_the_first_selection_seeds(tmp_path, monkeypatc
     assert len(stubs.loads) == 1
 
 
+def test_a_step_beyond_the_runs_total_is_refused_without_a_spec_too(tmp_path) -> None:
+    """Without a spec, config.json's ``train_cfgs.total_steps`` bounds the step: a bad argument (refused, exit 5) as
+    with a spec, not a missing checkpoint (a failure, exit 1). Refused before any checkpoint file is read."""
+    spec = _pilot_spec()
+    directory = _fake_run(tmp_path / "run", spec)
+    beyond = spec.total_steps + R.CHECKPOINT_INTERVAL_STEPS
+    refused = rf"step {beyond} is beyond the run's {spec.total_steps} steps"
+    for call in (lambda: E.load_policy(directory, beyond), lambda: E.evaluate_checkpoint(str(directory), beyond, 7),
+                 lambda: E.load_policy(directory, beyond, spec)):
+        with pytest.raises(E.EvaluationRefused, match=refused) as info:
+            call()
+        assert isinstance(info.value, RunRefused) and not _is_failure(info.value)
+    unknown = _fake_run(tmp_path / "unknown", spec, **{"train_cfgs.total_steps": None})  # no total to bound the step
+    with pytest.raises(E.CheckpointInvalid, match="is missing") as info:
+        E.load_policy(unknown, beyond)
+    assert _is_failure(info.value)
+
+
 def _moderate_determinism_spec() -> manifest.RunSpec:
-    """What pilot/scheduler.py's ``--plugin study_b`` check trains: the Moderate arm, to the first scheduled checkpoint."""
-    moderate = next(s for s in manifest.pilot() if s.plugin == "study_b")
-    return dataclasses.replace(moderate, run_id="DET-B-Moderate-s0", total_steps=R.CHECKPOINT_INTERVAL_STEPS,
-                               group="determinism", pilot=False)
+    """What ``scripts/determinism_check.py --plugin study_b --registered-form`` trains, the spec the scheduler's gate
+    accepts (``pilot.scheduler.determinism_spec``): the Moderate arm, to the first scheduled checkpoint."""
+    from pilot import scheduler
+
+    return scheduler.determinism_spec("study_b", R.CHECKPOINT_INTERVAL_STEPS)
 
 
 def test_evaluate_checkpoint_of_a_budget_conditioned_run_is_gated_by_q_studyb_eval(tmp_path, monkeypatch) -> None:
@@ -959,7 +1047,7 @@ def test_evaluate_checkpoint_gives_a_budget_conditioned_checkpoint_its_arms_trai
         E.evaluate_checkpoint(str(directory), step, 7)
     assert stubs.calls == []
     (tmp_path / "spec.json").write_text(spec.to_json(), encoding="utf-8")  # RUN_DIR/spec.json, as train_once writes it
-    found = E.evaluate_checkpoint(str(directory), step, 7)  # the script's three-argument call
+    found = E.evaluate_checkpoint(str(directory), step, 7)  # without spec=: the spec.json beside the run
     given = E.evaluate_checkpoint(str(directory), step, 7, spec=spec.to_dict())
     budgets = [10.0, 20.0, 40.0, 10.0, 20.0, 40.0, 10.0]  # Moderate's levels in turn (Q-studyb-eval, Table 9.1)
     assert stubs.calls == [{"step": step, "seeds": E.selection_seeds()[:7], "budgets": budgets}] * 2
@@ -1028,6 +1116,10 @@ def test_training_budget_schedule_refuses_what_is_not_a_study_b_training_run() -
             E.training_budget_schedule(dataclasses.replace(continuous, params=params))
     with pytest.raises(E.EvaluationRefused, match="training_levels"):
         E.training_budget_schedule(dataclasses.replace(_moderate_determinism_spec(), training_levels=(10.0, float("nan"))))
+    empty = dataclasses.replace(_moderate_determinism_spec(), training_levels=())  # no level to take in turn
+    for spec in (empty, {**empty.to_dict(), "training_levels": []}):  # a RunSpec, and a spec.json's list
+        with pytest.raises(E.EvaluationRefused, match="training_levels is empty"):
+            E.training_budget_schedule(spec)
 
 
 def test_training_budget_schedule_quotes_q_studyb_eval_verbatim() -> None:
@@ -1070,7 +1162,13 @@ def test_evaluate_continuation_measures_the_final_checkpoint_on_the_measurement_
 
 
 def test_summarise_uses_fmean() -> None:
-    results = [E.EpisodeResult(seed=i, cost=float(c), ret=r, length=1000) for i, (c, r) in enumerate([(1, 0.1), (2, 0.2), (4, 0.4)])]
-    assert E.summarise(results) == (statistics.fmean([1.0, 2.0, 4.0]), statistics.fmean([0.1, 0.2, 0.4]))
+    """Ten returns of 0.1 average to exactly 0.1 with ``statistics.fmean`` (an exactly rounded sum, one division);
+    a running sum from left to right gives 0.09999999999999999, so the data tell the two apart."""
+    results = [E.EpisodeResult(seed=i, cost=float(i % 3), ret=0.1, length=1000) for i in range(10)]
+    running = 0.0
+    for r in results:
+        running += r.ret
+    assert running / len(results) != 0.1
+    assert E.summarise(results) == (statistics.fmean([float(i % 3) for i in range(10)]), 0.1)
     with pytest.raises(ValueError):
         E.summarise([])

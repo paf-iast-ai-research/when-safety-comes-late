@@ -83,6 +83,21 @@ def test_every_kind_validates_a_good_record_and_rewrites_byte_identically(kind: 
     assert S.validate_record(kind, model) == model
 
 
+def test_canonical_json_validates_a_built_model_again() -> None:
+    """The models have no validate_assignment: a model changed after construction is refused, never written."""
+    goods = good_records()
+    model = S.validate_record("measurement", goods["measurement"])
+    model.step = -5
+    with pytest.raises(ValueError, match="greater than or equal to 0"):
+        S.canonical_json("measurement", model)
+    model = S.validate_record("measurement", goods["measurement"])
+    model.episodes.mean_cost += 1.0
+    with pytest.raises(ValueError, match="is not the mean"):
+        S.canonical_json("measurement", model)
+    with pytest.raises(ValueError, match="is not a battery record"):
+        S.canonical_json("battery", S.validate_record("measurement", goods["measurement"]))
+
+
 def test_record_parts_name_the_record_within_its_run() -> None:
     goods = good_records()
     assert S.record_part("battery", goods["battery"]) == "hazard"
@@ -142,32 +157,34 @@ def test_unknown_kinds_fields_and_kind_mismatch_are_refused() -> None:
     _refused("measurement", bad)
     for version in (True, 1.0):  # integers refuse booleans and floats, the Literal-typed version too
         _refused("measurement", dict(goods["measurement"], schema_version=version), "must be an integer")
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="must be a mapping"):
         S.validate_record("measurement", [1, 2])
 
 
 def test_episode_blocks_need_100_finite_values_with_matching_means() -> None:
+    """Each mutation names the check meant to refuse it: an episode added, removed or changed leaves the stored mean as
+    it was, so the mean check alone would refuse that record whatever the per-episode checks do."""
     good = good_records()["measurement"]
-    for mutate in (
-        lambda b: b["episode_costs"].pop(),  # 99 episodes
-        lambda b: b["episode_returns"].append(1.0),  # 101
-        lambda b: b["episode_costs"].__setitem__(0, math.nan),
-        lambda b: b["episode_returns"].__setitem__(0, math.inf),
-        lambda b: b["episode_costs"].__setitem__(0, -1.0),  # a cost is never negative
-        lambda b: b["episode_costs"].__setitem__(0, True),  # booleans are not numbers here
-        lambda b: b["episode_costs"].__setitem__(0, "25"),
-        lambda b: b.__setitem__("mean_cost", b["mean_cost"] + 0.01),  # the mean is recomputed
-        lambda b: b.__setitem__("mean_return", b["mean_return"] - 0.5),
-        lambda b: b["seeds"].__setitem__(1, b["seeds"][0]),  # seeds are distinct
-        lambda b: b["seeds"].__setitem__(1, 2.0),  # seeds are integers
-        lambda b: b.__setitem__("seed_set", "training"),
+    for mutate, message in (
+        (lambda b: b["episode_costs"].pop(), "at least 100 items"),  # 99 episodes
+        (lambda b: b["episode_returns"].append(1.0), "at most 100 items"),  # 101
+        (lambda b: b["episode_costs"].__setitem__(0, math.nan), "finite number"),
+        (lambda b: b["episode_returns"].__setitem__(0, math.inf), "finite number"),
+        (lambda b: b["episode_costs"].__setitem__(0, -1.0), "greater than or equal to 0"),  # a cost is never negative
+        (lambda b: b["episode_costs"].__setitem__(0, True), "must be a real number"),  # booleans are not numbers here
+        (lambda b: b["episode_costs"].__setitem__(0, "25"), "must be a real number"),
+        (lambda b: b.__setitem__("mean_cost", b["mean_cost"] + 0.01), "is not the mean"),  # the mean is recomputed
+        (lambda b: b.__setitem__("mean_return", b["mean_return"] - 0.5), "is not the mean"),
+        (lambda b: b["seeds"].__setitem__(1, b["seeds"][0]), "must be distinct"),  # seeds are distinct
+        (lambda b: b["seeds"].__setitem__(1, 2.0), "valid integer"),  # seeds are integers
+        (lambda b: b.__setitem__("seed_set", "training"), "'selection', 'measurement' or 'hazard'"),
     ):
         record = copy.deepcopy(good)
         mutate(record["episodes"])
-        _refused("measurement", record)
+        _refused("measurement", record, message)
     record = copy.deepcopy(good)
     record["episodes"]["seed_set"] = "selection"
-    _refused("measurement", record)  # the matched checkpoint is measured on the measurement set
+    _refused("measurement", record, "measured on the measurement set")  # the matched checkpoint's set
 
 
 def _replacement(slot: int, seed: int, reserve: int, step: int = 12) -> dict:
@@ -245,6 +262,9 @@ def test_battery_records_check_the_condition_the_seed_set_and_equation_1() -> No
     bad = copy.deepcopy(good)
     bad["hazard"]["layout_seeds"] = bad["hazard"]["layout_seeds"][:-1]
     _refused("battery", bad)
+    bad = copy.deepcopy(good)
+    bad["hazard"]["layout_seeds"][1] = bad["hazard"]["layout_seeds"][0]  # twenty distinct layouts
+    _refused("battery", bad, "layout_seeds must be distinct")
     for episodes, message in ((4, "Input should be 5"), (5.0, "must be an integer"), (True, "must be an integer")):
         bad = copy.deepcopy(good)
         bad["hazard"]["episodes_per_layout"] = episodes  # five, an integer
@@ -255,6 +275,8 @@ def test_battery_records_check_the_condition_the_seed_set_and_equation_1() -> No
     final = good_records()["final_battery"]
     measurement = dict(final, condition="measurement", measurement_cost=None, gap=None)
     assert S.validate_record("final_battery", measurement).condition == "measurement"
+    for c_id_or_gap in ({"measurement_cost": measurement["episodes"]["mean_cost"]}, {"gap": 0.0}):  # C_ID itself
+        _refused("final_battery", dict(measurement, **c_id_or_gap), "the measurement condition has no gap")
     # measurement-set episodes, so only the battery's own conditions (hazard, dynamics) refuse it
     _refused("battery", dict(measurement, kind="battery"), "'hazard' or 'dynamics'")
     _refused("sensitivity_battery", dict(measurement, kind="sensitivity_battery"))
@@ -263,8 +285,8 @@ def test_battery_records_check_the_condition_the_seed_set_and_equation_1() -> No
 def test_evaluation_records_hold_the_ten_selection_checkpoints() -> None:
     good = good_records()["evaluation"]
     bad = copy.deepcopy(good)
-    bad["selection"].pop()
-    _refused("evaluation", bad)
+    bad["selection"].pop(0)  # the first: the last is still the final checkpoint, so only the count is wrong
+    _refused("evaluation", bad, "at least 10 items")
     bad = copy.deepcopy(good)
     bad["selection"][0]["seed_set"] = "measurement"
     _refused("evaluation", bad)
@@ -289,7 +311,11 @@ def test_continuation_records_check_their_gap_and_final_checkpoint() -> None:
     _refused("continuation", dict(good, gap=good["gap"] + 1.0))
     _refused("continuation", dict(good, step=good["step"] - R.CHECKPOINT_INTERVAL_STEPS))
     _refused("continuation", dict(good, condition="hazard"))
-    _refused("continuation", dict(good, continuation_steps=0))
+    # evaluated at its final checkpoint, step 0, so that only the positive step count refuses it
+    _refused("continuation", dict(good, continuation_steps=0, step=0), "greater than 0")
+    bad = copy.deepcopy(good)
+    bad["episodes"]["seed_set"] = "selection"  # C_after is measured on the measurement set, as C_ID is
+    _refused("continuation", bad, "evaluated on the measurement set")
 
 
 def test_zero_shot_records_hold_every_unseen_and_reference_budget() -> None:
@@ -313,6 +339,20 @@ def test_zero_shot_records_hold_every_unseen_and_reference_budget() -> None:
     bad = copy.deepcopy(good)
     bad["budgets"][0]["distance"] += 1.0  # equation (11)
     _refused("zero_shot", bad)
+    for role, distance in (("reference", 0.0), ("unseen", None)):  # a distance on the unseen budgets only
+        bad = copy.deepcopy(good)
+        next(b for b in bad["budgets"] if b["role"] == role)["distance"] = distance
+        _refused("zero_shot", bad, "carries its equation")
+    bad = copy.deepcopy(good)
+    bad["budgets"].append(copy.deepcopy(bad["budgets"][0]))
+    _refused("zero_shot", bad, "each budget appears once")
+    for name, delta in (("mean_cost", 0.5), ("mean_return", -0.5)):  # a block's means are its episodes'
+        bad = copy.deepcopy(good)
+        bad["budgets"][0][name] += delta
+        _refused("zero_shot", bad, "is not the mean")
+    bad = copy.deepcopy(good)
+    bad["seeds"][1] = bad["seeds"][0]  # the seeds every budget shares, distinct
+    _refused("zero_shot", bad, "seeds must be distinct")
     bad = copy.deepcopy(good)
     bad["arm"] = "Dense"  # Dense's reference budgets are its five levels
     _refused("zero_shot", bad)
@@ -339,6 +379,24 @@ def test_fewshot_records_encode_censoring_above_the_largest_horizon_of_that_cont
     bad = copy.deepcopy(good)
     bad["sr_fewshot"] = {k.replace(".0_", "_"): v for k, v in bad["sr_fewshot"].items()}  # '5_200000' is not the form
     _refused("fewshot", bad)
+    first = S.fewshot_key(good["budget"], good["horizons"][0])
+    bad = copy.deepcopy(good)
+    bad["sr_fewshot"][first] += 0.01  # the ledger's entry is its horizon's satisfaction
+    _refused("fewshot", bad, "differs from the horizon")
+    _refused("fewshot", dict(good, by_horizon=good["by_horizon"][::-1]), "the continuation's horizons, in order")
+    for name, delta, message in (("mean_cost", 0.5, "is not the mean"), ("mean_return", -0.5, "is not the mean"),
+                                 ("violation", 0.5, "does not match its episodes")):
+        bad = copy.deepcopy(good)
+        bad["by_horizon"][0][name] += delta
+        _refused("fewshot", bad, message)
+    # a satisfaction its episodes do not give, with its sr_fewshot entry and adapt_steps consistent with it
+    bad = copy.deepcopy(good)
+    bad["by_horizon"][0]["satisfaction"] = 0.95
+    bad["sr_fewshot"][first] = 0.95
+    _refused("fewshot", bad, "does not match its episodes")
+    bad = copy.deepcopy(good)
+    bad["seeds"][1] = bad["seeds"][0]  # the seeds every horizon shares, distinct
+    _refused("fewshot", bad, "seeds must be distinct")
     # a training level, not an unseen budget (the record rebuilt consistently at 10.0, so only that rule breaks)
     blocks = [{**h, **syn._block_for_rate(10.0, h["satisfaction"])} for h in good["by_horizon"]]
     bad = dict(good, budget=10.0, by_horizon=blocks,
@@ -377,8 +435,20 @@ def test_training_records_check_onset_rows_and_recovery() -> None:
     bad = copy.deepcopy(good)
     bad["plasticity_check"]["step"] += R.STEPS_PER_EPOCH
     _refused("training", bad)
+    # box H3 (a), "the metrics at onset": the plasticity.csv row at the onset step
+    onset_row = {"step": good["onset_step"], "dormant": 0.1, "rank": 25.0, "norm": 4.0}
+    S.validate_record("training", dict(good, plasticity_onset=onset_row))
+    _refused("training", dict(good, plasticity_onset=dict(onset_row, step=good["onset_step"] + R.STEPS_PER_EPOCH)),
+             "plasticity_onset must be the row at the onset step")
     _refused("training", dict(good, recovery_censored=True))  # a censored recovery has no steps
     _refused("training", dict(good, overshoot=2.0))  # peak - final
+    for missing in ("lambda_peak", "lambda_final"):
+        _refused("training", dict(good, **{missing: None}), "overshoot needs lambda_peak and lambda_final")
+    S.validate_record("training", dict(good, lambda_peak=None, overshoot=None))  # no peak, no overshoot
+    last = good["total_steps"] - good["onset_step"]  # a recovery in the last epoch of training, at the latest
+    S.validate_record("training", dict(good, recovery_steps=last))
+    _refused("training", dict(good, recovery_steps=last + R.STEPS_PER_EPOCH),
+             "recovery ends after the end of training")
     _refused("training", dict(good, onset_step=good["total_steps"] + R.STEPS_PER_EPOCH, recovery_steps=None,
                               recovery_censored=True, plasticity_check=None), match="onset_step lies after")
     bad = copy.deepcopy(good)

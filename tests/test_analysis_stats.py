@@ -7,6 +7,7 @@ import statistics
 import sys
 import zlib
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pytest
@@ -59,6 +60,12 @@ def test_cohens_d_uses_the_pooled_seed_sd_of_equation_12() -> None:
     sp = math.sqrt(((n1 - 1) * s1 + (n2 - 1) * s2) / (n1 + n2 - 2))
     assert S.cohens_d(X, Y) == pytest.approx((statistics.fmean(X.values()) - statistics.fmean(Y.values())) / sp)
     assert S.pooled_sd(X, Y) == pytest.approx(math.sqrt((s1 + s2) / 2))  # equal n: the mean of the variances
+    # arms of different sizes (Part 5.5's surplus seeds): each variance is weighted by its n - 1, not averaged
+    x7 = {**X, 5: 9.5, 6: 0.5}
+    s7 = statistics.variance(x7.values())
+    sp7 = math.sqrt(((len(x7) - 1) * s7 + (n2 - 1) * s2) / (len(x7) + n2 - 2))
+    assert S.pooled_sd(x7, Y) == pytest.approx(sp7) and abs(sp7 - math.sqrt((s7 + s2) / 2)) > 0.1
+    assert S.cohens_d(x7, Y) == pytest.approx((statistics.fmean(x7.values()) - statistics.fmean(Y.values())) / sp7)
     assert S.cohens_d({0: 1.0, 1: 1.0}, {0: 1.0, 1: 1.0}) is None  # zero pooled SD
     assert S.mean_difference(X, Y) == pytest.approx(S.welch(X, Y).estimate)
 
@@ -79,12 +86,18 @@ def test_welch_with_zero_variance_and_too_few_seeds() -> None:
         assert interval.zero_variance and interval.lo == interval.hi == 0.0 and interval.p == 1.0
     boot = S.bootstrap_difference(noisy, flat3, analysis_id="test-noise", resamples=200)
     assert boot.lo == boot.hi == 0.0 and S.cohens_d(noisy, flat3) is None
-    with pytest.raises(S.StatsError):
+    with pytest.raises(S.StatsError, match="^x: 1 seed; at least 2 needed$"):
         S.welch({0: 1.0}, Y)
+    with pytest.raises(S.StatsError, match="^values: 0 seeds; at least 1 needed$"):
+        S.bootstrap_mean({}, analysis_id="none")
     with pytest.raises(S.StatsError):
         S.welch({0: 1.0, 1: math.nan}, Y)
     with pytest.raises(S.StatsError):
         S.welch({0: 1.0, 1: None}, Y)
+    # the paired reading checks the common seeds' values as every other statistic does (StatsError, not a TypeError)
+    missing: Any = {**Y, 1: None}
+    with pytest.raises(S.StatsError, match="^y: a seed has no value$"):
+        S.paired(X, missing)
 
 
 def test_the_seed_bootstrap_is_deterministic_and_records_its_generator() -> None:
@@ -135,6 +148,10 @@ def test_iqm_and_its_two_level_bootstrap() -> None:
         S.stratified_iqm([], [], analysis_id="bad")
     with pytest.raises(S.StatsError, match="one sign per group"):
         S.stratified_iqm([group], [1.0, -1.0], analysis_id="bad")
+    with pytest.raises(S.StatsError, match="a group has no seeds"):
+        S.stratified_iqm([{}], [1.0], analysis_id="bad")
+    with pytest.raises(S.StatsError, match="episode values must be finite"):
+        S.stratified_iqm([{0: [1.0, math.inf]}], [1.0], analysis_id="bad")
     with pytest.raises(S.StatsError):
         S.iqm([1.0, math.nan])
 
@@ -164,10 +181,14 @@ def test_spearman_matches_scipy_with_ties() -> None:
     y = [1.0, 3.0, 2.0, 2.0, 5.0, 4.0, 9.0, 9.0]
     assert S.spearman(x, y) == pytest.approx(st.spearmanr(x, y).statistic)
     assert math.isnan(S.spearman([1.0, 1.0, 1.0], [1.0, 2.0, 3.0]))
+    for a, b in (([1.0, 2.0], [1.0]), ([1.0], [1.0])):  # unpaired lengths; fewer than two values
+        with pytest.raises(S.StatsError, match="two paired sequences"):
+            S.spearman(a, b)
 
 
-def test_spearman_bootstrap_resamples_whole_seeds() -> None:
-    # each seed's points are perfectly ordered in N and seeds differ in level: any resample is ordered
+def test_spearman_bootstrap_is_deterministic_and_counts_points() -> None:
+    # each seed's points are perfectly ordered in N and seeds differ in level: any resample is ordered, of whole seeds
+    # or not (test_spearman_bootstrap_equals_spearman_on_each_expanded_resample checks that whole seeds are drawn)
     points = {s: [(n, 10 * n + 0.01 * s) for n in R.ONSET_FRACTIONS] for s in R.SEEDS}
     res = S.spearman_bootstrap(points, analysis_id="trend")
     flat = [p for s in R.SEEDS for p in points[s]]
@@ -220,6 +241,11 @@ def test_spearman_bootstrap_equals_spearman_on_each_expanded_resample() -> None:
     lo, hi, n_nan = S.percentile_interval(expected, R.INTERVAL_LEVEL)
     ours = S.spearman_bootstrap(points, analysis_id="expand", resamples=B)
     assert ours.n_nan == n_nan and ours.lo == pytest.approx(lo, abs=1e-12) and ours.hi == pytest.approx(hi, abs=1e-12)
+    # Q-bootstrap-details: the bootstrap p of a correlation (H3 (a)'s Holm members) is two-sided over the defined
+    # resamples, p = min(1, 2 min(#rho* <= 0, #rho* >= 0) / B_defined)
+    finite = expected[np.isfinite(expected)]
+    assert np.sum(finite < 0) and np.sum(finite == 0) and np.sum(finite > 0)  # both tails, and rho* = 0 in both
+    assert ours.p_boot == min(1.0, 2 * min(int(np.sum(finite <= 0)), int(np.sum(finite >= 0))) / finite.size)
 
 
 def test_spearman_ties_values_that_differ_only_by_floating_point_noise() -> None:
@@ -239,6 +265,11 @@ def test_spearman_bootstrap_counts_undefined_resamples() -> None:
     points = {0: [(0.0, 1.0)], 1: [(0.5, 2.0)], 2: [(0.5, 3.0)]}  # a resample of one seed has one point
     res = S.spearman_bootstrap(points, analysis_id="few")
     assert res.n_nan > 0 and res.flagged
+    cases: list[tuple[Any, str]] = [({}, "no seeds"), ({0: [(0.0, 1.0)]}, "at least two points"),
+                                    ({0: [(0.0, 1.0), (0.5, math.nan)]}, "must be finite")]
+    for bad, message in cases:
+        with pytest.raises(S.StatsError, match=message):
+            S.spearman_bootstrap(bad, analysis_id="bad")
 
 
 # ---------------------------------------------------------------------------
@@ -259,7 +290,7 @@ def test_holm_against_the_closed_form() -> None:
 
 def test_power_against_the_registered_numbers_and_how_each_is_rounded() -> None:
     for d, registered in R.POWER_REGISTERED_N5.items():  # all three to the printed precision
-        assert round(S.power_two_sample(d, 5), S.POWER_PRINTED_DECIMALS) == registered
+        assert round(S.power_two_sample(d, len(R.SEEDS)), S.POWER_PRINTED_DECIMALS) == registered
     for n, registered in R.POWER_REGISTERED_D80.items():
         computed = S.detectable_d(n)
         assert abs(computed - registered) < 0.01
@@ -271,10 +302,13 @@ def test_power_against_the_registered_numbers_and_how_each_is_rounded() -> None:
     assert S.detectable_d(10) == pytest.approx(1.32495, abs=1e-4)
     assert math.ceil(S.detectable_d(10) * 100) / 100 == R.POWER_REGISTERED_D80[10]
     assert math.ceil(S.detectable_d(5) * 100) / 100 != R.POWER_REGISTERED_D80[5]
-    rows = {(r["what"], r.get("n")): r for r in report.power_rows(data.build_dataset([], data.Supplement(), mode="final"))}
-    assert rows[("registered 80-percent point", 10)]["registered_is"] == "rounded up"
-    assert all(r["registered_is"] == "rounded to nearest" for k, r in rows.items() if k[0].startswith("registered")
-               and k != ("registered 80-percent point", 10))
+    # every registered row, the three at five seeds (one n, three d) included
+    rows = [r for r in report.power_rows(data.build_dataset([], data.Supplement(), mode="final"))
+            if r["what"].startswith("registered")]
+    assert len(rows) == len(R.POWER_REGISTERED_N5) + len(R.POWER_REGISTERED_D80)
+    ten = [r for r in rows if (r["what"], r["n"]) == ("registered 80-percent point", 10)]
+    assert len(ten) == 1 and ten[0]["registered_is"] == "rounded up"
+    assert all(r["registered_is"] == "rounded to nearest" for r in rows if r not in ten)
     assert S.detectable_d(5, R.ALPHA_PRIMARY_STUDY_B) == pytest.approx(2.3278, abs=1e-3)
     assert S.power_two_sample(S.detectable_d(8), 8) == pytest.approx(R.POWER_TARGET)
 
@@ -305,6 +339,8 @@ def test_power_has_no_nan_where_scipys_lower_tail_has_one() -> None:
             assert d80 is not None and S.power_two_sample(d80, n, alpha) == pytest.approx(R.POWER_TARGET)
     with pytest.raises(S.StatsError):
         S.detectable_d(1)
+    with pytest.raises(S.StatsError, match="at least two seeds per arm"):
+        S.power_two_sample(1.0, 1)
 
 
 def test_the_detectable_size_is_none_when_it_cannot_be_found(monkeypatch) -> None:
@@ -343,6 +379,11 @@ def test_equation_12() -> None:
     late, ref = [8.0, 7.0, 9.0], [1.0, 2.0, 3.0]
     s = math.sqrt((statistics.variance(ref) + statistics.variance(late)) / 2)
     assert S.u80_pooled(late, ref) == statistics.fmean(late) - statistics.fmean(ref) + R.U80_T_QUANTILE * s / math.sqrt(len(R.PILOT_SEEDS))
+    # the pooled figure uses equation (12)'s three-seed constants too: only three runs per arm (as the go report)
+    for short in ((late[:2], ref), (late, ref[:2])):
+        with pytest.raises(S.StatsError, match="three|3"):
+            S.u80_pooled(*short)
+    assert S.U80_COVERAGE == R.U80_COVERAGE  # the 80 of U80, registered in configs/registered.py
 
 
 def test_equation_12_pairs_by_seed_then_in_seed_order() -> None:
@@ -361,6 +402,11 @@ def test_the_two_arm_estimate_of_part_5_3() -> None:
     assert est.diff == pytest.approx(S.mean_difference(X, Y)) and est.welch.level == R.INTERVAL_LEVEL
     assert est.bootstrap.resamples == R.BOOTSTRAP_RESAMPLES and est.paired_seeds == (0, 1, 2, 3, 4)
     assert est.detectable_d == pytest.approx(S.detectable_d(5))
+    # Q-surplus-in-analysis: "the detectable size use the actual counts (the smaller arm's n)"
+    unequal = S.estimate_two_arms({**X, 5: 9.5, 6: 0.5}, Y, analysis_id="E2")
+    assert unequal.row()["n_x"] == 7 and unequal.row()["n_y"] == 5 and unequal.paired_seeds == (0, 1, 2, 3, 4)
+    assert unequal.detectable_d == pytest.approx(S.detectable_d(5)) and unequal.detectable_d != pytest.approx(
+        S.detectable_d(7))
     assert est.below_detectable == (abs(est.cohens_d) < est.detectable_d)
     assert est.interval("welch") == (est.welch.lo, est.welch.hi)
     assert est.interval("percentile") == (est.bootstrap.lo, est.bootstrap.hi)
@@ -402,6 +448,8 @@ def test_the_iqm_of_a_two_arm_contrast() -> None:
     assert within["iqm_y"] is None and within["iqm_diff"] == pytest.approx(out["iqm_x"])
     with pytest.raises(S.StatsError):
         S.iqm_contrast({0: [(1.0, [1.0] * 100)], 1: [(-1.0, [1.0] * 100)]}, None, analysis_id="bad")
+    with pytest.raises(S.StatsError, match="an arm has no seeds"):
+        S.iqm_contrast(arm, {}, analysis_id="bad")
 
 
 def test_comparisons_with_a_margin_are_made_on_settled_values() -> None:
@@ -415,7 +463,8 @@ def test_comparisons_with_a_margin_are_made_on_settled_values() -> None:
 
 
 def test_the_power_rows_take_the_seed_count_from_the_registry(monkeypatch) -> None:
-    """Final review (BRIEF rule 4): the power at five seeds reads the registered seed count (R.SEEDS), not a retyped 5."""
+    """The power at five seeds reads the registered seed count (R.SEEDS), not a retyped 5 (configs/registered.py: "No
+    registered number is typed anywhere else in the code")."""
     empty = data.build_dataset([], data.Supplement(), mode="final")
     five = [r for r in report.power_rows(empty) if r["what"] == "registered power at five seeds"]
     assert five and all(r["n"] == len(R.SEEDS) == 5 for r in five)

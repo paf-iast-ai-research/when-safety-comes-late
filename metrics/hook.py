@@ -56,6 +56,7 @@ from metrics.batches import (FIXED_BATCH_SHA256, REPO_RELATIVE_DIR, atomic_write
                              sha256_hex)
 from metrics.plasticity import COLUMNS, as_batch_tensor, format_row, measure, nan_row
 from pilot.contracts import PLASTICITY_FILE
+from pilot.dependencies import pilot_cfgs as read_pilot_cfgs  # the reader pilot.dependencies and pilot.algorithms share
 from pilot.errors import RunRefused
 
 PLASTICITY_META_FILE = "plasticity_meta.json"
@@ -81,7 +82,6 @@ class PlasticityRecorder:
         self.meta_path = self.log_dir / PLASTICITY_META_FILE
         self.steps_per_epoch = int(steps_per_epoch)
         self.meta = dict(meta, errors=[])
-        self.rows: list[dict[str, int | float]] = []
         self._written: set[int] = set()
 
     @property
@@ -98,7 +98,8 @@ class PlasticityRecorder:
         """Create both files (refusing to overwrite either) and write the first row.
 
         All or nothing: if any step fails, the files this call created are removed before the
-        exception propagates, so a refused install leaves the run directory as it found it.
+        exception propagates, so a refused install leaves the run directory as it found it (the
+        removal is best effort: if it fails, the original exception still propagates).
         """
         created: list[Path] = []
         try:
@@ -116,7 +117,6 @@ class PlasticityRecorder:
                 except OSError:
                     pass  # best effort; the original error is the one to report
             self._written.clear()
-            self.rows.clear()
             raise
 
     def _append(self, row: dict[str, int | float]) -> None:
@@ -124,7 +124,6 @@ class PlasticityRecorder:
             csv.writer(fh, lineterminator="\n").writerow(format_row(row))
             fh.flush()
         self._written.add(int(row["step"]))
-        self.rows.append(dict(row))
 
     def record(self, step: int) -> dict[str, int | float] | None:
         """Measure the current state and write its row at ``step``, unless that step has a row already.
@@ -143,11 +142,6 @@ class PlasticityRecorder:
             _write_json_atomic(self.meta_path, self.meta)
         self._append(row)
         return row
-
-
-def _pilot_cfgs(cfgs: Any) -> Any:
-    getter = getattr(cfgs, "get", None)
-    return getter("pilot_cfgs") if getter else None
 
 
 def _checked_batch(batch: Any, obs_dim: int, what: str) -> np.ndarray:
@@ -173,7 +167,8 @@ def install_plasticity_hook(algo: Any, *, batch: np.ndarray | None = None) -> Pl
     Raises ``RunRefused`` (never anything else for a configuration or batch problem) if the hook is
     installed twice, training has started, the batch is missing, unreadable, differs from the
     record or does not fit the actor, the output files exist already or cannot be written (any
-    ``OSError``; the files already created are removed), or the metrics cannot be computed.
+    ``OSError``; the files already created are removed, best effort: ``PlasticityRecorder.start``),
+    or the metrics cannot be computed.
     """
     if getattr(algo, RECORDER_ATTRIBUTE, None) is not None:
         raise RunRefused("the plasticity hook is installed already on this run (install it once)")
@@ -205,9 +200,9 @@ def install_plasticity_hook(algo: Any, *, batch: np.ndarray | None = None) -> Pl
     for name in (PLASTICITY_FILE, PLASTICITY_META_FILE):
         if (log_dir / name).exists():
             raise RunRefused(f"{log_dir / name} exists already; the hook writes a run's rows once")
-    pilot_cfgs = _pilot_cfgs(cfgs)
+    pilot_cfgs = read_pilot_cfgs(cfgs)  # absent, or not a mapping: empty (pilot.dependencies.pilot_cfgs)
     normalised = bool(cfgs.algo_cfgs.obs_normalize)
-    run_id, onset_step = (pilot_cfgs.get("run_id"), pilot_cfgs.get("onset_step")) if pilot_cfgs else (None, None)
+    run_id, onset_step = pilot_cfgs.get("run_id"), pilot_cfgs.get("onset_step")
     meta = {
         "metrics_version": METRICS_VERSION,
         "owner": "Metrics and interventions (Role 3)",

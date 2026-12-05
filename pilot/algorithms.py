@@ -254,10 +254,11 @@ class FullStateCheckpointMixin:
         return {}
 
     def _pilot_cfgs(self) -> Any:
-        """``cfgs['pilot_cfgs']`` (set by the launcher, pilot.launch.pilot_config), or an empty mapping."""
-        cfgs = self._cfgs  # type: ignore[attr-defined]
-        pilot_cfgs = cfgs.get("pilot_cfgs") if hasattr(cfgs, "get") else None
-        return pilot_cfgs if pilot_cfgs else {}
+        """``cfgs['pilot_cfgs']`` (set by the launcher, pilot.launch.pilot_config), or an empty mapping
+        (``pilot.dependencies.pilot_cfgs``, the reader the mixin shares with pilot.dependencies and metrics.hook)."""
+        from pilot.dependencies import pilot_cfgs
+
+        return pilot_cfgs(self._cfgs)  # type: ignore[attr-defined]
 
     def _log_batch_metrics(self) -> None:
         """Log Metrics/BatchEpCost and BatchEpRet per finished episode (Part 3.4; item 3 above)."""

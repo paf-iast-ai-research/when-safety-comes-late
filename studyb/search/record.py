@@ -2,10 +2,11 @@
 
 Owner: Study B and literature (Role 5, Hamza Nisar). The scheduler (pilot/scheduler.py) launches no
 Study B run until the record committed at HEAD is complete and its outcome is not "included"
-(``check_record(root, read=committed_reader(commit, root, repo_root))``; Part 7.2: the record "is committed to the repository
-before Study B's first run"). Answered in Table 9.1 (Q-search-before-pilot): the pilot's two Study B
+(``check_record(root, read=committed_reader(commit, root, repo_root))``; Part 7.2: the record "is committed to the
+repository before Study B's first run"). Answered in Table 9.1 (Q-search-before-pilot): the pilot's two Study B
 runs are Study B's first runs, so they wait for the record too, and a "partial" outcome holds them
-until the amendment that ``decision.json`` names is committed in ``analysis/AMENDMENTS.json``.
+until the amendment that ``decision.json`` names is ratified and recorded in
+``analysis/AMENDMENTS.json`` (its entry's ``commit`` set; ``pilot.scheduler.ratified_amendment_problem``).
 
 The record is written by hand by the searcher; this module only reads it. It never writes a file,
 and no code in the repository writes a search result, a citation, a date or a hit.
@@ -42,18 +43,23 @@ receives once the search is run):
   the exact citation text of that occurrence, a row of some screened file that is not a duplicate
   (Q-search-citations); ``duplicate_of`` is empty on every other row.
 * ``citations_log.csv``: one row per citation list screened, ``list_id, kind, of_work, date, searcher,
-  items_reported, items_screened``, optional ``export_file`` and ``notes``; ``kind`` is ``references``
-  or ``cited_by:<source>``. A list is screened in full, with no depth limit (Q-search-depth):
-  ``items_screened`` equals ``items_reported``, the list's length as the source shows it. Required
+  items_reported, items_screened``, optional ``export_file`` and ``notes``; ``list_id``, which names the
+  list's screened file, is unique and made of lower-case letters, digits, ``_`` or ``-``, starting with a
+  letter or digit; ``kind`` is ``references`` or ``cited_by:<source>`` with a source of
+  ``protocol.CITED_BY_SOURCES`` (Google Scholar or Semantic Scholar). A list is screened in full, with no
+  depth limit (Q-search-depth): ``items_screened`` equals ``items_reported``, the list's length as the
+  source shows it: the number of entries it shows, not Google Scholar's approximate 'Cited by N'. Required
   (Q-search-citations): (1) Yao et al.'s references and (2) its "cited by" lists in Google Scholar and
   Semantic Scholar (``of_work`` = ``protocol.CITATION_SEED`` or Yao et al.'s citation in the record);
   (3) for every work those two lists hold (the citation of each item that is not a duplicate and the
   ``duplicate_of`` of each that is, items excluded at title and abstract included), its references
   and its two "cited by" lists (``protocol.CITING_WORK_LISTS``, ``of_work`` = that citation text; its
   Google Scholar list may be absent when the notes of its Semantic Scholar row contain
-  ``protocol.REFUSAL_NOTE``); (4) the references of every work a screened file took to full text, a
-  known work of Table C.1 included (one ``references`` row serves (3) and (4)). Each list's screened
-  results are in ``screened/citations__<list_id>.csv``, as above, with ``items_screened`` rows.
+  ``protocol.REFUSAL_NOTE``); (4) the references of every work taken to full text: every work a
+  screened file took to full text and every work of ``search_record.csv``, the three Table C.1 known
+  works included, which are read in full (``of_work`` = the citation text of its row; Yao et al.'s
+  list is (1); one ``references`` row serves (3) and (4)). Each list's screened results are in
+  ``screened/citations__<list_id>.csv``, as above, with ``items_screened`` rows.
 * ``search_record.csv``: one row per work that reached the full-text stage, and one for each of the
   three works Table C.1 lists as already known (Q-search-record-scope): ``citation, known_work,
   what_it_varies, what_it_evaluates, meets_inclusion, reason, exclusion_criterion, found_in, date,
@@ -71,9 +77,10 @@ receives once the search is run):
   narrows Study B's claims by amendment, recorded before the first run"): ``amendment`` is the id of
   the ``analysis/AMENDMENTS.json`` entry that records it (a Table 9.1 row), exactly as written there;
   it is null for "none" (answered in Table 9.1, Q-search-before-pilot). The scheduler releases the
-  Study B runs of a "partial" outcome only once that entry is committed (``SearchStatus.amendment``);
-  an "included" outcome holds them all. The date is no earlier than any search and any
-  classification of ``search_record.csv``.
+  Study B runs of a "partial" outcome only once that entry is ratified and recorded (its ``commit``
+  names a commit of HEAD's history; ``SearchStatus.amendment``); an "included" outcome holds them
+  all. The date is no earlier than any search, any citation list screened and any classification of
+  ``search_record.csv``.
 
 Departures from the file layout suggested by the Study B specification (section 8.1; a build document
 kept outside this repository; the scheduler relies only on ``check_record(root, read=None)`` and its
@@ -135,7 +142,9 @@ DECISION_FIELDS = ("outcome", "amendment", "date", "searcher")
 DEPTH_FIELDS = MappingProxyType({"depth": "Screening depth", "order": "Result order", "date": "Depth fixed on",
                                  "searcher": "Fixed by"})
 _LIST_ID = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
-_WHOLE = re.compile(r"^[0-9]+$")
+# At most 15 digits (no depth or count comes near): int() refuses text of more than 4,300 digits (Python
+# 3.10's limit on converting text to an int), and a malformed record is a problem, never an exception.
+_WHOLE = re.compile(r"^[0-9]{1,15}$")
 _MAX_LISTED = 5  # problems name at most this many items of one kind, then count the rest
 
 Reader = Callable[[str], "bytes | None"]
@@ -145,13 +154,14 @@ Reader = Callable[[str], "bytes | None"]
 class SearchStatus:
     """The state of the record: complete or not, the decision's outcome and amendment, and every problem found.
 
-    ``outcome`` is decision.json's outcome when that file holds a valid one ("none", "partial",
-    "included"), even while other parts are incomplete; None otherwise. ``amendment`` is, likewise,
-    decision.json's amendment when it is a non-empty string: the id of the ``AMENDMENT_LOG`` entry that
-    records the outcome (Table C.1 "Decision"), which the scheduler looks for in the amendment log
-    committed with the record before it releases a "partial" outcome (Q-search-before-pilot); None
-    otherwise. ``complete`` is True exactly when ``problems`` is empty; a complete "partial" or
-    "included" record has an amendment, a complete "none" record has none.
+    ``outcome`` is decision.json's outcome when that file is a JSON object of exactly the four
+    ``DECISION_FIELDS`` and its outcome is a valid one ("none", "partial", "included"), even while other
+    parts are incomplete; None otherwise. ``amendment`` is, likewise, decision.json's amendment when that
+    file is such an object and its amendment is a string that is not blank: the id of the ``AMENDMENT_LOG`` entry that
+    records the outcome (Table C.1 "Decision"), which the scheduler requires, ratified and recorded, in
+    the amendment log committed with the record before it releases a "partial" outcome
+    (Q-search-before-pilot); None otherwise. ``complete`` is True exactly when ``problems`` is empty; a
+    complete "partial" or "included" record has an amendment, a complete "none" record has none.
     """
 
     complete: bool
@@ -304,7 +314,9 @@ class _Check:
             self.problem(f"{name} {where}: date {row.get('date', '')!r} is not YYYY-MM-DD")
         else:
             self.search_dates.append(when)
-            if self.depth_date is not None and when < self.depth_date:
+            # Q-search-depth fixes the depth and the order before the first query; a citation list, screened in
+            # full with no depth limit, is no query, so it may come first
+            if name == SEARCH_LOG_CSV and self.depth_date is not None and when < self.depth_date:
                 self.problem(f"{name} {where}: searched on {when}, before the screening depth was fixed on "
                              f"{self.depth_date} (First Tasks, Role 5 step 1)")
         if not row.get("searcher"):
@@ -475,13 +487,13 @@ class _Check:
             self.problem(f"{CITATIONS_LOG_CSV}: works citing {protocol.CITATION_SEED} whose citation lists are not all "
                          f"logged: {len(short)} (Table C.1 'Sources': 'and of every paper that cites it'; "
                          f"Q-search-citations): {_listed(short)}")
-        # Item (4): every work taken to full text in a screened file, a Table C.1 known work included
-        # (README step 4), and every record row that is not a known work (a row with no full-text decision
-        # is reported by full_text_consistency as well).
+        # Item (4): every work taken to full text: each full-text decision of a screened file and each row of
+        # the record, the Table C.1 known works included (Q-search-citations; README step 4: they are read in
+        # full), except the seed, whose references are item (1), checked above. A row that is not a known work
+        # and has no full-text decision is reported by full_text_consistency as well.
         hits = list(self.full_text)
-        hits += [row["citation"] for row in record or ()
-                 if not row.get("known_work") and row.get("citation") and row["citation"] not in self.full_text]
-        unlisted = [c for c in hits if (protocol.REFERENCES, work(c)) not in lists]
+        hits += [row["citation"] for row in record or () if row.get("citation") and row["citation"] not in self.full_text]
+        unlisted = [c for c in hits if work(c) != protocol.CITATION_SEED and (protocol.REFERENCES, work(c)) not in lists]
         if unlisted:
             self.problem(f"{CITATIONS_LOG_CSV}: full-text works whose reference list is not logged: {len(unlisted)} "
                          f"(Q-search-citations): {_listed(unlisted)}")
@@ -545,13 +557,16 @@ class _Check:
                          f"screened file: {len(unexplained)} (Q-search-record-scope): {_listed(unexplained)}")
 
     def decision(self, record: list[dict[str, str]] | None) -> tuple[str | None, str | None]:
-        """decision.json's (outcome, amendment), each None unless valid (``SearchStatus``)."""
+        """decision.json's (outcome, amendment), as ``SearchStatus`` carries them: when the file is a JSON object of
+        exactly ``DECISION_FIELDS``, the outcome when it is one of ``protocol.OUTCOMES`` and the amendment when it is
+        a string that is not blank, each even when a problem is recorded about it; None otherwise (both None when the
+        file is missing, unreadable, not UTF-8 text, not JSON or not an object of exactly those fields)."""
         text = self.text(DECISION_JSON, missing_note=" (Table C.1 'Decision')")
         if text is None:
             return None, None
         try:
             data = json.loads(text)
-        except ValueError as exc:
+        except (ValueError, RecursionError) as exc:  # RecursionError: nested deeper than json.loads reads
             self.problem(f"{DECISION_JSON} is not JSON: {exc}")
             return None, None
         if not isinstance(data, dict) or sorted(data) != sorted(DECISION_FIELDS):

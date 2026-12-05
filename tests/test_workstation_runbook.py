@@ -1,12 +1,16 @@
 """scripts/workstation.py: the workstation runbook (HANDOVER.md section 4; one command per remaining step).
 
-Fast: nothing is trained, installed or committed. HEAD's facts are a ``FakeHead`` (for "not a Git
-repository", the real ``Head`` on an empty directory), the working tree is a temporary directory
-(``ws.REPO``), the data root's scheduler state is a real SQLite file made with the scheduler's own
-schema, and every called command is recorded by ``Recorder`` instead of run (the test sets its exit
-status and its side effects). Every command line the runbook builds is parsed by the called tool's own
-parser (``python -m pilot``, ``python -m analysis``, ``python -m metrics.collect_fixed_batch``,
-``python -m studyb.search``, scripts/determinism_check.py), so a flag that does not exist fails here.
+Fast: nothing is trained, installed or committed. HEAD's facts are a ``FakeHead`` (the real ``Head``
+on an empty directory, for "not a Git repository", and on a temporary repository, for its own git
+reads), the working tree is a temporary directory (``ws.REPO``), the data root's scheduler state is a
+real SQLite file made with the scheduler's own schema, and every called command is recorded by
+``Recorder`` instead of run (the test sets its exit status and its side effects). Every command line
+the runbook builds is parsed by the called tool's own parser (``python -m pilot``, ``python -m
+analysis``, ``python -m metrics.collect_fixed_batch``, ``python -m studyb.search``,
+scripts/determinism_check.py), so a flag that does not exist fails here. scripts/tag_registration.sh
+runs in a clone, and scripts/setup_env.sh in a temporary tree with a stand-in interpreter. The last
+section tests promises of the pilot owner's other scripts: the bitwise form, the launcher's log and the
+pass rule of scripts/determinism_check.py, and the exit status of scripts/smoke_run.py.
 """
 
 from __future__ import annotations
@@ -20,8 +24,10 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import tempfile
+from dataclasses import replace
 from pathlib import Path
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 from typing import Any, Callable
 
 import pytest
@@ -127,6 +133,8 @@ def tree(tmp_path, monkeypatch) -> tuple[Path, Recorder]:
     monkeypatch.setattr(ws, "REPO", root)
     recorder = Recorder()
     monkeypatch.setattr(ws, "call", recorder)
+    # a clean tree at HEAD (the determinism steps test it before a check) unless a test says otherwise
+    monkeypatch.setattr(provenance, "require_clean_worktree", lambda cwd=None: COMMIT)
     return root, recorder
 
 
@@ -139,11 +147,18 @@ def write(root: Path, rel: str, value: Any) -> Path:
 
 def default_report(**changes: Any) -> dict[str, Any]:
     """A report as ``python scripts/determinism_check.py`` writes it when it passed (the fields the step reads)."""
-    report = {"check": ws.DEFAULT_FORM, "plugin": "ppolag", "passed": True, "rehearsal_only": False,
+    report = {"check": ws.default_form(), "plugin": "ppolag", "passed": True, "rehearsal_only": False,
               "allow_pending": False, "worktree_dirty": False, "commit_hash": COMMIT, "run_commits": [COMMIT, COMMIT],
               "result": {"identical": True}}
     report.update(changes)
     return report
+
+
+def registered_report(plugin: str, **changes: Any) -> dict[str, Any]:
+    """A report as ``python scripts/determinism_check.py --registered-form --plugin PLUGIN`` writes it when it passed
+    (the fields pilot.scheduler.determinism_report_plugin reads)."""
+    return default_report(check=S.DETERMINISM_REGISTERED_FORM, plugin=plugin,
+                          spec=json.loads(S.determinism_spec(plugin, R.CHECKPOINT_INTERVAL_STEPS).to_json()), **changes)
 
 
 def head_through(root: Path, last: str | None, **overrides: Any) -> FakeHead:
@@ -280,14 +295,18 @@ def test_registration_reads_the_commit_of_the_committed_tag_script(tree, monkeyp
 
 def test_the_tag_script_lists_the_root_commits_files_and_refuses_a_lightweight_tag(tmp_path) -> None:
     """scripts/tag_registration.sh in a clone of this repository (``git clone --shared``: nothing of it changes),
-    with the user setting log.showRoot=false, under which ``git show`` lists no file of a root commit."""
+    with the user settings log.showRoot=false, under which ``git show`` lists no file of a root commit, and
+    log.showSignature=true, under which ``git show`` prints gpg's lines before the date of a signed commit (the
+    registration commit is signed; gpg's keyring is a temporary directory)."""
     if subprocess.run(["git", "cat-file", "-e", f"{REGISTERED}^{{commit}}"], cwd=REPO, capture_output=True).returncode:
         pytest.skip("the registration commit is not in this clone")
     clone = tmp_path / "clone"
     subprocess.run(["git", "clone", "-q", "--shared", "--no-checkout", str(REPO), str(clone)], check=True)
     (clone / "scripts").mkdir()
     shutil.copy(REPO / ws.TAG_SCRIPT, clone / ws.TAG_SCRIPT)
-    env = {**os.environ, "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "log.showRoot", "GIT_CONFIG_VALUE_0": "false",
+    (tmp_path / "gnupg").mkdir(mode=0o700)
+    env = {**os.environ, "GIT_CONFIG_COUNT": "2", "GIT_CONFIG_KEY_0": "log.showRoot", "GIT_CONFIG_VALUE_0": "false",
+           "GIT_CONFIG_KEY_1": "log.showSignature", "GIT_CONFIG_VALUE_1": "true", "GNUPGHOME": str(tmp_path / "gnupg"),
            "GIT_COMMITTER_NAME": "test", "GIT_COMMITTER_EMAIL": "test@example.org"}
 
     def git(*args: str) -> subprocess.CompletedProcess:
@@ -308,6 +327,57 @@ def test_the_tag_script_lists_the_root_commits_files_and_refuses_a_lightweight_t
     assert lightweight.returncode == 1 and "lightweight" in lightweight.stderr
 
 
+def test_head_reads_the_tag_and_the_committed_files_through_git(tmp_path, monkeypatch) -> None:
+    """``Head``'s own git reads (every other test uses FakeHead) on a temporary repository: the commit the tag
+    points at and whether it is annotated (X-registration), a file at HEAD and at another commit, and the files of
+    a directory at HEAD, as the registration and registration-record steps judge them."""
+    for name, value in {"HOME": str(tmp_path), "XDG_CONFIG_HOME": str(tmp_path), "GIT_CONFIG_GLOBAL": os.devnull,
+                        "GIT_CONFIG_NOSYSTEM": "1", "GIT_AUTHOR_NAME": "test", "GIT_AUTHOR_EMAIL": "test@example.org",
+                        "GIT_COMMITTER_NAME": "test", "GIT_COMMITTER_EMAIL": "test@example.org"}.items():
+        monkeypatch.setenv(name, value)  # no user or system setting of git applies (Head reads with this environment)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+
+    def git(*args: str) -> str:
+        return subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True, text=True).stdout.strip()
+
+    git("init", "-q")
+    for rel, data in REGISTERED_FILES.items():
+        write(repo, rel, data)
+    git("add", "prereg")
+    git("commit", "-q", "-m", "registration")
+    registered = git("rev-parse", "HEAD")
+    write(repo, ws.TAG_SCRIPT, f'#!/usr/bin/env bash\nCOMMIT="{registered}"\n'.encode())
+    git("add", ws.TAG_SCRIPT)
+    git("commit", "-q", "-m", "the tag script")
+    head = ws.Head(repo)
+    assert head.commit == git("rev-parse", "HEAD") != registered and head.problem == ""
+    assert ws.registration_commit(head) == registered
+    assert head.files("prereg") == sorted(REGISTERED_FILES) and head.files("results") == []
+    assert head.file_at(registered, "prereg/Preregistration.docx") == REGISTERED_FILES["prereg/Preregistration.docx"]
+    assert head.file_at(registered, ws.TAG_SCRIPT) is None and head.file("prereg") is None  # not a file there
+    assert head.tag(ws.TAG) is None and not head.tag_annotated(ws.TAG)
+    assert verdict("registration", head).state == "TODO"
+    git("tag", ws.TAG, registered)  # lightweight: the tag names the commit itself
+    assert head.tag(ws.TAG) == registered and not head.tag_annotated(ws.TAG)
+    lightweight = verdict("registration", head)
+    assert lightweight.state == "BLOCKED" and "lightweight" in lightweight.why
+    git("tag", "-d", ws.TAG)
+    git("tag", "-a", ws.TAG, "-m", "Registration commit", registered)  # a tag object, as scripts/tag_registration.sh
+    assert head.tag(ws.TAG) == registered and head.tag_annotated(ws.TAG)
+    assert verdict("registration", head).state == "DONE"
+    git("tag", "-d", ws.TAG)
+    git("tag", "-a", ws.TAG, "-m", "Registration commit", "HEAD")
+    moved = verdict("registration", head)
+    assert moved.state == "BLOCKED" and "never moved" in moved.why
+    unfilled = verdict("registration-record", head)
+    assert unfilled.state == "BLOCKED" and "unchanged at HEAD from the registration commit" in unfilled.why
+    for rel, data in FILLED_FILES.items():
+        write(repo, rel, data)
+    git("commit", "-q", "-am", "Tables 9.0 and 9.1")
+    assert verdict("registration-record", ws.Head(repo)).state == "DONE"
+
+
 def test_the_registration_record_is_a_peoples_step_before_the_pilot_runs(tree, monkeypatch, capsys) -> None:
     """X-registration: Tables 9.0 and 9.1 are filled in the docx and its regenerated PDF, committed, and the tag is
     pushed before any pilot run; the scheduler does not check it, so ``next`` stops there."""
@@ -321,10 +391,16 @@ def test_the_registration_record_is_a_peoples_step_before_the_pilot_runs(tree, m
     assert verdict("registration-record", head_through(root, "registration-record")).state == "DONE"
     use(monkeypatch, head)
     assert ws.main(["registration-record"]) == ws.EXIT_BLOCKED and recorder.calls == []
-    assert "git push origin registration" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "git push origin registration" in out and out.count("a people's step") == 1  # said once
     assert ws.main(["next", "--max-concurrent", "3", "--data-root", str(root / "data")]) == ws.EXIT_BLOCKED
     out = capsys.readouterr().out
     assert recorder.calls == [] and "next: registration-record (HANDOVER task 3" in out  # no pilot run is queued
+    # the pilot-runs step called directly (HANDOVER Phase 5) refuses as well: nothing is queued or run
+    assert ws.main(["pilot-runs", "--max-concurrent", "3", "--data-root", str(root / "data")]) == ws.EXIT_BLOCKED
+    out = capsys.readouterr().out
+    assert recorder.calls == [] and "refused: registration-record (HANDOVER task 3) is not done at HEAD" in out
+    assert "X-registration: the registration is complete before any pilot run" in out
 
 
 def test_env_runs_setup_once_and_refuses_when_the_lock_exists(tree, monkeypatch, capsys) -> None:
@@ -341,6 +417,48 @@ def test_env_runs_setup_once_and_refuses_when_the_lock_exists(tree, monkeypatch,
     out = capsys.readouterr().out
     assert "--locked` is for the others" in out and f"git add {ws.LOCK} {ws.WORKSTATION}" in out
     assert verdict("env", head_through(root, "env")).state == "DONE"
+
+
+def test_the_setup_script_refuses_a_venv_directory_that_is_not_an_environment(tmp_path) -> None:
+    """``python -m venv --clear DIR`` deletes everything in DIR, so scripts/setup_env.sh refuses a VENV that exists,
+    is not empty and is not a virtual environment (no pyvenv.cfg) before it creates anything; with no VENV (the
+    runbook's env step sets none) that is the repository's .venv, and the first remedy, moving it away, keeps the .venv
+    the workstation runbook expects. A copy of the script runs in a temporary tree with a stand-in interpreter that
+    answers the version check and records every other call instead of running it (nothing is created, installed or
+    deleted)."""
+    tree_root = tmp_path / "repo"
+    (tree_root / "scripts").mkdir(parents=True)
+    shutil.copy(REPO / ws.SETUP_SCRIPT, tree_root / ws.SETUP_SCRIPT)
+    calls = tmp_path / "calls.txt"
+    stand_in = tmp_path / "python3.10"
+    stand_in.write_text('#!/bin/sh\nif [ "$1" = "-c" ]; then echo 3.10; exit 0; fi\n'
+                        f'echo "$@" >> {shlex.quote(str(calls))}\nexit 97\n', encoding="utf-8")
+    stand_in.chmod(0o755)
+
+    def setup(venv: Path | None) -> subprocess.CompletedProcess:
+        """The copied script with VENV=venv, or with no VENV (None: the default, the tree's .venv)."""
+        env = {**{k: v for k, v in os.environ.items() if k != "VENV"}, "PYTHON": str(stand_in)}
+        return subprocess.run(["bash", str(tree_root / ws.SETUP_SCRIPT)], capture_output=True, text=True, timeout=60,
+                              check=False, env=env if venv is None else {**env, "VENV": str(venv)})
+
+    data = tmp_path / "data"
+    write(data, "results.csv", b"seed,cost\n0,1.5\n")  # an existing directory that is not an environment
+    refused = setup(data)
+    assert refused.returncode == 1 and "is not a virtual environment" in refused.stderr, refused.stderr
+    assert not calls.exists() and (data / "results.csv").read_bytes() == b"seed,cost\n0,1.5\n"  # nothing ran
+    write(tree_root, ".venv/notes.txt", b"notes\n")  # the default VENV, a directory that is not an environment
+    refused = setup(None)
+    assert refused.returncode == 1, refused.stderr
+    assert f"{tree_root / '.venv'} exists and is not a virtual environment" in refused.stderr, refused.stderr
+    assert "move it away (the workstation runbook expects .venv), or set VENV to a new directory" in refused.stderr
+    assert not calls.exists() and (tree_root / ".venv/notes.txt").read_bytes() == b"notes\n"  # nothing ran
+    venv, empty = tmp_path / "venv", tmp_path / "empty"
+    write(venv, "pyvenv.cfg", b"home = /usr/bin\n")  # an environment: recreated (a fresh environment, step 6)
+    empty.mkdir()
+    for allowed in (tmp_path / "new", empty, venv):
+        assert setup(allowed).returncode == 97  # the stand-in's answer to `-m venv --clear DIR`: the script got there
+    assert calls.read_text(encoding="utf-8").splitlines() == [f"-m venv --clear {p}"
+                                                              for p in (tmp_path / "new", empty, venv)]
 
 
 # ---------------------------------------------------------------------------
@@ -539,6 +657,38 @@ def test_the_fixed_batch_check_needs_a_clean_tree_and_the_committed_lock(batch_t
     assert not (root / ws.FIXED_BATCH_CHECK).exists()
 
 
+@pytest.mark.parametrize("manifest_bytes", [None, b"{truncated", json.dumps({"tasks": {}}).encode()])
+def test_the_fixed_batch_check_needs_the_batches_manifest(batch_tree, capsys, manifest_bytes) -> None:
+    """Without a metrics/fixed_batch/MANIFEST.json that lists the batches (Role 3's, task 4a) there is nothing to
+    check against: refused, nothing run or written."""
+    root, recorder = batch_tree
+    if manifest_bytes is None:
+        (root / ws.FIXED_BATCH_MANIFEST).unlink()
+    else:
+        write(root, ws.FIXED_BATCH_MANIFEST, manifest_bytes)
+    assert ws.main(["fixed-batch"]) == ws.EXIT_BLOCKED and recorder.calls == []
+    assert f"refused: {ws.FIXED_BATCH_MANIFEST} is missing or lists no batch" in capsys.readouterr().out
+    assert not (root / ws.FIXED_BATCH_CHECK).exists()
+
+
+@pytest.mark.parametrize("change", ["HEAD", "manifest"])
+def test_a_fixed_batch_check_during_which_head_or_the_manifest_changed_writes_nothing(batch_tree, monkeypatch, capsys,
+                                                                                      change) -> None:
+    """The record names HEAD and the batch hashes of MANIFEST.json as they were when the check started, and it is
+    written once: a commit, or a changed MANIFEST.json, while the check ran writes no record (run the step again)."""
+    root, recorder = batch_tree
+    if change == "HEAD":
+        recorder.effects["--all --check"] = lambda: monkeypatch.setattr(provenance, "commit_hash",
+                                                                        lambda cwd=None: "d" * 40)
+    else:
+        recorder.effects["--all --check"] = lambda: write(root, ws.FIXED_BATCH_MANIFEST, {"tasks": {
+            task: {"sha256": sha} for task, sha in reversed(HASHES.items())}})  # the same batches, other bytes
+    assert ws.main(["fixed-batch"]) == ws.EXIT_BLOCKED and len(recorder.calls) == 1
+    out = capsys.readouterr().out
+    assert f"refused: HEAD or {ws.FIXED_BATCH_MANIFEST} changed while the check ran; nothing was written" in out
+    assert not (root / ws.FIXED_BATCH_CHECK).exists() and "git add" not in out
+
+
 # ---------------------------------------------------------------------------
 # determinism-default (task 9), determinism (task 12a)
 # ---------------------------------------------------------------------------
@@ -578,11 +728,12 @@ def test_a_failed_determinism_check_is_raised_with_the_group_and_never_retried_o
     recorder.codes["determinism_check.py"] = 1
     recorder.effects["determinism_check.py"] = lambda: (write(root, stamp + ".md", b"# report\n"),
                                                         write(root, stamp + ".json", failed))
-    assert ws.main(["next"]) == 1 and "Stop and raise it with the group" in capsys.readouterr().out
+    data = ["--data-root", str(root / "data")]  # `next` judges every step: never the registered /data
+    assert ws.main(["next", *data]) == 1 and "Stop and raise it with the group" in capsys.readouterr().out
     recorder.calls.clear()
     held = verdict("determinism-default", head_through(root, "fixed-batch"))
     assert held.state == "BLOCKED" and not held.skippable and stamp + ".json" in held.why
-    assert ws.main(["next"]) == ws.EXIT_BLOCKED and ws.main(["determinism-default"]) == ws.EXIT_BLOCKED
+    assert ws.main(["next", *data]) == ws.EXIT_BLOCKED and ws.main(["determinism-default"]) == ws.EXIT_BLOCKED
     assert recorder.calls == [] and "raise it with the group" in capsys.readouterr().out  # not run again
     later = head_through(root, "fixed-batch")
     later.commit = "d" * 40  # a later commit: the group's fix, or the commit that records the failed report
@@ -619,6 +770,47 @@ def test_determinism_checks_run_in_order_and_refuse_a_plugin_that_waits_naming_i
     assert ws.main(["determinism"]) == 1 and [c[-1] for c in recorder.calls] == ["unconstrained_ppo"]
 
 
+def test_a_determinism_check_that_stops_before_a_result_is_not_raised_with_the_group(tree, monkeypatch,
+                                                                                      capsys) -> None:
+    """A refusal before anything is trained (an uncommitted tree, a missing harness, ...) writes no report: the
+    operator fixes it; only a check whose report did not pass is raised with the group (Table 3.1). The steps test
+    the tree themselves before each check, as the fixed-batch step does."""
+    root, recorder = tree
+    monkeypatch.setattr(ws, "determinism_waiting", lambda p: ())
+    clean = iter([True])  # the tree is clean once, then a tracked file changes
+
+    def require_clean(cwd=None) -> str:
+        if next(clean, False):
+            return COMMIT
+        raise provenance.DirtyWorktreeError("tracked files have uncommitted changes; commit them first: pilot/launch.py")
+
+    monkeypatch.setattr(provenance, "require_clean_worktree", require_clean)
+    stamp = "ledger/determinism/determinism-study_a-20261002T120000Z"
+    recorder.effects["--plugin study_a"] = lambda: (write(root, stamp + ".md", b"# report\n"),
+                                                    write(root, stamp + ".json", {"passed": True}))
+    use(monkeypatch, head_through(root, "determinism-default"))
+    assert ws.main(["determinism"]) == ws.EXIT_BLOCKED and [c[-1] for c in recorder.calls] == ["study_a"]
+    out = capsys.readouterr().out
+    assert "refused: tracked files have uncommitted changes; commit them first: pilot/launch.py" in out
+    assert "raise it with the group" not in out  # and the report that passed before it is still to be committed
+    assert "The reports that passed before it:" in out and f"git add {stamp}.json" in out
+    recorder.calls.clear()
+    use(monkeypatch, head_through(root, "fixed-batch"))
+    assert ws.main(["determinism-default"]) == ws.EXIT_BLOCKED and recorder.calls == []
+    assert "raise it with the group" not in capsys.readouterr().out
+    # a clean tree, and the script stops for a reason of its own (exit 1, no report): its message says why
+    monkeypatch.setattr(provenance, "require_clean_worktree", lambda cwd=None: COMMIT)
+    recorder.effects.clear()
+    recorder.codes["determinism_check.py"] = 1
+    assert ws.main(["determinism-default"]) == 1 and len(recorder.calls) == 1
+    out = capsys.readouterr().out
+    assert "the determinism check stopped before a result (exit 1; no report was written)" in out
+    assert "raise it with the group" not in out
+    use(monkeypatch, head_through(root, "determinism-default", determinism=("study_a",)))
+    assert ws.main(["determinism"]) == 1 and "unconstrained_ppo: the determinism check stopped before a result" in (
+        capsys.readouterr().out)
+
+
 def test_the_determinism_refusal_is_the_scripts_own_and_lifts_with_the_amendments(monkeypatch) -> None:
     assert sorted(ws.DETERMINISM_ORDER) == sorted(S.DETERMINISM_PLUGINS)
     assert ws.DETERMINISM_ORDER[0] == ws.PILOT_STUDY_A_PLUGIN == next(
@@ -638,6 +830,68 @@ def test_a_blocked_determinism_step_holds_next_only_while_study_a_waits(tree, mo
     assert blocked.state == "BLOCKED" and not blocked.skippable and "study_a (waiting on Q-jc-window)" in blocked.why
     only_others = verdict("determinism", head_through(root, "determinism-default", determinism=("study_a",)))
     assert only_others.state == "BLOCKED" and only_others.skippable  # the scheduler holds those plug-ins' runs
+
+
+def test_a_committed_report_releases_nothing_while_its_checks_own_rule_is_reopened(tree, monkeypatch, capsys) -> None:
+    """The scheduler's determinism_missing gate holds the study_a_pid runs while Q-determinism-late-onset (the rule of
+    that check's changed onset) is open, whatever report HEAD holds (pilot.scheduler.determinism_open_keys); the
+    runbook judges the step as the gate does: it names the key instead of saying DONE."""
+    root, recorder = tree
+    monkeypatch.setattr(R, "ANSWERED_QUESTIONS", frozenset(R.PENDING) - {S.DETERMINISM_LATE_ONSET_KEY})  # reopened
+    head = use(monkeypatch, head_through(root, "determinism"))  # every plug-in's report committed, study_a_pid's too
+    held = verdict("determinism", head)
+    assert held.state == "BLOCKED" and held.skippable  # the scheduler holds only the PID-check runs
+    assert held.why.startswith(f"missing: study_a_pid (waiting on {S.DETERMINISM_LATE_ONSET_KEY})")
+    assert ws.main(["determinism"]) == ws.EXIT_BLOCKED and recorder.calls == []
+    assert (f"study_a_pid: refused before anything is trained: the check waits on {S.DETERMINISM_LATE_ONSET_KEY}"
+            in capsys.readouterr().out)
+    monkeypatch.setattr(R, "ANSWERED_QUESTIONS", frozenset(R.PENDING))
+    assert verdict("determinism", head).state == "DONE"
+
+
+def test_a_passing_registered_report_written_but_not_committed_is_listed_to_commit_not_checked_again(tree, monkeypatch,
+                                                                                                    capsys) -> None:
+    """A passing registered-form report in the working tree (the gate's own test, ``uncommitted_plugin_reports``) is
+    not checked again: its .md and .json join the commit lines of the checks run after it."""
+    root, recorder = tree
+    monkeypatch.setattr(ws, "determinism_waiting", lambda p: ())
+    use(monkeypatch, head_through(root, "determinism-default", determinism=("study_a",)))
+    stamp = "ledger/determinism/determinism-unconstrained_ppo-20261002T120000Z"
+    write(root, stamp + ".md", b"# report\n")
+    write(root, stamp + ".json", registered_report("unconstrained_ppo"))
+    assert S.determinism_report_plugin(registered_report("unconstrained_ppo")) == "unconstrained_ppo"
+    assert f"unconstrained_ppo (written, not committed: {stamp}.json)" in verdict("determinism", ws.read_head()).why
+    assert ws.main(["determinism"]) == 0
+    assert [c[-1] for c in recorder.calls] == ["study_b", "study_a_pid"]  # unconstrained_ppo is not trained again
+    out = capsys.readouterr().out
+    assert f"unconstrained_ppo: a passing report is written already, not committed: {stamp}.json" in out
+    assert f"git add {stamp}.md {stamp}.json" in out.splitlines()
+    assert "Determinism checks, registered form: unconstrained_ppo, study_b, study_a_pid" in out
+
+
+def test_a_check_during_which_head_or_the_tree_changed_is_run_again_not_raised_with_the_group(tree, monkeypatch,
+                                                                                              capsys) -> None:
+    """A report that records ``same_commit`` false (HEAD moved, or a tracked file changed, while the check ran) is no
+    failed check of Table 3.1 (``failed_check``): the step says so, and is run again, as its verdict says, in both
+    forms."""
+    root, recorder = tree
+    monkeypatch.setattr(ws, "determinism_waiting", lambda p: ())
+    moved = {"passed": False, "same_commit": False, "run_commits": [COMMIT, "d" * 40]}  # as the script writes it
+    recorder.codes["determinism_check.py"] = 1
+    for step, done, stamp, report in (
+            ("determinism-default", ("fixed-batch", ()), "ledger/determinism/determinism-20261002T120000Z",
+             default_report(**moved)),
+            ("determinism", ("determinism-default", ("study_a", "unconstrained_ppo", "study_b")),
+             "ledger/determinism/determinism-study_a_pid-20261002T120000Z", registered_report("study_a_pid", **moved))):
+        recorder.effects["determinism_check.py"] = lambda stamp=stamp, report=report: (
+            write(root, stamp + ".md", b"# report\n"), write(root, stamp + ".json", report))
+        use(monkeypatch, head_through(root, done[0], determinism=done[1]))
+        assert ws.main([step]) == 1
+        out = capsys.readouterr().out
+        assert "raise it with the group" not in out, step
+        assert f"its report ({stamp}.json, {stamp}.md) records that HEAD or a tracked file changed while it ran" in out
+        assert "then run this step again" in out
+        assert verdict(step, ws.read_head()).state == "TODO", step  # as the step said: not held on this commit
 
 
 # ---------------------------------------------------------------------------
@@ -739,11 +993,12 @@ def test_next_reports_the_search_and_goes_on_to_the_study_a_pilot_runs(tree, mon
 
 def test_next_runs_the_first_step_not_done_and_stops_at_a_peoples_step(tree, monkeypatch, capsys) -> None:
     root, recorder = tree
+    data = ["--data-root", str(root / "data")]  # `next` judges every step: never the registered /data
     use(monkeypatch, head_through(root, None))
-    assert ws.main(["next"]) == 0 and recorder.lines == ["bash scripts/tag_registration.sh"]
+    assert ws.main(["next", *data]) == 0 and recorder.lines == ["bash scripts/tag_registration.sh"]
     recorder.calls.clear()
     use(monkeypatch, head_through(root, "env"))
-    assert ws.main(["next"]) == ws.EXIT_USAGE and recorder.calls == []  # the allocation waits for the group
+    assert ws.main(["next", *data]) == ws.EXIT_USAGE and recorder.calls == []  # the allocation waits for the group
     assert "Part 6 G2" in capsys.readouterr().out  # before any check that runs on the workstation (X-allocation)
     monkeypatch.setattr(ws, "determinism_waiting", lambda p: () if p == "study_a" else ("Q-pilot-unconstrained-seed",))
     use(monkeypatch, head_through(root, "determinism-default", determinism=("study_a",), files=FILLED_FILES))
@@ -752,13 +1007,31 @@ def test_next_runs_the_first_step_not_done_and_stops_at_a_peoples_step(tree, mon
     assert "determinism (task 12a): BLOCKED, going on" in out and "pilot-runs needs --max-concurrent" in out
     monkeypatch.setattr(ws, "determinism_waiting", lambda p: ("Q-jc-window",))
     use(monkeypatch, head_through(root, "determinism-default"))
-    assert ws.main(["next"]) == ws.EXIT_BLOCKED and recorder.calls == []  # study_a's report holds the pilot
+    assert ws.main(["next", *data]) == ws.EXIT_BLOCKED and recorder.calls == []  # study_a's report holds the pilot
     assert "nothing was run" in capsys.readouterr().out
     data_root = root / "data"
     pilot_state(data_root)
     use(monkeypatch, head_through(root, "go"))
     assert ws.main(["next", "--data-root", str(data_root)]) == 0 and recorder.calls == []
-    assert "task 27" in capsys.readouterr().out
+    assert "Every step of the runbook is done. The go meeting (HANDOVER task 27)" in capsys.readouterr().out
+
+
+def test_next_and_status_never_say_every_step_is_done_while_one_is_blocked(tree, monkeypatch, capsys) -> None:
+    """With no next step (``choose``), a step can still be BLOCKED while the scheduler holds the runs that wait for
+    it (here the study_a_pid check, refused by a reopened key): it is named, and ``next`` exits 3."""
+    root, recorder = tree
+    data_root = root / "data"
+    pilot_state(data_root)
+    monkeypatch.setattr(ws, "determinism_waiting",
+                        lambda p: (S.DETERMINISM_LATE_ONSET_KEY,) if p == "study_a_pid" else ())
+    use(monkeypatch, head_through(root, "go", determinism=("study_a", "unconstrained_ppo", "study_b")))
+    assert ws.main(["next", "--data-root", str(data_root)]) == ws.EXIT_BLOCKED and recorder.calls == []
+    out = capsys.readouterr().out
+    assert "determinism (task 12a): BLOCKED, going on" in out and "Every step of the runbook is done" not in out
+    assert "Every other step of the runbook is done; determinism (task 12a) is BLOCKED" in out and "task 27" in out
+    assert ws.main(["status", "--data-root", str(data_root)]) == 0
+    out = capsys.readouterr().out
+    assert "next: nothing the runbook runs: every other step is done; determinism (task 12a) is BLOCKED" in out
 
 
 # ---------------------------------------------------------------------------
@@ -768,18 +1041,21 @@ def test_next_runs_the_first_step_not_done_and_stops_at_a_peoples_step(tree, mon
 
 def test_the_pilot_runs_need_the_operators_concurrency(tree, monkeypatch, capsys) -> None:
     root, recorder = tree
-    use(monkeypatch, head_through(root, "search"))
+    use(monkeypatch, head_through(root, "registration-record"))
     assert ws.main(["pilot-runs", "--data-root", str(root / "data")]) == ws.EXIT_USAGE and recorder.calls == []
     out = capsys.readouterr().out
     assert f"--max-concurrent {ws.suggested_concurrency()}" in out and "physical cores" in out
-    assert ws.suggested_concurrency() == max(1, ws.physical_cores() - 1) >= 1
+    assert ws.suggested_concurrency() >= 1
+    for cores, suggested in ((1, 1), (2, 1), (8, 7)):  # HANDOVER task 20: usually the physical cores minus 1
+        monkeypatch.setattr(ws, "physical_cores", lambda cores=cores: cores)
+        assert ws.suggested_concurrency() == suggested, cores
 
 
 def test_queued_pilot_runs_are_not_queued_again_and_the_data_root_is_passed_through(tree, monkeypatch) -> None:
     root, recorder = tree
     data_root = root / "data"
     pilot_state(data_root, default="pending")
-    use(monkeypatch, head_through(root, "search"))
+    use(monkeypatch, head_through(root, "registration-record"))
     assert ws.main(["pilot-runs", "--max-concurrent", "7", "--data-root", str(data_root)]) == ws.EXIT_BLOCKED
     assert recorder.lines == [f"python -m pilot schedule run --max-concurrent 7 --data-root {data_root}",
                               f"python -m pilot schedule status --data-root {data_root}"]
@@ -817,7 +1093,8 @@ def test_the_pilot_runs_are_done_when_every_pilot_run_finished_without_a_pending
     decisions = S.Scheduler(S.SchedulerConfig(data_root=root / "unwritten")).status_report()["decisions"]
     assert [run_id for run_id, _ in decisions] == [ids[0]]  # the scheduler's own list
     pilot_state(root / "held", statuses={ids[1]: "interrupted"})
-    assert verdict("pilot-runs", head, "--data-root", str(root / "held")).state == "BLOCKED"
+    held = verdict("pilot-runs", head, "--data-root", str(root / "held"))
+    assert held.state == "BLOCKED" and held.why.startswith(f"1 pilot run waits for a decision (e.g. {ids[1]})")
     assert verdict("pilot-runs", head, "--data-root", str(root / "none")).state == "TODO"
 
 
@@ -835,6 +1112,48 @@ def test_pending_pilot_runs_held_by_peoples_steps_are_blocked_with_the_gate(tree
     pilot_state(root / "b", default="pending", statuses=study_a_ledgered)
     held = verdict("pilot-runs", head_through(root, "determinism"), "--data-root", str(root / "b"))
     assert held.state == "BLOCKED" and "search_record_missing (2)" in held.why
+    only_moderate = {s.run_id: "ledgered" for s in manifest.design("pilot") if s.plugin != "study_b"}
+    pilot_state(root / "one", default="pending", statuses=only_moderate)
+    one = verdict("pilot-runs", head_through(root, "determinism"), "--data-root", str(root / "one"))
+    assert one.state == "BLOCKED" and one.why.startswith("1 pilot run is held: search_record_missing (1)")
+
+
+def test_a_run_gate_derived_since_the_run_was_queued_holds_it_as_the_scheduler_reads_it(tree, monkeypatch) -> None:
+    """The scheduler holds a pending run on ``manifest.open_run_gates`` (the stored keys and the run gates the current
+    code derives), never on the stored keys alone; so does the runbook."""
+    root, _ = tree
+    unconstrained = next(s.run_id for s in manifest.design("pilot") if s.plugin == "unconstrained_ppo")
+    pilot_state(root / "data", default="pending", statuses={unconstrained: "ledgered"})
+    con = sqlite3.connect(root / "data" / "scheduler" / "state.sqlite")
+    for spec in manifest.design("pilot"):  # queued before the gate existed: no stored key
+        con.execute("UPDATE runs SET spec = ? WHERE run_id = ?", (replace(spec, pending=()).to_json(), spec.run_id))
+    con.commit()
+    con.close()
+    monkeypatch.setattr(R, "ANSWERED_QUESTIONS", frozenset(R.PENDING) - {"Q-jc-window"})  # the gate reopened
+    held = verdict("pilot-runs", head_through(root, "search"), "--data-root", str(root / "data"))
+    assert held.state == "BLOCKED" and "waiting on Q-jc-window (7)" in held.why
+    monkeypatch.setattr(R, "ANSWERED_QUESTIONS", frozenset(R.PENDING))
+    assert verdict("pilot-runs", head_through(root, "search"), "--data-root", str(root / "data")).state == "TODO"
+
+
+def test_a_relative_data_root_names_one_directory_for_the_runbook_and_its_commands(tree, monkeypatch,
+                                                                                   tmp_path) -> None:
+    """The commands run from the repository root and the runbook from wherever it was started, so a relative
+    --data-root (or --smoke-root) is made absolute first, as pilot.scheduler.SchedulerConfig makes it."""
+    root, recorder = tree
+    cwd = tmp_path / "elsewhere"
+    cwd.mkdir()
+    monkeypatch.chdir(cwd)
+    pilot_state(cwd / "rel", default="pending")
+    use(monkeypatch, head_through(root, "registration-record"))
+    assert ws.main(["pilot-runs", "--max-concurrent", "7", "--data-root", "rel"]) == ws.EXIT_BLOCKED
+    assert recorder.lines == [f"python -m pilot schedule run --max-concurrent 7 --data-root {cwd / 'rel'}",
+                              f"python -m pilot schedule status --data-root {cwd / 'rel'}"]  # read there: queued
+    recorder.calls.clear()
+    use(monkeypatch, head_through(root, "env"))
+    assert ws.main(["allocation", "--hours", "12000", "--basis", BASIS, "--date", "2026-10-05",
+                    "--smoke-root", "smoke"]) == 0
+    assert recorder.calls[0][-2:] == ["--smoke-root", str(cwd / "smoke")]
 
 
 # ---------------------------------------------------------------------------
@@ -904,6 +1223,40 @@ def test_the_go_step_writes_the_report_and_the_analysis_test_run_once(tree, monk
     assert verdict("go", head_through(root, "go")).state == "DONE"
 
 
+def test_the_go_step_judges_and_names_the_pilots_latest_test_run(tree, monkeypatch, capsys) -> None:
+    """The latest of the pilot's test runs decides and is the one named; a re-pilot's (``python -m analysis --mode
+    pilot --revision 1`` writes to the same pilot-<UTC>/ name) is not the pilot's; and an output that records no
+    go-report check is reported as unreadable, with no exit status of the analysis and no advice to run it again."""
+    root, recorder = tree
+    report = {"results/pilot/go_report-20261020T000000Z.json": {"generated": {"revision": 0}}}
+    first, second = (f"results/analysis/pilot-2026102{d}T000000Z/analysis.json" for d in "01")
+    repilot = "results/analysis/pilot-20261120T000000Z/analysis.json"
+    failed = {"pilot": {"mismatches": ["go condition G1: x is 1 in the analysis and 2 in the go report"], "compared": 4}}
+    of_repilot = {"provenance": {"mode": "pilot", "revision": 1}}
+    fixed = verdict("go", head_through(root, "pilot-enrich", files={**report, first: failed, second: PASSED_ANALYSIS}))
+    assert fixed.state == "DONE" and "pilot-20261021T000000Z/ (the latest, which passed)" in fixed.why
+    assert "pilot-20261020T000000Z/" not in fixed.why  # the failed test run before it is not the one named
+    files = {**report, first: PASSED_ANALYSIS, repilot: {**failed, **of_repilot}}
+    assert verdict("go", head_through(root, "pilot-enrich", files=files)).state == "DONE"  # not held by a re-pilot's
+    files = {**report, first: failed, repilot: {**PASSED_ANALYSIS, **of_repilot}}
+    assert verdict("go", head_through(root, "pilot-enrich", files=files)).state == "BLOCKED"  # nor released by one
+    for broken in (b"{truncated", {"pilot": {"mismatches": []}}):
+        unreadable = verdict("go", head_through(root, "pilot-enrich", files={**report, first: broken}))
+        assert unreadable.state == "BLOCKED" and "cannot be read as an output of python -m analysis" in unreadable.why
+        assert "exit 3" not in unreadable.why and "raise it with Role 4" in unreadable.why
+    # the working tree: an unreadable output stops the step with the runbook's own 3, and is not run again
+    use(monkeypatch, head_through(root, "pilot-enrich"))
+    write(root, "results/pilot/go_report-20261020T000000Z.json", {"generated": {"revision": 0}})
+    write(root, first, b"{truncated")
+    assert ws.main(["go"]) == ws.EXIT_BLOCKED and recorder.calls == []
+    out = capsys.readouterr().out
+    assert "cannot be read" in out and "exit 3" not in out and "git add" not in out
+    # only a re-pilot's test run in the working tree: the pilot's is still to be run
+    (root / first).unlink()
+    write(root, repilot, {**PASSED_ANALYSIS, **of_repilot})
+    assert ws.main(["go"]) == 0 and recorder.lines == [f"python -m analysis --mode pilot --ledger {ws.PILOT_LEDGER}"]
+
+
 def test_the_go_reports_revision_is_read_as_python_m_pilot_freeze_reads_it(tmp_path) -> None:
     from pilot import enrichment
 
@@ -922,12 +1275,14 @@ def test_the_go_reports_revision_is_read_as_python_m_pilot_freeze_reads_it(tmp_p
 
 
 def _every_call(root: Path, recorder: Recorder, monkeypatch) -> list[list[str]]:
-    """Run every step once on its happy path; every command the runbook calls."""
+    """Run every step once, at a HEAD where every step before it is done, as far as it goes (the fixed-batch check
+    passes; the people's steps refuse; pilot-runs ends with the runs unfinished); every command the runbook calls."""
     data_root = str(root / "data")
     monkeypatch.setattr(ws, "determinism_waiting", lambda p: ())
     monkeypatch.setattr(ws, "package_versions", lambda: dict(VERSIONS))
     monkeypatch.setattr(provenance, "require_clean_worktree", lambda cwd=None: COMMIT)
     monkeypatch.setattr(provenance, "commit_hash", lambda cwd=None: COMMIT)
+    simulate_check(recorder)
     write(root, ws.FIXED_BATCH_MANIFEST, MANIFEST)
     write(root, ws.PILOT_LEDGER, b"PAR1")
     argv = {"allocation": ["--hours", "12000", "--basis", BASIS, "--date", "2026-10-05", "--confirm",
@@ -992,7 +1347,7 @@ def test_every_command_the_runbook_calls_parses_with_the_tools_own_command_line(
         else:
             raise AssertionError(f"unexpected command {cmd}")
     assert seen == {"pilot", "analysis", "metrics.collect_fixed_batch", "studyb.search", ws.DETERMINISM_SCRIPT}
-    assert ws.DEFAULT_FORM in (REPO / ws.DETERMINISM_SCRIPT).read_text(encoding="utf-8")  # the report's "check"
+    assert ws.default_form() == det.DEFAULT_FORM  # the report's "check", read from the script itself
 
 
 def test_the_runbook_never_commits_tags_or_pushes(tree, monkeypatch) -> None:
@@ -1018,6 +1373,10 @@ def test_call_prints_the_command_and_runs_it_from_the_repository_root(tmp_path, 
     assert ws.call([sys.executable, "-m", "pilot", "go"]) == 4
     assert seen == {"cmd": [sys.executable, "-m", "pilot", "go"], "cwd": tmp_path}
     assert capsys.readouterr().out == "+ " + shlex.join([sys.executable, "-m", "pilot", "go"]) + "\n"
+    # a command killed by a signal (SIGKILL: the OOM killer during `schedule run`): 128 + 9, as a shell reports it,
+    # not the negative returncode, which sys.exit would turn into 247
+    monkeypatch.setattr(ws.subprocess, "run", lambda cmd, cwd=None: type("Killed", (), {"returncode": -9})())
+    assert ws.call([sys.executable, "-m", "pilot", "schedule", "run"]) == 137
 
 
 def test_every_cited_quotation_is_in_the_pre_registration() -> None:
@@ -1026,3 +1385,122 @@ def test_every_cited_quotation_is_in_the_pre_registration() -> None:
     found = quotes.cited_quotes(source)
     assert len(found) >= 5 and any("before the pilot's throughput is read" in q for q in found)
     assert not {q: m for q in found if (m := quotes.missing_pieces(q))}
+
+
+# ---------------------------------------------------------------------------
+# The pilot owner's other scripts: what scripts/determinism_check.py and scripts/smoke_run.py promise
+# ---------------------------------------------------------------------------
+
+
+def test_the_bitwise_form_compares_bits_not_values(tmp_path) -> None:
+    """The default form of scripts/determinism_check.py compares bit for bit: identical NaNs are identical and -0.0 is
+    not 0.0, in a tensor as in a plain float of a checkpoint (e.g. a PID multiplier's numeric state)."""
+    torch = pytest.importorskip("torch")
+    det = _load(REPO / "scripts" / "determinism_check.py", "determinism_check_bits")
+
+    def run(name: str, tensor: list[float], number: float) -> Path:
+        omni = tmp_path / name
+        (omni / "torch_save").mkdir(parents=True)
+        (omni / "progress.csv").write_text("Metrics/EpCost,Metrics/EpRet\n1.0,2.0\n", encoding="utf-8")
+        torch.save({"pi": {"w": torch.tensor(tensor)}, "lagrange": {"numeric_attributes": {"x": number}}},
+                   omni / "torch_save" / "epoch-0.pt")
+        return omni
+
+    nan = float("nan")
+    same = det.compare(run("a", [nan, 1.0], nan), run("b", [nan, 1.0], nan))
+    assert same["identical"] and same["tensors_compared"] == 1
+    for name, (tensor, number) in {"tensor": ([-0.0, 1.0], 0.0), "float": ([0.0, 1.0], -0.0)}.items():
+        differs = det.compare(run(name + "-a", [0.0, 1.0], 0.0), run(name + "-b", tensor, number))
+        assert not differs["identical"] and len(differs["differences"]) == 1, name
+
+
+def test_a_launcher_that_leaves_no_result_is_reported_with_the_end_of_its_log(tmp_path, monkeypatch) -> None:
+    """scripts/determinism_check.py trains in a temporary directory that is removed as it stops (kept only with
+    --keep), so a launcher that exits without a train_result.json is reported with the end of its log, not only the
+    log's path. Nothing is trained: the launcher is a stand-in that writes a traceback and exits 1."""
+    det = _load(REPO / "scripts" / "determinism_check.py", "determinism_check_log")
+
+    def launcher(cmd, cwd=None, env=None, stdout=None, stderr=None) -> subprocess.CompletedProcess:
+        stdout.write(b"Traceback (most recent call last):\nModuleNotFoundError: No module named 'mujoco'\n")
+        return subprocess.CompletedProcess(cmd, 1)
+
+    monkeypatch.setattr(det, "subprocess", SimpleNamespace(run=launcher, STDOUT=subprocess.STDOUT))
+    monkeypatch.setattr(det, "OUT_DIR", tmp_path / "reports")
+    monkeypatch.setattr(provenance, "commit_hash", lambda cwd=None: COMMIT)
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))  # the check's temporary directory
+    with pytest.raises(SystemExit) as stopped:
+        det.main(["--allow-dirty"])
+    message = str(stopped.value.code)
+    assert message.startswith("the launcher exited 1 without a train_result.json")
+    assert message.endswith("Traceback (most recent call last):\nModuleNotFoundError: No module named 'mujoco'")
+    assert not list(tmp_path.glob("determinism-*")) and not (tmp_path / "reports").exists()  # removed; no report
+
+
+def test_a_check_that_ends_on_a_changed_tree_does_not_pass(tmp_path, monkeypatch, capsys) -> None:
+    """The scheduler's gate (pilot.scheduler.determinism_report_plugin) and the runbook accept only a report whose tree
+    was still clean at the end (``worktree_dirty`` false), so scripts/determinism_check.py passes only such a check: a
+    tracked file changed while the check ran fails it as a moved HEAD does (``same_commit`` false, exit 1), which the
+    runbook runs again instead of raising it with the group. Nothing is trained (stand-ins)."""
+    det = _load(REPO / "scripts" / "determinism_check.py", "determinism_check_end")
+    dirty: list[str] = []
+    edit: dict[str, str] = {}
+
+    def train_once(spec, run_dir, allow_dirty, allow_pending=False) -> Path:
+        (run_dir / "omnisafe").mkdir(parents=True)
+        (run_dir / "train_result.json").write_text(json.dumps({
+            "commit_hash": COMMIT, "worktree_dirty": False, "status": "completed", "config_hash": "c" * 64,
+            "omnisafe_dir": "omnisafe"}), encoding="utf-8")
+        dirty.extend([edit[run_dir.name]] if run_dir.name in edit else [])  # a tracked file edited while it trains
+        return run_dir / "omnisafe"
+
+    monkeypatch.setattr(det, "train_once", train_once)
+    monkeypatch.setattr(det, "compare", lambda a, b: {"identical": True})
+    monkeypatch.setattr(provenance, "require_clean_worktree", lambda cwd=None: COMMIT)
+    monkeypatch.setattr(provenance, "commit_hash", lambda cwd=None: COMMIT)
+    monkeypatch.setattr(provenance, "dirty_paths", lambda cwd=None: list(dirty))
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    for name, edited in (("clean", {}), ("changed", {"runB": "pilot/launch.py"})):
+        dirty.clear()
+        edit.clear()
+        edit.update(edited)
+        monkeypatch.setattr(det, "OUT_DIR", tmp_path / name)
+        code = det.main([])
+        (path,) = (tmp_path / name).glob("*.json")
+        report = json.loads(path.read_text(encoding="utf-8"))
+        assert report["worktree_dirty"] is bool(edited) and report["result"]["identical"] is True, name
+        assert (code, report["passed"], report["same_commit"]) == ((1, False, False) if edited else (0, True, True))
+        assert ws.default_report_passed(report) is (not edited)  # the runbook's own test of a passing report
+        assert not ws.failed_check(report, ws.default_form(), ws.DEFAULT_FORM_PLUGIN, COMMIT)  # not raised
+    capsys.readouterr()
+
+
+def test_the_smoke_script_reports_a_usage_error_or_a_refused_data_root_without_a_traceback(tmp_path, monkeypatch,
+                                                                                        capsys) -> None:
+    """scripts/smoke_run.py exits 2 on a usage error and 1, with an ``error:`` line, for a data root that is refused:
+    its smoke ledgers would lie inside the repository, it holds the same smoke run with another spec, or another
+    scheduler is running on it. Nothing is trained (Scheduler.run is replaced)."""
+    smoke = _load(REPO / "scripts" / "smoke_run.py", "smoke_run_refusals")
+    root = tmp_path / "smoke"
+    with pytest.raises(SystemExit) as usage:
+        smoke.main(["--data-root", str(root), "--max-concurrent", "0"])
+    assert usage.value.code == 2 and "--max-concurrent must be at least 1" in capsys.readouterr().err
+    assert not root.exists()
+    with monkeypatch.context() as patch:
+        patch.setattr(provenance, "REPO_ROOT", tmp_path / "repo")  # a repository the smoke root lies in
+        assert smoke.main(["--data-root", str(tmp_path / "repo" / "smoke")]) == smoke.EXIT_REFUSED_ROOT
+    assert "error: smoke runs (--allow-dirty / --allow-pending) may not write ledgers inside the repository" in (
+        capsys.readouterr().err)
+    assert not (tmp_path / "repo").exists()
+    monkeypatch.setattr(S.Scheduler, "run", lambda self, **kw: None)  # queued, never trained
+    assert smoke.main(["--data-root", str(root)]) == smoke.EXIT_RUNS_FAILED  # a pending run is no end of a smoke test
+    capsys.readouterr()
+    assert smoke.main(["--data-root", str(root), "--epochs", "2"]) == smoke.EXIT_REFUSED_ROOT
+    assert "error: SMOKE-DET-PPOLag-PointGoal1-s0 is already scheduled with a different spec" in (
+        capsys.readouterr().err)
+
+    def busy(self, **kw) -> None:
+        raise S.SchedulerError(f"another scheduler is running on {self.cfg.data_root}")
+
+    monkeypatch.setattr(S.Scheduler, "run", busy)
+    assert smoke.main(["--data-root", str(root)]) == smoke.EXIT_REFUSED_ROOT
+    assert f"error: another scheduler is running on {root}" in capsys.readouterr().err

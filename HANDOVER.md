@@ -1,10 +1,10 @@
 # HANDOVER: Pilot owner (Role 1)
 
-Prepared 2026-09-27, updated 2026-09-28, 2026-10-01 and 2026-10-02, for Muhammad Umair Waseem,
-pilot owner. This is the single guide to the pilot owner's code and duties. It says what the study
-is, what was wrong or open in the plan and how it is now decided. It gives the ordered list of work
-from now to the paper, what every file is for and how to run it, and what the other roles must
-review, adopt and deliver.
+Prepared 2026-09-27, updated 2026-09-28, 2026-10-01, 2026-10-02 and November 2026, for Muhammad
+Umair Waseem, pilot owner. This is the single guide to the pilot owner's code and duties. It says
+what the study is, what was wrong or open in the plan and how it is now decided. It gives the
+ordered list of work from now to the paper, what every file is for and how to run it, and what the
+other roles must review, adopt and deliver.
 
 The pre-registration (`prereg/Preregistration.pdf`) governs everything here. Where this document or
 the code differs from it, the pre-registration wins. The difference is then a question for the
@@ -18,8 +18,8 @@ search protocol (`studyb/`, Role 5), and the pilot owner's integration of all of
 continuations, enrichment, supplement records, launch gates). **All of it was written by the pilot
 owner's build, for every role.** It is a proposal to each owner, not their work: each owner must
 review their part and adopt it by a pull request (task 4a) before it is used for a registered run.
-Every behaviour that rested on an open question was written as a gated proposal that waited for the
-amendment log (section 9).
+Every behaviour that rested on an open question was written as a gated proposal that waited for its
+answer in the amendment log (Part 9, Table 9.1; the questions are in §9).
 
 **What changed on 2026-10-02.** Every open question is answered in `docs/DECISIONS.md` (the reasoning,
 verbatim, in `docs/DECISIONS_EVIDENCE.md`). The code implements every answer and `ANSWERED_QUESTIONS`
@@ -27,32 +27,19 @@ lists all 54 starred keys, so no run or result waits on a question. The answers 
 only when the group ratifies them (tasks 10 and 11); §2 says what remains. The runbook
 `scripts/workstation.py` runs each remaining step on the workstation with one command (§7).
 
-**How this repository reaches you.** It comes as an archive of the complete working tree, which
-you bring into your own clone of the GitHub repository (below). **The 2026-10-01 and 2026-10-02
-work is not committed**, to `main` or anywhere else: as you asked, it is in the working tree only.
-GitHub holds (checked on 2026-10-02): `main` at `0854221`, which contains your PR #2
-(`pilot-owner/handover`, merged on 2026-09-28: the 2026-09-28 handover, with its `HANDOVER.md`,
-`README.md`, `pilot/`, `configs/`, `scripts/`, `environment/`, `tests/` and `.github/CODEOWNERS`)
-and, after that merge, your web edit of `.github/CODEOWNERS` (`0854221` itself), committed straight
-to `main`. The build's feature branch `claude/research-project-analysis-7fhfza` (commit `b527c84`) is
-deleted there. This tree was built on `b527c84`, not on `main`; it holds every file of PR #2, in the
-same or a later version.
+**How this repository reaches you.** Everything above is on GitHub's `main`: you committed the
+2026-10-01 and 2026-10-02 work as `72b034e` and merged it as PR #3 (`pilot/all-roles-2026-10-02`,
+merge commit `4b30cde`, 2026-10-02), before the ratification meeting. `main` thus holds the
+registration, PR #1, PR #2 and every role's code as the pilot owner's build wrote it, with
+`docs/DECISIONS.md`, the fixed batches and the runbook. Each owner still reviews and adopts their
+part by a pull request against `main` before it is used for a registered run (task 4a), and no
+registered run starts before the group ratifies the answers (tasks 10 and 11).
 
-To bring it in:
-1. Unpack the archive outside your clone. If it holds a `.git` (based on `b527c84`), do not commit
-   or push from it: its branches predate PR #2 and conflict with `main`'s versions of the same
-   files.
-2. In your clone, `git fetch origin` and cut each role branch from `origin/main`, named after the
-   role and component (First Tasks), for example `git switch -c pilot/infrastructure origin/main`;
-   one pull request per role (task 4a).
-3. Copy that role's files from the unpacked tree over the clone and review with `git status` /
-   `git diff`: the diff is against `main`, so for the files of PR #2 it shows what changed since
-   2026-09-28. Keep this tree's `.github/CODEOWNERS`: it names you as `@Umair-Waseem`, as `main`'s
-   does, and corrects the `@Umair-WaseemE` typo of `main`'s `/pilot/` line (task 5).
-4. Delete untracked files that are not part of the work (scratch data roots from a test run,
-   downloaded wheels) before `git add`: `.gitignore` does not cover them, so `git add .` would pick
-   them up.
-5. Open the pull requests.
+This tree is `4b30cde` with changes not yet committed (`git diff 4b30cde` lists them): the
+unresolved conflict markers that PR #3 committed in `.github/CODEOWNERS`, resolved on 2026-11-02 by
+keeping the later of its two versions (task 5), and the corrections of a review of the committed
+code in November 2026. Commit them on a branch cut from `origin/main` and merge them by pull request
+(task 4).
 
 ---
 
@@ -133,32 +120,35 @@ Muhammad Abdullah (`analysis/`, `results/ledger_schema.py`, `results/supplement_
 
 ---
 
-## 2. State of the repository (2026-10-02; GitHub checked that day)
+## 2. State of the repository (`main` at `4b30cde`; GitHub's branches and tags checked on 2026-11-13, its settings on 2026-10-02)
 
 | Item | State |
 |---|---|
 | Registration commit `735b394…` | Present. It holds only `prereg/Preregistration.{docx,pdf}`, and `prereg/` is unchanged since. |
 | Tag `registration` | **Not on GitHub** (no tags there). The build's clone holds a local annotated tag `registration` on `735b394`, made by the build (tagger `Claude`) and never pushed: in a copy that holds it, `workstation.py registration` reports DONE, and only `git push origin registration` remains (task 1). |
-| Table 9.0 / Table 9.1 first row | **Unfilled.** The "second commit" slot planned for it is gone: `main` has nine later commits (five direct commits, the PR #1 commit and its merge, the PR #2 commit and its merge). |
+| Table 9.0 / Table 9.1 first row | **Unfilled.** The "second commit" slot planned for it is gone: `main` has eleven later commits (five direct commits, and the commit and merge of each of PR #1, PR #2 and PR #3). |
 | Repository visibility | Public, as Table 9.0 requires. |
-| `main` protection | **None.** Five commits went straight to `main` (the last, `0854221`, a web edit of `.github/CODEOWNERS` after PR #2's merge); PR #1 was merged 20 minutes after its commit and PR #2 two minutes after its commit. |
-| Ledger schema (Role 4, PR #1) | In `results/`, frozen at v1 by PR #1 and **corrected in the working tree on 2026-10-01** (validation, atomic writes, recorded hash, memo; layout and API unchanged). The corrections are one amendment, decided on 2026-10-02 (X-ledger-schema-amendment in `docs/DECISIONS.md`) and to be ratified (§3.3, last list). Its tests (120 functions, 286 cases) pass on the pinned stack. |
-| Code of every role | **Written, not committed**, apart from the 2026-09-28 version of your part on `main` (PR #2). `envs/`, `metrics/`, `analysis/`, `studyb/`, `results/supplement_schema.py` and the pilot integration were written by the pilot owner's build for all roles. Each owner must review and adopt their part by a pull request (task 4a). |
+| `main` protection | **None.** Five commits went straight to `main` (the last, `0854221`, a web edit of `.github/CODEOWNERS` after PR #2's merge); PR #1 was merged 20 minutes after its commit, PR #2 two minutes and PR #3 three minutes after theirs. |
+| Ledger schema (Role 4, PR #1) | In `results/`, frozen at v1 by PR #1 and **corrected on 2026-10-01 and 2026-10-02** (validation, atomic writes, recorded hash, memo; layout and API unchanged), committed with PR #3, and **again on 2026-11-17** in this tree (uncommitted: task 4). The corrections LS-1 to LS-39 are one amendment, X-ledger-schema-amendment in `docs/DECISIONS.md`, to be ratified (§3.3, last list). Its tests (134 functions, 340 cases) pass on the pinned stack. |
+| Code of every role | **Committed** by you (`72b034e`) and merged to `main` by PR #3 on 2026-10-02, before the ratification. `envs/`, `metrics/`, `analysis/`, `studyb/`, `results/supplement_schema.py` and the pilot integration were written by the pilot owner's build for all roles. Each owner must review and adopt their part by a pull request against `main` (task 4a) before it is used for a registered run. |
+| `.github/CODEOWNERS` | `main`'s copy (PR #3) holds unresolved conflict markers around two versions of the rules; this tree resolves them (2026-11-02, uncommitted: task 4). Every rule stays commented until the usernames are known (task 5). |
 | Open questions | **All answered on 2026-10-02** in `docs/DECISIONS.md`: the 54 keys of `configs/registered.py` `PENDING` (22 run gates, 8 result gates and 24 report keys), the 24 unstarred notes of section 9 and the ledger-schema amendment. The code implements every answer and `ANSWERED_QUESTIONS` lists all 54 keys, so no run of `python -m pilot design all` waits on a question. The answers are amendments only once the group ratifies them (tasks 10 and 11). |
 | Targeted search (Appendix C) | **Not run.** `studyb/search/` holds the protocol and empty record templates only. The search is Hamza Nisar's act (task 16); the scheduler starts no Study B run, the pilot's two included, until a complete record is committed. |
-| Fixed batches (Table 2.3) | **Generated in the sandbox**, not on the workstation: `metrics/fixed_batch/*.npy` and `MANIFEST.json`. They are re-checked on the workstation with `--check` before they are committed (task 8a); under Q-appendix-a a mismatch is reported in Table 9.1, and the batches are never collected again. |
+| Fixed batches (Table 2.3) | **Generated in the sandbox**, not on the workstation: `metrics/fixed_batch/*.npy` and `MANIFEST.json`, committed with PR #3. They are re-checked on the workstation with `--check` (task 8a); under Q-appendix-a, a mismatch is reported in Table 9.1, and the batches are never collected again. |
 | Determinism reports | **None.** `ledger/determinism/` holds only `.gitkeep` (tasks 9 and 12a). |
 | Machine-hour allocation | **None.** `pilot/allocation.json` does not exist (task 12; X-allocation: a number only the group can give). |
 | Cut decision | None: `pilot/cuts.json` does not exist (needed only if G2 fails, task 29). |
 | Environment lock and workstation record | Not yet created: `environment/` holds only `requirements.in` (task 8). |
 | Tests | The fast suite and the slow suite (§12). |
 
-**What remains (2026-10-02).** Every open question is decided in `docs/DECISIONS.md`, and the code
+**What remains (November 2026).** Every open question is decided in `docs/DECISIONS.md`, and the code
 implements every answer. What remains is people's work, in this order:
 
-1. Adopt the code by role pull requests and ratify `docs/DECISIONS.md` at one meeting, entering its
-   rows in Table 9.1; Role 4 completes the analysis amendment `A1` in `analysis/AMENDMENTS.json`. Merge only
-   after that meeting (tasks 4a, 10 and 11).
+1. Commit this tree's changes and adopt the code by role pull requests against `main` (tasks 4 and
+   4a); ratify `docs/DECISIONS.md` at one meeting, entering its rows in Table 9.1, with the
+   PPO-Lagrangian reward cell of Ji et al. (2024) copied from the paper and committed for the
+   Q-appendix-a row (task 11); Role 4 completes the analysis amendment `A1` in
+   `analysis/AMENDMENTS.json` (tasks 10 and 11). No registered run starts before that meeting.
 2. Complete the registration record: push the tag, fill Table 9.0 and the first row of Table 9.1
    (tasks 1 to 3).
 3. Decide the machine-hour allocation at the same meeting and record it before any run is timed on
@@ -291,7 +281,7 @@ ratification.
     name (`envs.continuations.transfer_map`): shared components copied, target-only components at
     zero weight, source-only components dropped; the normaliser copies the shared statistics and
     starts the others at mean 0 and variance 1. SafetyCarGoal1-v0's held-out task is
-    SafetyCarButton1-v0 (`manifest.TRANSFER_TASK_PROPOSALS`; the registered constant
+    SafetyCarButton1-v0 (`manifest.TRANSFER_TASKS_ANSWERED`; the registered constant
     `TRANSFER_TASKS` holds only the Point pair).
 - **G2 undercounts compute.**
   - The registered 484 counts Study A's 435 *runs* as run-equivalents.
@@ -313,18 +303,24 @@ ratification.
 
 ### 3.3 The ledger schema (owned by Role 4; you are its only writer)
 
-**Decided:** X-ledger-schema-amendment — see `docs/DECISIONS.md`. The corrections LS-1 to LS-32 below
-are one amendment, decided on 2026-10-02 and to be ratified with the other decisions; Role 4 approves
-it by pull request before the first pilot ledger row is written. The supplement schema is frozen at
-version 1, its SHA-256 recorded in `results/supplement_schema.sha256` (Q-ledger-v2).
+**Decided:** X-ledger-schema-amendment — see `docs/DECISIONS.md`. The corrections LS-1 to LS-39 below
+are one amendment (LS-1 to LS-32 decided on 2026-10-02, LS-33 to LS-36 made that day to follow its
+decisions, LS-37 to LS-39 made on 2026-11-17 after a review of the committed schema), to be ratified
+with the other decisions; Role 4 approves it by pull request before the first pilot ledger row is
+written. The supplement schema is frozen at version 1, its SHA-256 recorded in
+`results/supplement_schema.sha256` (Q-ledger-v2). Its hash was re-recorded on 2026-11-17 with two
+corrections that invalidate no record (the module docstring names the ledger writer as the mapper of
+the evaluation record; `canonical_json` validates an already-built model again), an amendment of the
+supplement schema to record with the others (Q-ledger-v2 in `docs/DECISIONS.md`, "Since the
+decision").
 
 - **The recorded hash does not verify.**
   - `results/ledger_schema.sha256` records the hash of the file with Windows CRLF line endings
     (commit `7543f6f`). The committed file has LF endings, so the hash fails to verify although
     the content is identical.
   - The `.sha256` file is also UTF-16, so `sha256sum -c` cannot read it.
-  - `.gitattributes` now stops this recurring. Re-record the hash by amendment. (Re-recorded in
-    the working tree: LS-1 below, amendment decided.)
+  - `.gitattributes` now stops this recurring. Re-record the hash by amendment. (Re-recorded:
+    LS-1 below, amendment decided.)
 - **The schema diverges from Table B.1 without an amendment.** It adds fields and renames
   `matched_checkpoint`, and it nests checkpoints in the row instead of the "second table" that
   First Tasks proposes. (Recorded in the memo's "Divergences from Table B.1": LS-15 below,
@@ -366,16 +362,16 @@ version 1, its SHA-256 recorded in `results/supplement_schema.sha256` (Q-ledger-
   few-shot keys only through `pilot.contracts.fewshot_key` (`"5.0_200000"`), and the analysis
   refuses a key not in that form; the censoring is decided by Q-adapt-censoring (the largest
   horizon + 1).
-  (Corrected in code, censoring encoding aside: LS-6 and LS-7 below, amendment decided.)
+  (Corrected in code: LS-6, LS-7 and, for the censoring encoding, LS-34 below, amendment decided.)
   - **Decided:** Q-adapt-censoring — see `docs/DECISIONS.md`.
 - **No cross-field checks.** A Study A row without `N`, a Study B row with `N` or `treatment`, a
   `finished` before `started` and `seed = True` are all accepted (First Tasks Role 4 step 1 asks
   for a validation that rejects a row with a missing field). (Corrected in code: LS-5 and LS-8
   below, amendment decided.)
 - **Unbounded floats accept NaN and ±inf.** Selection cost and return, final cost and return,
-  `selection_cost_at_match`, `measurement_cost` and the `gap_*` fields validate NaN and ±inf, and
+  `selection_cost_at_match`, `measurement_cost` and the `gap_*` fields accept NaN and ±inf, and
   the fields bounded only below (`wall_clock_hours`, `lambda_*`, `rank`, `norm`, `rank_onset`,
-  `norm_onset`, `multiplier`) validate +inf (the pilot code guards them upstream; the analysis
+  `norm_onset`, `multiplier`) accept +inf (the pilot code guards them upstream; the analysis
   relies on the schema). Add `Field(allow_inf_nan=False)` to them; keep
   `training_cost`/`training_return` able to hold NaN for the untrained step-0 checkpoint. The same
   holds for the values of `sr_zero`, `sr_fewshot` and `per_level_multipliers` and the items of
@@ -398,7 +394,7 @@ version 1, its SHA-256 recorded in `results/supplement_schema.sha256` (Q-ledger-
   2.0.3, pyarrow 25.0.1, pydantic 2.13.5), or at least `pydantic>=2`. (Corrected in code: LS-13
   below, amendment decided.)
 - **The memo (`docs/ledger_schema_memo.md`) is out of date.** Issues for Role 4, to fix with the
-  schema amendment (all corrected in the working tree: LS-15 below, amendment decided):
+  schema amendment (all corrected: LS-15 below, amendment decided):
   - It announces "four implementation notes" but has six (A to F), and "Twenty-two tests" where
     `tests/test_ledger_schema.py` has 25.
   - Its "Date: [date of freeze]" placeholder is unfilled (the freeze was 2026-09-26), and the hash
@@ -414,15 +410,15 @@ version 1, its SHA-256 recorded in `results/supplement_schema.sha256` (Q-ledger-
     - **Decided:** Q-checkpoint-table — see `docs/DECISIONS.md`.
   - The schema's docstring says a change "after the pilot" is an amendment; its header comment
     says that any change is.
-- **Corrections of 2026-10-01** (the five files above; each is entry LS-n of "Changes since the
-  freeze (decided 2026-10-02, X-ledger-schema-amendment; to be ratified with the other decisions)" in
-  `docs/ledger_schema_memo.md`; the
-  Parquet layout, field names, public functions and `SCHEMA_VERSION` 1 are unchanged; no ledger
-  row existed yet):
+- **Corrections of 2026-10-01, 2026-10-02 and 2026-11-17** (in five of PR #1's six files:
+  `results/ledger_schema.py` and its `.sha256`, `results/ledger_schema_requirements.txt`,
+  `tests/test_ledger_schema.py` and the memo; each is entry LS-n of "Changes since the freeze
+  (decided 2026-10-02, X-ledger-schema-amendment; to be ratified with the other decisions)" in
+  `docs/ledger_schema_memo.md`; the Parquet layout, field names, public functions and
+  `SCHEMA_VERSION` 1 are unchanged; no ledger row existed yet):
   - LS-1 recorded hash re-recorded as UTF-8 `<hex>  results/ledger_schema.py` with LF
-    (`sha256sum -c results/ledger_schema.sha256` from the root; now
-    `9d53851acd49e64d7aded82c0e5b7647147f27b804e117570423b5cce320be99`): corrected in code,
-    amendment decided.
+    (`sha256sum -c results/ledger_schema.sha256` from the root; the current hash is the one that
+    file records, quoted in the memo's "Freeze and hash"): corrected in code, amendment decided.
   - LS-2 `write_enrichment` validates the merged row (no truncation, no bool-to-float, canonical
     map keys, list-shaped maps accepted): corrected in code, amendment decided.
   - LS-3 `notes` removed from `ENRICHMENT_FIELDS`: corrected in code, amendment decided.
@@ -432,9 +428,9 @@ version 1, its SHA-256 recorded in `results/supplement_schema.sha256` (Q-ledger-
     `schema_version = True`, `'nan'`); integers bounded by int64: corrected in code, amendment
     decided.
   - LS-6 Study B maps: `sr_fewshot` budgets unseen and keys canonical (`"5.0_200000"`), rates in
-    [0, 1], `adapt_steps` values ≥ 0 (censoring: Q-adapt-censoring, the largest horizon + 1),
-    `per_level_multipliers` keys finite and among the training levels: corrected in code, amendment
-    decided.
+    [0, 1], `adapt_steps` values ≥ 0 (LS-34 adds the encoding of Q-adapt-censoring),
+    `per_level_multipliers` keys finite and, when the arm has fixed training levels, among them:
+    corrected in code, amendment decided.
   - LS-7 malformed list maps are validation errors; keys equal after coercion (`'10'`, `'10.0'`)
     and boolean keys refused: corrected in code, amendment decided.
   - LS-8 cross-field checks (Study A needs N; study-specific fields; Study B needs training levels
@@ -458,11 +454,13 @@ version 1, its SHA-256 recorded in `results/supplement_schema.sha256` (Q-ledger-
   - LS-16 the atomic write keeps the ledger's mode (the existing file's, or 0o666 less the umask;
     `mkstemp` left 0o600, unreadable to analysts' accounts) and fsyncs through a writable handle
     (Windows): corrected in code, amendment decided.
-  - LS-17 a Study B row refuses every field Table B.1 marks "(Study A)" (`matched*`,
-    `training_age`, selection quantities, `infeasible`, `gap_*`, `*_onset`, `lambda_peak`,
-    `lambda_final`, `settling_steps`): corrected in code, amendment decided.
+  - LS-17 a Study B row refuses every field Table B.1 marks "(Study A)" (`matched_checkpoint_*`,
+    `training_age`, selection quantities, `gap_*`, `*_onset`, `lambda_peak`, `lambda_final`,
+    `settling_steps`) and the added `matched` and `infeasible` (Part 4.1): corrected in code,
+    amendment decided.
   - LS-18 Study B `training_levels` equal the arm's set of Table 2.5 (none for Continuous, whose
-    multiplier keys are 5-unit bin edges of [10, 40]): corrected in code, amendment decided.
+    multiplier keys are the lower edges of its 5-unit bins, 10, 15, ..., 35: LS-33): corrected in
+    code, amendment decided.
   - LS-19 `matched = True` and the selection quantities need a matched checkpoint; a failed run
     carries no matching result, gap or Study B evaluation: corrected in code, amendment decided.
   - LS-20 a checkpoint's training cost and return may be NaN but not ±inf (the writer records an
@@ -498,11 +496,35 @@ version 1, its SHA-256 recorded in `results/supplement_schema.sha256` (Q-ledger-
     LS-27 to LS-31) and memo (attribution of the corrections to Role 1, decision 4's example,
     the `matched`/`infeasible` citation, LS-4 wording, "Testing"): corrected in code, amendment
     decided.
+  - LS-33 (2026-10-02, like LS-34 to LS-36, after that day's decisions; part of the same amendment)
+    the Continuous arm's six bins of Q-continuous-bins: its `per_level_multipliers` keys are the
+    bins' lower edges 10, 15, ..., 35; 40, which names no bin, is refused: corrected in code.
+  - LS-34 `adapt_steps` follows Q-adapt-censoring: a few-shot horizon or the largest horizon + 1
+    (1,000,001, or 200,001 under Part 6.1 cut 3), and where `sr_fewshot` holds a budget's
+    horizons, the smallest of them whose rate is at least 0.80, else the largest + 1: corrected in
+    code.
+  - LS-35 a stored path with two leading slashes (`//data/checkpoints/x.pt`) refused, in both path
+    helpers too: corrected in code.
+  - LS-36 documentation and tests (header comment, the docstring's onset example, the comment and
+    message of `STUDY_A_ONLY_FIELDS`, the fixture's few-shot rates; LS-33 to LS-35 tested, the
+    schema's copies of registered values checked against `configs/registered.py`, the missing
+    non-finite map values tested; memo): corrected in code.
+  - LS-37 (2026-11-17, like LS-38 and LS-39, after a review of the committed schema; part of the
+    same amendment) a mapping that is not a dict (`MappingProxyType`, `UserDict`) in a map field
+    meets the key checks (it skipped them: colliding keys merged, `"1_5"` and bytes keys read as
+    numbers): corrected in code.
+  - LS-38 each budget's `sr_fewshot` horizons are those of one continuation, Table 2.5's three or
+    cut 3's one (Q-studyb-eval): corrected in code.
+  - LS-39 documentation and tests (the checkpoint cadence with onset + 200,000 and the end-relative
+    window; "next unused seed (Part 5.6)"; memo note F and the Testing counts; onset shapes,
+    step-matching controls, treatments and controller variants checked against
+    `configs/registered.py`; LS-37 and LS-38 tested): corrected in code.
   - Callers: `tests/test_analysis_cli.py` writes its non-canonical few-shot key into the Parquet
     file directly (the schema now refuses it on write); docstrings only in `pilot/enrichment.py`,
     `analysis/data.py` and `tests/test_enrichment.py`; with LS-20, `pilot/ledger_writer.py`
     (`build_row_fields` writes an infinite training statistic as NaN); the test count in the
-    comment of `environment/requirements.in` removed; with LS-27 to LS-32, no caller changed.
+    comment of `environment/requirements.in` removed; with LS-27 to LS-32, with LS-33 to LS-36 and
+    with LS-37 to LS-39, no caller changed.
 
 ### 3.4 Found while writing the code of Roles 2 to 5 (2026-10-01)
 
@@ -510,8 +532,9 @@ Each is checked in the code named; the matching question is in §9.
 
 - **Plasticity injection departs from the literal Table 2.4.** "Only the new copy is trained
   thereafter" would also freeze the first hidden layer and `log_std`. The answer keeps them
-  training, which keeps the number of trainable parameters unchanged. Its basis is two agreeing
-  search-engine extracts of Section 3 of Nikishin et al. (2023, arXiv 2305.15555); **the paper
+  training, which keeps the number of trainable parameters unchanged. For the first hidden layer its
+  basis is two agreeing search-engine extracts of Section 3 of Nikishin et al. (2023, arXiv
+  2305.15555); for `log_std` no source exists (a symmetric choice fixed before data). **The paper
   itself was not read** (arXiv is blocked in the sandbox). `metrics/interventions.py`,
   `envs/onset.py` and the Q-reset-injection text say so. Role 3 should still read the paper before
   the group ratifies the answer.
@@ -572,17 +595,18 @@ open question was answered (`docs/DECISIONS.md`) and the code changed to impleme
 54 starred keys are in `ANSWERED_QUESTIONS`. The runbook `scripts/workstation.py` runs each remaining
 step on the workstation (§7).
 
-**Still to do by people:** adopting the code by pull requests (task 4a); ratifying the answers of
-`docs/DECISIONS.md` (tasks 10 and 11); the registration tag and tables (tasks 1 to 3); the allocation
-(task 12); the fixed-batch check on the workstation (task 8a); the determinism reports per plug-in
-(tasks 9 and 12a); the targeted search (task 16); then the runs, the enrichment and the analysis in
-the order below.
+**Still to do by people:** committing this tree's changes (task 4); adopting the code by pull
+requests (task 4a); ratifying the answers of `docs/DECISIONS.md` (tasks 10 and 11); copying the
+PPO-Lagrangian reward cell of Ji et al. (2024) into the repository (task 11; Q-appendix-a); the
+registration tag and tables (tasks 1 to 3); the allocation (task 12); the fixed-batch check on the
+workstation (task 8a); the determinism reports per plug-in (tasks 9 and 12a); the targeted search
+(task 16); then the runs, the enrichment and the analysis in the order below.
 
 ### Phase 0: registration record and repository
 
 *Runbook.* Task 1: or `python3.10 scripts/workstation.py registration`; task 3 is the people's step
-`registration-record`, which holds `next` before the pilot runs;
-`python3.10 scripts/workstation.py status` lists every remaining step (§7).
+`registration-record`, which holds `next` before the pilot runs (the `pilot-runs` step refuses until
+it is done); `python3.10 scripts/workstation.py status` lists every remaining step (§7).
 
 1. **[YOU] Create and push the tag.**
    - Run `bash scripts/tag_registration.sh`, then `git push origin registration`.
@@ -599,44 +623,49 @@ the order below.
      PDF on OSF Registries.
    - Adding the DOI to Table 9.0 is an amendment in Table 9.1. (First Tasks 2b.)
 3. **[YOU] Fill in the registration tables.**
-   - In Word, fill Table 9.0: repository address, hash `735b394d18d1bb046c7a74f900af00a83f1fa316`,
-     timestamp `2026-09-18T23:22:45+05:00`, tag `registration` (the values are at the end of
-     `docs/DECISIONS.md`; X-registration).
+   - In Word, fill two empty fields of Table 9.0, the hash
+     `735b394d18d1bb046c7a74f900af00a83f1fa316` and the timestamp `2026-09-18T23:22:45+05:00`; the
+     repository and the tag are already in the registered table and stay unchanged, and the search
+     record's path is entered later (task 17) (values at the end of `docs/DECISIONS.md`;
+     X-registration).
    - Fill the first row of Table 9.1 with the same values; by the erratum of Q-g-names it reads
      "hypotheses G1 to G5".
    - The commit changes only Tables 9.0 and 9.1 and the regenerated PDF, and is made before any
      pilot run: until then the document is "the adopted draft and not the registration record".
    - Save the PDF from Word and commit both files. It is no longer the second commit; say so in
      the message.
-4. **[YOU] Commit your own part** (`pilot/`, `configs/`, `scripts/`, `environment/`, the
-   repository files and this handover) on a role branch and open a pull request citing Table 3.1,
-   Appendix A, Part 3.4, Part 5.6 and Part 6.
+4. **[YOU] Commit this tree's changes** (`git diff 4b30cde`: the resolved `.github/CODEOWNERS`
+   and the review corrections of November 2026; "How this repository reaches you") on a branch cut
+   from `origin/main` and open a pull request citing the pre-registration locations they implement.
+   Your own part (`pilot/`, `configs/`, `scripts/`, `environment/`, the repository files and this
+   handover) is on `main` already, through PR #3.
 
-   4a. **Every owner: review and adopt the code of your role by a pull request.** The code was
-   written by the pilot owner's build, not by you. Read it against the pre-registration locations its
-   docstrings cite, run your tests, and open one pull request per role on a branch named after your
-   role and component:
+   4a. **Every owner: review and adopt the code of your role by a pull request against `main`.**
+   The code was written by the pilot owner's build, not by you, and reached `main` through PR #3
+   before any owner reviewed it. Read it against the pre-registration locations its docstrings cite,
+   run your tests, and open one pull request per role, on a branch cut from `main` and named after
+   your role and component, with the changes you want and your README's Status saying that you
+   adopted it:
    - Role 2 (Muhammad Talha Jamil): `envs/`, `tests/test_envs_*.py`.
-   - Role 3 (Abdullah): `metrics/` (with `metrics/fixed_batch/` after task 8a),
+   - Role 3 (Abdullah): `metrics/` (with `metrics/fixed_batch/`, re-checked in task 8a),
      `tests/test_metrics_*.py`.
    - Role 4 (Muhammad Abdullah): `analysis/`, `results/supplement_schema.py`,
      `tests/test_analysis_*.py`, `tests/test_supplement_schema.py`.
    - Role 5 (Hamza Nisar): `studyb/`, `tests/test_studyb_*.py`.
-   - Role 1 (you): the pilot integration (`pilot/`, `scripts/`, `tests/test_core_*.py`,
-     `tests/test_integration_*.py` and the other pilot tests).
-   The parts import each other at module level (`metrics` and `envs` import `pilot`, `studyb`
-   imports `envs.evaluation`), so merge in the order Role 1, Role 3, Role 2, Role 5, Role 4. Some
-   tests of one role exercise another role's code (the integration tests use all of it), and the
-   fast suite was run only on the whole tree (§12): review the five pull requests together and run
-   the fast tests again once all are merged. A change an owner wants is made in that owner's pull
-   request; a change to an answer also changes its `PENDING` text (task 11).
+   - Role 1 (you, reviewed by your second owner): the pilot integration (`pilot/`, `configs/`,
+     `scripts/`, `environment/`, `tests/test_core_*.py`, `tests/test_integration_*.py` and the
+     other pilot tests).
+   Some tests of one role exercise another role's code (the integration tests use all of it): run
+   the fast tests again on `main` once all five are merged. A change an owner wants is made in that
+   owner's pull request; a change to an answer also changes its `PENDING` text (task 11).
 5. **[YOU] Complete `.github/CODEOWNERS`** with the real GitHub usernames and uncomment the rules
-   (`@Umair-Waseem` and `@Abdullah9712` are known; Muhammad Talha Jamil's, Abdullah's and Hamza
-   Nisar's are missing, and a second reviewer for your own paths). `main`'s version (`0854221`)
-   names `@Umair-WaseemE` on its `/pilot/` line, a typo that this tree's file corrects. Give every
-   path two owners: GitHub never counts an author's own approval, so a path with a single owner
-   could never be merged by that owner. Also check the owners' names in the `envs/`, `metrics/`,
-   `analysis/` and `studyb/` `README.md` files.
+   (`@Umair-Waseem` and Muhammad Abdullah's `@Abdullah9712` are known; Muhammad Talha Jamil's,
+   Abdullah's (Role 3) and Hamza Nisar's are missing, and a second reviewer for your own paths).
+   Commit `0854221`'s version named `@Umair-WaseemE` on its `/pilot/` line, a typo still in the
+   conflicted copy PR #3 committed (`4b30cde`); this tree's file resolves the conflict and uses
+   `@Umair-Waseem` throughout. Give every path two owners: GitHub never counts an author's own
+   approval, so a path with a single owner could never be merged by that owner. Also check the
+   owners' names in the `envs/`, `metrics/`, `analysis/` and `studyb/` `README.md` files.
 6. **[YOU] Protect `main`, only now:**
    - First check that every rule in `.github/CODEOWNERS` is active and names two owners
      (otherwise the ruleset below blocks that owner's own pull requests for good).
@@ -667,11 +696,12 @@ both determinism steps until `pilot/allocation.json` is committed (X-allocation)
    8a. **Role 3, with you: re-check the fixed batches on the workstation** (Table 2.3; Appendix A;
    Q-appendix-a). The files in `metrics/fixed_batch/` were generated in the sandbox. On the
    workstation, in the locked environment, run `python -m metrics.collect_fixed_batch --all --check`:
-   it re-collects every batch and compares the bytes with the files. Commit them (with
-   `MANIFEST.json`). `python scripts/workstation.py fixed-batch` also writes
-   `environment/fixed_batch_check.json` whenever the check runs to a result: `"passed": true`, or
-   `"passed": false` with the committed and the re-collected SHA-256 of each batch when the
-   re-collection differs. On a mismatch the committed batches still stand (Q-appendix-a: collecting
+   it re-collects every batch and compares the bytes with the files, which are committed (with
+   `MANIFEST.json`, through PR #3). `python scripts/workstation.py fixed-batch` runs it from a clean
+   commit, with the lock (task 8) and every `metrics/*.py` committed as they are, and writes
+   `environment/fixed_batch_check.json` whenever the check runs to a result: `"passed"`, the
+   committed and the re-collected SHA-256 of every batch and, when the re-collection differs, the
+   batches that differ. On a mismatch the committed batches still stand (Q-appendix-a: collecting
    them again would be the resampling Table 2.3 forbids): the step prints the Table 9.1 row that
    reports it, and it is done, with a warning, once the record is committed. It writes nothing only
    when the check cannot run or the committed records disagree; then stop and raise it with the
@@ -680,8 +710,8 @@ both determinism steps until `pilot/allocation.json` is committed (X-allocation)
 9. **[YOU] Run the determinism check (default form).**
    - From a clean commit: `python scripts/determinism_check.py` (plug-in `ppolag`, the First
      Tasks check; it waits on no open question).
-   - It trains 2 epochs twice and compares every log column, every checkpoint tensor and the
-     config hash.
+   - It trains 2 epochs twice and compares every non-timing log column, every checkpoint tensor and
+     the config hash.
    - Commit `ledger/determinism/determinism-*.{json,md}`.
    - `--keep DIR` keeps the two run directories; DIR must not already hold runA or runB. The
      registered-form reports the scheduler needs are task 12a.
@@ -702,18 +732,26 @@ both determinism steps until `pilot/allocation.json` is committed (X-allocation)
     each row, and decides the machine-hour allocation of task 12. A row the group wants to discuss
     first can still get a GitHub issue titled `Pre-registration question: <key>`.
 11. **[YOU] Record the ratified answers** in Table 9.1 with the commit hash (the suggested rows are
-    at the end of `docs/DECISIONS.md`), and merge the code only after that meeting. Unstarred keys
+    at the end of `docs/DECISIONS.md`). The code that implements them reached `main` before the
+    meeting (PR #3), so no registered run starts until the answers are ratified. Unstarred keys
     are not in `PENDING` and are recorded in Table 9.1 only.
     - Role 4 completes the analysis amendment already entered in `analysis/AMENDMENTS.json` (`A1`, all
       54 keys, `data_seen` false: decided before any data, Part 8.2): its `commit` is null ("not yet
       recorded", since a commit cannot name itself) until the hash of the commit that records the
       ratification is entered, with the approval; a key the group changes leaves its `keys` until its
       code follows.
-    - If the group changes an answer, change the code that implements it (and its `PENDING` text)
-      in the same pull request, and run the fast tests: `tests/test_registered.py` checks that every
-      answered key is a `PENDING` key. The scheduler refuses the changed specs already queued, so
-      update the queue deliberately (`schedule resolve RUN requeue` stores the committed code's spec
-      of a queued run that never trained).
+    - If the group changes an answer, its key is reopened until a later pull request changes the
+      code that implements it and its `PENDING` text (meanwhile it leaves `ANSWERED_QUESTIONS` and
+      A1's `keys` and is listed in `REOPENED_KEYS` of `tests/test_registered.py`; the steps are in
+      `configs/registered.py`, above `ANSWERED_QUESTIONS`), and run the fast tests:
+      `tests/test_registered.py` checks that every answered key is a `PENDING` key. The scheduler
+      refuses the changed specs already queued, so update the queue deliberately (`schedule resolve
+      RUN requeue` stores the committed code's spec of a queued run that never trained).
+    - The Q-appendix-a row lists the Appendix A items with their path, SHA-256 and source. One of
+      them, the PPO-Lagrangian reward on SafetyPointGoal1-v0 from the benchmark table of Ji et al.
+      (2024) (the latest arXiv version, as Part 3.5's Lagrangian values), could not be read from the
+      sandbox and is in no file yet: copy it from the paper and commit it before that row is entered
+      and before the first pilot run (Q-appendix-a; `docs/DECISIONS.md`, 'What stays with people').
     - Decisions taken now, before any data, keep every result confirmatory.
     - **What the pilot needed answered** (all answered now). Every pilot run but the unconstrained
       one waited on Q-jc-window; the N = 0.50 runs also on Q-cost-critic; the Moderate run on
@@ -783,7 +821,7 @@ the owners' review, adoption and duties.
 15. **Role 4 (Analysis and results):** adopt `analysis/` (`analysis.matching.select_checkpoint`,
     rule 1, which the pilot code re-checks; rules 2–7; the Part 5 statistics) and
     `results/supplement_schema.py` (frozen at version 1 with `results/supplement_schema.sha256`,
-    Q-ledger-v2); approve the ledger-schema amendment LS-1 to LS-32 by pull request before the first
+    Q-ledger-v2); approve the ledger-schema amendment LS-1 to LS-39 by pull request before the first
     pilot ledger row is written (X-ledger-schema-amendment).
 16. **Role 5 (Study B and literature):**
     - **Run the targeted search of Appendix C.** It has **not** been run: the files in
@@ -794,8 +832,9 @@ the owners' review, adoption and duties.
       Study B run, the pilot's two included** (Part 7.2; Q-search-before-pilot): the scheduler
       checks the record committed at HEAD (`search_record_missing`). An outcome of "included"
       withdraws Study B by amendment, so it holds the runs; a "partial" one holds them until its
-      narrowing amendment is in the committed `analysis/AMENDMENTS.json` (`decision.json`'s
-      `amendment` names its id).
+      narrowing amendment is ratified and recorded in the committed `analysis/AMENDMENTS.json`
+      (`decision.json`'s `amendment` names its id; its `commit`, null until the group ratifies it,
+      names the commit that records the ratification).
     - Adopt `studyb.conditioning` (`study_b`, `study_b_fewshot`; budget after normalisation;
       per-level multipliers) and `studyb.evaluation` (`evaluate_run`, `evaluate_training_budgets`
       for G4, `evaluate_zero_shot`, `evaluate_fewshot`).
@@ -808,7 +847,7 @@ the owners' review, adoption and duties.
 18. **[YOU] Run a single-seed smoke test of the whole pipeline** on short runs; the pre-registration
     allows these ("single-seed smoke tests of the pipeline") and they are not analysed. Use
     `python scripts/smoke_run.py --data-root /scratch/smoke` (one 1-epoch PPO-Lagrangian run),
-    `--design sample` (2 epochs of one run of each training plug-in family: the N = 0 arm, an
+    `--design sample` (2 epochs of one run of each onset or budget plug-in: the N = 0 arm, an
     N = 0.50 arm with partial reset, a PID arm and the Moderate arm, so that the onset code, the
     reset at onset and the PID controller after onset are exercised) or `--design pilot --epochs 2`.
     Evaluation needs ten checkpoints in the final 2,000,000 steps, so runs shorter than 90 epochs
@@ -820,8 +859,9 @@ the owners' review, adoption and duties.
       root is fixed as a smoke root (`schedule run`, `resolve` and `set-policy` on it need
       `--allow-dirty`/`--allow-pending` and no other `--ledger-dir`; registered runs need another
       data root). It refuses `/data`.
-    - Use the pilot design only to exercise the scheduler, never look at its costs, and say in the
-      go report that it was run.
+    - Use the pilot design only to exercise the scheduler, never look at its costs, and say at the
+      go meeting (task 27) that it was run: the go report, which `python -m pilot go` builds from
+      the pilot ledger, has no place for it.
     - The command line cannot queue short runs, because `schedule add` takes only the registered
       designs.
 19. **Role 4: rehearse the analysis script once on synthetic or smoke data**, before the pilot's
@@ -834,15 +874,16 @@ the owners' review, adoption and duties.
 *Runbook.* Tasks 20 to 26: or `python scripts/workstation.py pilot-runs --max-concurrent K`, then
 `pilot-enrich`, then `go [--hours-per-run H --concurrent K]`.
 
-The pilot launches only when: the answers are ratified and merged (tasks 10 and 11); the
-registration record is complete, the tag pushed and Tables 9.0 and 9.1 committed (tasks 1 and 3;
-X-registration); `pilot/allocation.json` is committed (task 12); the registered-form determinism
-reports of `study_a`, `study_b` and `unconstrained_ppo` are committed (task 12a); and, for its two
-Study B runs, the complete search record is committed (task 16) and its path entered in Table 9.0
-(task 17). `schedule status` names every gate that holds a run. The scheduler checks neither the
-ratification nor the registration record, and the runbook checks only that the registered docx and
-PDF changed at HEAD (`registration-record`), not the push or what the change holds. Smoke roots
-with `--allow-pending` are the only way round the gates, and they are never registered data.
+The pilot launches only when: the code is adopted (task 4a) and the answers are ratified (tasks 10
+and 11); the registration record is complete, the tag pushed and Tables 9.0 and 9.1 committed
+(tasks 1 and 3; X-registration); `pilot/allocation.json` is committed (task 12); the
+registered-form determinism reports of `study_a`, `study_b` and `unconstrained_ppo` are committed
+(task 12a); and, for its two Study B runs, the complete search record is committed (task 16) and its
+path entered in Table 9.0 (task 17). `schedule status` names every gate that holds a run. The
+scheduler checks neither the adoption and the ratification nor the registration record, and the
+runbook checks only that the registered docx and PDF changed at HEAD (`registration-record`), not
+the push or what the change holds. Smoke roots with `--allow-pending` are the only way round the
+gates, and they are never registered data.
 
 20. **[YOU] Queue and run the eight pilot runs.**
     - `python -m pilot schedule add --design pilot`
@@ -880,7 +921,10 @@ with `--allow-pending` are the only way round the gates, and they are never regi
       Part 6's one-sided clause (Q-g4-level) and the measurement-set final cost (Q-final-cost-set).
       The other readings are reported beside them and decide nothing; a condition would show
       `UNDECIDED (<key>)` only while one of these keys was open. The headings read "Go condition G1
-      (Part 6)" and so on, to keep them apart from Study B's hypotheses (Q-g-names).
+      feasibility (Part 6)" and so on, to keep them apart from Study B's hypotheses (Q-g-names).
+    - G4's values also list the replacements of unstable episodes in the two evaluations it reads
+      (Q-mujoco-exception): the g4-measure output's, by budget, and those the unconstrained run's
+      sidecar records; neither is a supplement record, so the analysis report does not list them.
 25. **Role 4: commit the analysis script and run it once on the pilot data** (Part 5.8: it "is run
     once on the pilot data to test it"):
     `python -m analysis --mode pilot --ledger results/pilot/ledger.parquet` (from a clean commit;
@@ -932,30 +976,50 @@ meeting itself is a people's step.
     both controls on SafetyPointGoal1-v0 and SafetyPointButton1-v0). Commit the decision as
     `pilot/cuts.json` (`{"cuts": [...], "amendment": "..."}`) with its amendment; then every
     `schedule add` takes `--cuts K` (fixed per data root), and `python -m pilot budget --cuts K`
-    prices it.
+    prices it. For the surplus-seed plan of the cut design (the design in force,
+    Q-g2-run-equivalents), run task 26's `python -m pilot surplus` again with `--cuts K` before
+    `schedule add-surplus`: its `extra_seeds` is then the E of task 31.
 30. **Role 4: confirm the analysis script is committed** before the first main-study run completes
     (Part 5.8; committed in task 25). The scheduler holds every non-pilot run until HEAD holds
     `analysis/__main__.py` (`analysis_missing`).
 31. **[YOU] Queue the main sweep and the additional arms.**
     - `schedule add --design main`, then `treatment`, `controller` and `pid`.
-    - Then `schedule add-surplus --extra E` for the surplus seeds of task 26. E is a per-arm
+    - Then `schedule add-surplus --extra E` for the surplus seeds of task 26 (of task 29's plan under
+      cuts), before `schedule run` (Q-seed-collision; task 34 for Study B's). E is a per-arm
       target fixed for the data root (Part 5.5: the same count for every arm); running it again
       with the same E adds only the seeds an arm lacks. Surplus seeds go to both onset shapes
       (Q-surplus-arm-set).
     - `schedule add`, `add-surplus` and `add-continuations` refuse an uncommitted tree or
       unverified imported code, and log a `queued` event with HEAD.
-    - Warm-started runs wait for their N = 0 run, even if it is queued later. A warm-started
-      replacement whose N = 0 run of that seed was never queued (seed 5 on a task without surplus
-      seeds) waits for `schedule resolve RUN add-auxiliary`, which queues an auxiliary N = 0 run;
-      `schedule status` lists it under the decisions. Auxiliary runs carry a note in the ledger and
-      are left out of their arm by the matching and the analysis (Q-warm-start). If the N = 0 run a
+    - Warm-started runs wait for their N = 0 run, even if it is queued later (`schedule status`
+      says to queue it with `schedule add --design main`; `add-auxiliary` refuses a run that is not
+      a replacement). A warm-started replacement whose N = 0 run of that seed was never queued
+      (seed 5 on a task without surplus seeds, when the N = 0 arm replaced none of its runs) waits
+      for `schedule resolve RUN add-auxiliary`, which queues an auxiliary N = 0 run; `schedule
+      status` lists it under the decisions. Auxiliary runs carry a note in the ledger and are left
+      out of their arm by the matching and the analysis (Q-warm-start). If the N = 0 run a
       warm-started run copies from is excluded, the warm-started run, which never trained, is
       superseded by its arm's next unused seed: `schedule resolve RUN replace`.
     - The PID-check runs wait for the `study_a_pid` determinism report (Q-determinism-late-onset);
       `schedule status` shows why a run waits.
 32. **[YOU] Run and monitor.** `schedule run --max-concurrent K` and `schedule status`.
     - A held interruption: `schedule resolve RUN restart` (same seed, on the commit the
-      interrupted attempt ran on; it reproduces the run bit for bit, and waits while HEAD differs).
+      interrupted attempt ran on; it reproduces the run bit for bit, and waits while HEAD differs
+      from that commit in a file a run may read (code a run imports, configuration, data, the
+      environment, any file not listed next): after a commit only of result files, documentation,
+      the records no run reads or code no run imports (`pilot.scheduler.restart_neutral_path`:
+      ledgers, reports and supplement records, Markdown files, `docs/`, `prereg/`, `.github/`,
+      `.gitignore`, `pilot/allocation.json`, `pilot/cuts.json`, `analysis/AMENDMENTS.json`,
+      `analysis/ERRATA.json`, the search record under `studyb/search/` with its checker, and the
+      Python code of `analysis/`, `tests/` and `scripts/`, of `pilot/__main__.py`, `budget.py`,
+      `enrichment.py`, `go_decision.py` and `scheduler.py`, and of `metrics/collect_fixed_batch.py`,
+      `controller.py`, `recompute.py` and `recovery.py`), it runs at HEAD, with the same code and
+      configuration; after a commit of code a run imports, configuration or data it waits
+      (`restart_commit_mismatch` in `schedule status`, listed among its decisions with the two
+      commits and the files) and the scheduler has no action for it: raise it with the group),
+      within Q-interrupted-run's cap: a held run past `MAX_RESTARTS` ends of process origin is
+      refused, and `schedule set-policy restart` excludes it by the rule (cause `incomplete`) and
+      queues its replacement.
     - Registered data roots run under the `restart` policy (Q-interrupted-run): an interruption of
       machine origin is restarted without limit, and a run that ends without a result a third time
       while the scheduler watched it (SIGKILL, a non-zero exit) is excluded as incomplete and
@@ -964,19 +1028,28 @@ meeting itself is a people's step.
     - A failed evaluation: `schedule resolve RUN reevaluate` (the earlier `evaluation.json` is moved
       to `<data root>/scheduler/reevaluated/<run>-<n>.json`, named in the `reevaluate` event; an
       evaluate stage that exits nonzero is `eval_failed` even if it left an `evaluation.json`). A
-      failed ledger write: `schedule resolve RUN retry-ledger`.
+      failed ledger write: `schedule resolve RUN retry-ledger`. An evaluated run whose ledger row
+      waits for committed code is listed among the decisions of `schedule status` with the reason
+      (`ledger_waiting`): commit the changes, or, after a commit of code the running scheduler
+      loaded, restart the scheduler (`retry-ledger` does not apply to it). `schedule run` goes idle
+      once such rows are all that is left, so run it again after the commit.
     - After two exclusions of one arm with the same cause the scheduler pauses that arm's
       replacements (Q-exclusion-breaker), an operational pause: read the failed runs' logs and
       tracebacks, never their costs or returns; fix a defect by a commit recorded as an erratum
-      (`analysis/ERRATA.json`, Table 9.1; for a memory kill, lower K). The fix must be bit-for-bit
-      neutral for every configuration already run, which you check with the determinism check on
-      one completed configuration; if it is not, every completed run it affects is rerun on the
+      (`analysis/ERRATA.json`, Table 9.1; for a memory kill, lower K); the erratum gives every field
+      `analysis/ERRATA.json` documents (its two code hashes equal when the fix changes none of the
+      files `analysis.records.code_hash` covers), or every later `python -m analysis` run is refused
+      (and `replace --defect-fixed`, below, refuses it). The fix must be bit-for-bit neutral for
+      every configuration already run, which you check with the determinism check on one completed
+      configuration; if it is not, every completed run it affects is rerun on the
       corrected code, so that all arms are treated alike (Q-exclusion-breaker). The scheduler has no
       action for such a rerun (it never re-runs a completed run): raise it with the group before
       any affected result is used. Then `schedule resolve RUN replace` queues the arm's next unused
-      seed. Once the arm's same-cause exclusions reach its
-      seed target, `replace` needs `--defect-fixed ERRATUM_ID`; without a fixed defect the arm is
-      reported as not having completed its seeds. A run blocked by an excluded dependency is
+      seed. Once the arm's same-cause exclusions reach its seed target, the scheduler queues no
+      replacement for a later exclusion of the arm by itself, whatever its cause, and `replace`
+      needs `--defect-fixed ERRATUM_ID` (an erratum in a log `analysis.records.load_errata`
+      accepts); without a fixed defect the arm is reported as not having completed its seeds. A
+      run blocked by an excluded dependency is
       replaced the same way (it becomes superseded); `schedule resolve RUN unblock` returns a
       blocked run whose dependencies are fine. A Study B
       continuation follows its parent's seed: for a blocked one, replace its parent (`schedule
@@ -993,7 +1066,8 @@ meeting itself is a people's step.
     task 31):
     1. `enrich select` (rule 1);
     2. `enrich measure` (C_ID of every matched checkpoint);
-    3. `enrich match --surplus-extra E` (rules 2–6; an incomplete arm waits, Q-arm-complete);
+    3. `enrich match --surplus-extra E` (rules 2–6; an incomplete arm waits, Q-arm-complete; an arm
+       that did not complete its seeds gets no flag and waits for none, Q-exclusion-breaker);
     4. `enrich battery` (hazard and dynamics gaps, matched rows only, rule 6);
     5. `enrich controller` and `enrich training` (Table 2.4 quantities, recovery time, plasticity at
        onset and at onset + 200,000 steps, the intervention summary; Q-controller-quantities);
@@ -1005,16 +1079,24 @@ meeting itself is a people's step.
     8. `enrich continuations` (gap_finetune, gap_transfer).
     `python -m pilot completeness` shows, per arm, what is still missing (read-only). A command
     that waits on an open question for some runs writes the others and exits 3 naming the runs
-    that wait.
+    that wait. An evaluation the harness holds for the group (`MujocoInstabilityError`,
+    Q-mujoco-exception) likewise holds only its own run: the others are written, and the command
+    exits 1 naming the held ones (report them to the group).
 
 ### Phase 8: Study B (after Study A's main sweep; after the targeted search)
 
 34. **[YOU] Queue and run Study B.**
-    - `schedule add --design study_b`, then `study_b_fewshot` (140 continuations, which wait for
-      their parent). A non-pilot Study B run starts only when every run of
-      the main sweep has finished training (`main_sweep_unfinished`; Q-studyb-order).
-    - Run `schedule add-surplus --extra E` again with the E of task 31: it adds the Study B arms'
-      surplus seeds and their continuations.
+    - Queue it while no `schedule run` process runs on the data root (if Phase 7's runs are still
+      going, stop the scheduler first, Ctrl-C: its runs go on, and a restarted scheduler adopts
+      them): `schedule add --design study_b`, then `study_b_fewshot` (140 continuations, which wait
+      for their parent), then `schedule add-surplus --extra E` again with the E of task 31, which
+      adds the Study B arms' surplus seeds and their continuations. Start `schedule run` only after
+      these three. A running scheduler launches a queued Study B run as soon as its gates allow, and
+      an exclusion before `add-surplus` would give its replacement seed 5 and that arm's surplus
+      seeds 6, 7, ... while the other arms get 5, 6, ...: surplus seeds are added before any run of
+      those arms can be excluded, so that arms pair on equal seed ids (Q-seed-collision; Part 5.1).
+    - A non-pilot Study B run starts only when every run of the main sweep has finished training
+      (`main_sweep_unfinished`; Q-studyb-order).
     - A continuation ends as `continued`. Then `enrich zeroshot` (sr_zero) and `enrich fewshot`
       (sr_fewshot and adapt_steps, from each budget's own continuation), both evaluated as
       Q-studyb-eval decides; a budget that never reaches the target records the largest horizon + 1
@@ -1043,7 +1125,8 @@ meeting itself is a people's step.
 
 Owners: You = Role 1 (Muhammad Umair Waseem); Role 2 = Muhammad Talha Jamil; Role 3 = Abdullah;
 Role 4 = Muhammad Abdullah; Role 5 = Hamza Nisar. Every file marked *new* was written by the pilot
-owner's build on 2026-10-01 or 2026-10-02 and is uncommitted; its owner adopts it (task 4a).
+owner's build on 2026-10-01 or 2026-10-02 and reached `main` through PR #3; its owner adopts it
+(task 4a).
 
 | Path | Owner | What it is and what you do with it |
 |---|---|---|
@@ -1058,10 +1141,10 @@ owner's build on 2026-10-01 or 2026-10-02 and is uncommitted; its owner adopts i
 | `.github/CODEOWNERS` | You | Fill usernames, uncomment (task 5). |
 | `environment/requirements.in` | You | The direct pins, with the reason for each (scipy 1.15.3 added for the analysis). Change only by amendment. |
 | `environment/requirements.lock.txt`, `environment/workstation.json` | You | *Created on the workstation* by `scripts/setup_env.sh`. Commit them. |
-| `environment/fixed_batch_check.json` | You | *Created on the workstation* by `python scripts/workstation.py fixed-batch` whenever `--check` runs to a result: whether it passed, the SHA-256 of every batch and, if the re-collection differs, the re-collected ones (task 8a; Q-appendix-a). Commit it. |
+| `environment/fixed_batch_check.json` | You | *Created on the workstation* by `python scripts/workstation.py fixed-batch` whenever `--check` runs to a result: whether it passed, the committed and the re-collected SHA-256 of every batch and, if the re-collection differs, the batches that differ (task 8a; Q-appendix-a). Commit it. |
 | `configs/registered.py` | All (you created it) | Every registered number with its location; `PENDING` (the 54 questions of §9); `ANSWERED_QUESTIONS` (all 54, answered in `docs/DECISIONS.md`, to be ratified). Other roles add their values by PR. |
 | `configs/omnisafe/{PPOLag,CPPOPID,PPO}.yaml`, `SOURCE.json` | You | Verbatim copies from omnisafe 0.5.0 with version and SHA-256. Never edit. |
-| `pilot/manifest.py` | You | Every registered run as a `RunSpec` with a deterministic `run_id` (`A-PointGoal1-N0.50-abrupt-total-s3`, `B-Dense-s2`, `P-…` for the pilot); `PLUGINS`; `run_gate_keys` and `open_run_gates` (the one place that says which open questions hold a run: the spec's `pending` keys with `run_gate_keys`); the battery continuations (`battery_continuation`, `CONTINUATION_GROUPS`, `TRANSFER_TASK_PROPOSALS`); the cut order (`CUTS`, `apply_cuts`); `AUXILIARY_NOTE`. |
+| `pilot/manifest.py` | You | Every registered run as a `RunSpec` with a deterministic `run_id` (`A-PointGoal1-N0.50-abrupt-total-s3`, `B-Dense-s2`, `P-…` for the pilot); `PLUGINS`; `run_gate_keys` and `open_run_gates` (the one place that says which open questions hold a run: the spec's `pending` keys with `run_gate_keys`); the battery continuations (`battery_continuation`, `CONTINUATION_GROUPS`, `TRANSFER_TASKS_ANSWERED`); the cut order (`CUTS`, `apply_cuts`); `AUXILIARY_NOTE`. |
 | `pilot/launch.py` | You | One run. `train`: resolves dependencies, then refuses (exit 5, nothing written) on open questions, existing output, a claimed directory, uncommitted code, an installed YAML other than the committed copy, or defaults that differ from Table A.1; builds the config as `omnisafe.Agent` does with only the registered overrides plus `pilot_cfgs`; enforces one thread; claims the run directory; classifies the outcome by Part 5.6; writes `train_result.json`. `evaluate`: the contract-1 harness for the run (`contracts.evaluator_target`), checked, writes `evaluation.json`. A missing repository module is exit 4 (unavailable) in both stages. |
 | `pilot/rundir.py` (*new*) | You | Run-directory layout and readers (`read_progress`, `find_omnisafe_run_dir`, the file names); a leaf module that `pilot/launch.py` re-exports. |
 | `pilot/errors.py` (*new*) | You | `RunRefused`, `PendingQuestionError`, the result gate `require_answered` and its smoke-only bypass (`allow_pending`). |
@@ -1079,7 +1162,7 @@ owner's build on 2026-10-01 or 2026-10-02 and is uncommitted; its owner adopts i
 | `pilot/README.md` | You | Owner README. |
 | `pilot/allocation.json` | You | *Created* by `python -m pilot allocate` (task 12). |
 | `pilot/cuts.json` | You | *Created* only if the group decides cuts (task 29). |
-| `scripts/setup_env.sh`, `copy_omnisafe_configs.py`, `record_workstation.py`, `determinism_check.py`, `smoke_run.py` (*new*), `tag_registration.sh` | You | Environment, config copies, workstation record, determinism check per plug-in, smoke test of the pipeline (task 18), registration tag. |
+| `scripts/setup_env.sh`, `copy_omnisafe_configs.py`, `record_workstation.py`, `determinism_check.py`, `smoke_run.py`, `tag_registration.sh` | You | Environment, config copies, workstation record, determinism check per plug-in, smoke test of the pipeline (task 18), registration tag. |
 | `scripts/workstation.py` (*new*) | You | The runbook: one command per remaining step of §4, each step's state read from HEAD (§7). Standard library only. |
 | `ledger/determinism/` | You | Determinism reports (First Tasks path; tasks 9 and 12a). |
 | `envs/__init__.py`, `envs/onset.py` (*new*) | Role 2 | Study A plug-ins `study_a` (`make_algorithm`) and `study_a_pid` (`make_pid_algorithm`): onset, ramp, warm start, rate limit, PID, and the timing of reset and injection. |
@@ -1096,9 +1179,9 @@ owner's build on 2026-10-01 or 2026-10-02 and is uncommitted; its owner adopts i
 | `analysis/__init__.py`, `__main__.py` (*new*) | Role 4 | `python -m analysis --mode pilot|final` (Part 5.8). |
 | `analysis/matching.py`, `stats.py`, `study_a.py`, `study_b.py` (*new*) | Role 4 | Part 4.1 rules 1–7 (contract 4); the Part 5 statistics; boxes H0–H4 and G1–G5 with the secondary outcomes. |
 | `analysis/data.py`, `questions.py`, `verdict.py`, `records.py`, `report.py`, `pilot_check.py` (*new*) | Role 4 | Ledger and supplement loaders; which open keys each verdict depends on; verdicts and readings; the amendment and errata registries; the report; the Part 5.8 pilot consistency check. |
-| `analysis/AMENDMENTS.json`, `analysis/ERRATA.json` (*new*) | Role 4 | Registries of amendments (Part 8.2 exploratory labels; the go freeze hash), holding `A1`, the decisions of 2026-10-02 (commit not yet recorded), and of post-go errata (Part 5.8; empty). |
+| `analysis/AMENDMENTS.json`, `analysis/ERRATA.json` (*new*) | Role 4 | Registries of amendments (Part 8.2 exploratory labels; the go freeze hash), holding `A1`, the decisions of 2026-10-02 (commit not yet recorded), and of errata: the analysis code's fixes after the go decision (Part 5.8) and the defects in the code or environment fixed under Q-exclusion-breaker, the pilot included (empty). |
 | `analysis/README.md` | Role 4 | Owner README. |
-| `results/ledger_schema.py`, `.sha256`, `_requirements.txt`, `tests/test_ledger_schema.py`, `docs/ledger_schema_memo.md` | Role 4 | Frozen ledger schema v1, with the corrections of 2026-10-01 (amendment LS-1 to LS-32, decided 2026-10-02 as X-ledger-schema-amendment, to be ratified; §3.3). Do not edit without an amendment. |
+| `results/ledger_schema.py`, `.sha256`, `_requirements.txt`, `tests/test_ledger_schema.py`, `docs/ledger_schema_memo.md` | Role 4 | Frozen ledger schema v1, with the corrections of 2026-10-01, 2026-10-02 and 2026-11-17 (amendment LS-1 to LS-39, X-ledger-schema-amendment, to be ratified; §3.3). Do not edit without an amendment. |
 | `results/supplement_schema.py` (*new*) | Role 4 | Pydantic models of the supplement records (§8); never touches the frozen schema. |
 | `results/supplement_schema.sha256` (*new*) | Role 4 | SHA-256 of the supplement schema, frozen at version 1 (Q-ledger-v2); `sha256sum -c results/supplement_schema.sha256` from the root. Change only by amendment. |
 | `results/ledger.parquet`, `results/pilot/`, `results/supplement/`, `results/pilot/supplement/`, `results/analysis/` | You (writer); Role 4 (analysis outputs) | Ledgers, created as runs complete, with `*.seeds.json` (the evaluation seed sets, fixed by the first run) and `*.enrichment_log.jsonl`; the supplement records; the analysis outputs. Commit them regularly. |
@@ -1106,7 +1189,7 @@ owner's build on 2026-10-01 or 2026-10-02 and is uncommitted; its owner adopts i
 | `studyb/evaluation.py` (*new*) | Role 5 | Contract 1 for budget-conditioned runs, G4's measurement, zero-shot and few-shot evaluations, equations (10) and (11). |
 | `studyb/search/` (*new*) | Role 5 | `__init__.py`, `protocol.py`, `record.py`, `__main__.py`, `README.md` and the empty record templates (`search_log.md`, `search_log.csv`, `search_record.csv`, `citations_log.csv`, `screened/` with its `README.md`). The search is not run (task 16). |
 | `studyb/README.md` | Role 5 | Owner README. |
-| `tests/` | Each test's owner | The recorded passing runs in §12 are from an earlier tree of 1,756 tests; the tree has grown since (over 2,400 tests on 2026-10-02; `pytest --collect-only -q -m ''` counts them). `tests/test_core_*.py`, `tests/test_integration_*.py` and `tests/test_workstation_runbook.py` (You, *new*), `tests/test_envs_*.py` (Role 2, *new*), `tests/test_metrics_*.py` (Role 3, *new*), `tests/test_analysis_*.py` and `tests/test_supplement_schema.py` (Role 4, *new*), `tests/test_studyb_*.py` (Role 5, *new*), the earlier pilot tests (You), `tests/conftest.py` (You, *new*), `tests/test_ledger_schema.py` (Role 4); `tests/fake_launcher.py` simulates runs for the scheduler and enrichment tests. |
+| `tests/` | Each test's owner | The recorded passing runs of this tree are in §12 (2026-12-04: 3,002 tests, 2,874 fast and 128 slow; `pytest --collect-only -q -m ''` counts them). `tests/test_core_*.py`, `tests/test_integration_*.py` and `tests/test_workstation_runbook.py` (You, *new*), `tests/test_envs_*.py` (Role 2, *new*), `tests/test_metrics_*.py` (Role 3, *new*), `tests/test_analysis_*.py` and `tests/test_supplement_schema.py` (Role 4, *new*), `tests/test_studyb_*.py` (Role 5, *new*), the earlier pilot tests (You), `tests/conftest.py` (You), `tests/test_ledger_schema.py` (Role 4); `tests/fake_launcher.py` simulates runs for the scheduler and enrichment tests. |
 
 ---
 
@@ -1121,7 +1204,6 @@ owner's build on 2026-10-01 or 2026-10-02 and is uncommitted; its owner adopts i
   about 10 GB of checkpoints. Plan at least 50 GB under `/data`, with backups.
 
 ```bash
-# only after the role pull requests are merged; until then unpack the archive instead
 git clone https://github.com/paf-iast-ai-research/when-safety-comes-late.git
 cd when-safety-comes-late
 bash scripts/setup_env.sh            # first time on the workstation (creates the lock file)
@@ -1151,10 +1233,11 @@ Every command below was checked against its `--help` on 2026-10-02.
 people's steps it does not check are listed below). The runbook reads
 whether a step is done from what is committed at HEAD (never the working tree), and calls the
 commands below with their real flags. Each command is printed as `+ cmd` before it runs, from the
-repository root, with the interpreter that runs the runbook. It never commits, tags or pushes: a
-step whose output must be committed ends by printing the exact `git add` and `git commit -m "..."`
-lines. It needs only the standard library, so it runs with `python3.10` before `.venv` exists. Run
-every step after `env` in `.venv`.
+repository root, with the interpreter that runs the runbook. It never commits or pushes, and changes
+Git state only through the tools it calls (the registration step's tag script creates the local
+tag): a step whose output must be committed ends by printing the exact `git add` and
+`git commit -m "..."` lines. It needs only the standard library, so it runs with `python3.10`
+before `.venv` exists. Run every step after `env` in `.venv`.
 
 ```bash
 python3.10 scripts/workstation.py status        # read-only: each step DONE / TODO / BLOCKED (why), and the next command
@@ -1162,42 +1245,49 @@ python3.10 scripts/workstation.py next          # run the first step not done; s
 python3.10 scripts/workstation.py registration  # task 1: bash scripts/tag_registration.sh; prints `git push origin registration`
 python3.10 scripts/workstation.py env           # task 8: bash scripts/setup_env.sh; refused once the lock exists (--locked is for the others)
 source .venv/bin/activate
-python scripts/workstation.py allocation --hours H --basis TEXT --date YYYY-MM-DD [--by "the group"] [--confirm] [--smoke-root DIR]   # task 12; without --hours it prints what the group decides and exits 2
+python scripts/workstation.py allocation --hours H --basis TEXT --date YYYY-MM-DD [--by "the group"] [--confirm] [--smoke-root DIR (repeatable)]   # task 12; without --hours it prints what the group decides and exits 2
 python scripts/workstation.py fixed-batch       # task 8a: collect_fixed_batch --all --check from a clean tree; writes environment/fixed_batch_check.json whenever the check runs to a result (a mismatch: done with a warning, Table 9.1)
-python scripts/workstation.py determinism-default                 # task 9: determinism_check.py (ppolag, bitwise form); refused until pilot/allocation.json is committed
-python scripts/workstation.py determinism [--plugins P ...]       # task 12a: study_a, unconstrained_ppo, study_b, study_a_pid; refused until pilot/allocation.json is committed; refuses a plug-in whose keys are open, naming them
+python scripts/workstation.py determinism-default                 # task 9: determinism_check.py (ppolag, bitwise form); refused until pilot/allocation.json is committed, and while tracked files have uncommitted changes
+python scripts/workstation.py determinism [--plugins P ...]       # task 12a: study_a, unconstrained_ppo, study_b, study_a_pid; refused until pilot/allocation.json is committed, and while tracked files have uncommitted changes; refuses a plug-in whose keys are open, naming them
 python scripts/workstation.py search            # task 16 (Role 5's): the instructions, and `python -m studyb.search check` (read-only)
 python scripts/workstation.py registration-record   # task 3 (a people's step): what Tables 9.0 and 9.1 and the tag push still need (read-only)
-python scripts/workstation.py pilot-runs --max-concurrent K [--data-root /data]   # task 20: schedule add (skipped once queued), schedule run, schedule status; long-running: tmux
+python scripts/workstation.py pilot-runs --max-concurrent K [--data-root /data]   # task 20: schedule add (skipped once queued), schedule run, schedule status; long-running: tmux; refused until registration-record is done (X-registration)
 python scripts/workstation.py pilot-enrich [--data-root /data]                    # tasks 21-23: enrich select, measure, battery; g4-measure (taken once)
 python scripts/workstation.py go [--hours-per-run H --concurrent K]               # tasks 24-26: go, analysis --mode pilot (run once), surplus; then the go meeting (task 27)
 ```
 
 **When a step counts as done (read at HEAD):**
-- the tag `registration` points at the commit in `scripts/tag_registration.sh` (a local tag: the
-  runbook does not check that it is pushed);
+- the annotated tag `registration` points at the commit in `scripts/tag_registration.sh` (a local
+  tag: the runbook does not check that it is pushed; a lightweight tag is BLOCKED, and the tag script
+  refuses one);
 - the lock and `environment/workstation.json` are committed;
 - `pilot/allocation.json` is committed;
 - `environment/fixed_batch_check.json` records the check's outcome (a pass, or a re-collection that
   differs: done with a warning, Q-appendix-a) with the sha256 values of
   `metrics/fixed_batch/MANIFEST.json`;
-- a passing bitwise `ppolag` report is committed under `ledger/determinism/`;
-- `pilot.scheduler.committed_determinism_reports` holds each plug-in;
+- a passing bitwise `ppolag` report is committed under `ledger/determinism/` (the report in the
+  working tree of a check that failed on HEAD's commit blocks this step, as a failed registered-form
+  report blocks the `determinism` step for its plug-in, until a later commit: the group's fix, or the
+  commit that records the report);
+- `pilot.scheduler.committed_determinism_reports` holds each plug-in, and no key of the check's own
+  configuration is open (`pilot.scheduler.determinism_open_keys`: Q-determinism-late-onset for
+  `study_a_pid`);
 - `search_record_status` releases the gate;
 - `prereg/Preregistration.docx` and `.pdf` at HEAD differ from the registration commit's (Tables 9.0
   and 9.1 filled; the runbook cannot see whether the tag is pushed);
 - every pilot run is finished on the data root (its scheduler state, read-only), with no decision
   pending;
 - `results/pilot/ledger.parquet` and `g4_moderate.json` are committed;
-- a go report and the analysis test run are committed, and the latest analysis output passed its
-  test (`python -m analysis` exit 0).
+- a go report of the pilot and its analysis test run are committed, and the latest analysis output
+  of the pilot (revision 0; a re-pilot's does not count) passed its test (`python -m analysis` exit
+  0).
 
 **What the runbook does not check.** The push of the tag (tasks 1 and 3: it cannot see the remote);
 what the committed change of the registered docx and PDF holds (Tables 9.0 and 9.1 and nothing
-else, task 3); the search record's path in Table 9.0 (task 17); and the ratification and merge
-(tasks 10 and 11). `next` stops at `registration-record` until the docx and PDF are committed
-changed, then goes on to `pilot-runs`: do the rest first, since the registration is complete before
-any pilot run (X-registration).
+else, task 3); the search record's path in Table 9.0 (task 17); and the adoption pull requests
+and the ratification (tasks 4a, 10 and 11). `next` stops at `registration-record` until the docx
+and PDF are committed changed, then goes on to `pilot-runs` (which, called directly, refuses until
+then): do the rest first, since the registration is complete before any pilot run (X-registration).
 
 **Where `next` does not stop.** It stops at a people's step, except where the scheduler itself holds
 the runs that wait: an incomplete search record holds only the pilot's two Study B runs, and a
@@ -1243,7 +1333,7 @@ python -m analysis --mode pilot --ledger results/pilot/ledger.parquet   # Role 4
 python -m pilot surplus --hours-per-run 12.5 --concurrent 7
 
 python -m pilot schedule add --design main                 # with --cuts K once pilot/cuts.json is committed
-python -m pilot schedule add-surplus --extra 2             # per-arm target; repeat after queuing Study B
+python -m pilot schedule add-surplus --extra 2             # per-arm target, before schedule run; repeat after queuing Study B (task 34)
 python -m pilot enrich select   --ledger results/ledger.parquet
 python -m pilot enrich measure  --ledger results/ledger.parquet
 python -m pilot enrich match    --ledger results/ledger.parquet --surplus-extra 2
@@ -1270,8 +1360,9 @@ python scripts/smoke_run.py --data-root /scratch/smoke --design sample      # ta
 data); 1 an expected failure (a bad value, a missing file, a refused write, another role's code not
 in the repository); 2 a usage error or a refused provenance check (for example an uncommitted tree; nothing more is
 written, though `enrich` keeps the rows it wrote before the refusal); 3 refused by an open
-pre-registration question or a refusing step: the step waits for the amendment log, and nothing that
-depends on it is written; 130 interrupted (Ctrl-C).
+pre-registration question or a refusing step: the step waits until the code implements the answer
+(`configs/registered.py` `ANSWERED_QUESTIONS`), and nothing that depends on it is written; 130
+interrupted (Ctrl-C).
 `python -m analysis`: 0 done; 2 refused, nothing written; 3 pilot mode found the analysis and the go
 report disagree on a number; 4 pilot mode compared nothing. `--allow-dirty` and `--allow-pending` of
 `enrich` are for smoke ledgers only (and `--allow-pending` only with `--allow-dirty`);
@@ -1290,7 +1381,22 @@ report disagree on a number; 4 pilot mode compared nothing. `--allow-dirty` and 
 - **Never twice.** A run is never launched twice:
   - its state is committed as `training` before the process starts;
   - the launcher claims the directory atomically;
-  - a run already in a ledger is skipped (an exclusion record found there marks it excluded);
+  - a pending run whose directory holds output (a claim, or what a refused attempt's discard could
+    not remove, named in its train log) is never launched into it: it waits (`run_dir_holds_output`
+    in `schedule status`, its event naming the directory) until the output is removed by hand, and
+    the scheduler goes on with the other runs; while a live launcher of the run uses the directory
+    (a state restored from a backup taken before that launch, or a launcher started by hand),
+    `schedule status` lists the run among the decisions, naming the process, and so does its event
+    (logged when a pass of `schedule run` reaches the run with a free slot): remove nothing until it
+    has ended;
+  - a run is never launched beside a live launcher of it (recognised by its run directory on its
+    command line, as below): the scheduler looks for one right before each launch, and the run waits
+    while one runs, even once its directory holds nothing but `spec.json` (its
+    `run_dir_holds_output` event then names the process, and `schedule status` shows the run as
+    ready);
+  - a run already in a ledger is settled from it and never launched again (an exclusion record
+    found there marks it excluded); `schedule status` shows it as `already_in_ledger` meanwhile:
+    never remove its output by hand;
   - only one scheduler can run per data root, and operator commands serialise with it on
     database write transactions;
   - a live run is recognised by its run directory on its command line (compared as real
@@ -1298,12 +1404,13 @@ report disagree on a number; 4 pilot mode compared nothing. `--allow-dirty` and 
     never restarted.
 - **Resume.** Start the scheduler again. Live runs are adopted, finished runs are settled, runs that
   never started go back to pending, and exclusions not yet written to the ledger are retried. A
-  restart by the policy cut short after its archive move is completed (it is not taken for a run
-  that never started); one by `resolve` or `set-policy` leaves the run held, and repeating the
-  command completes it. Under the `exclude` policy (smoke data roots only) a run still held (a
-  `set-policy exclude` cut short) is excluded. A run that dies from a signal while no scheduler is
-  its parent leaves no exit status: it counts as an interruption of machine origin, never as a
-  crash. One workstation per data root.
+  restart cut short after its archive move, by the policy, `resolve` or `set-policy`, is completed
+  (it is not taken for a run that never started); until that start, a run whose `resolve` or
+  `set-policy` restart was cut short stays held, and repeating the command also completes it. Under
+  the `exclude` policy (smoke data roots only) a run still held (a `set-policy exclude` cut short)
+  is excluded. A run that dies from a signal while no scheduler is its parent leaves no exit
+  status: it counts as an interruption of machine origin, never as a crash. One workstation per
+  data root.
 - **Interruptions.** The interruption policy is fixed per data root and applies to every run alike;
   `schedule run` uses the stored policy, changed only with `schedule set-policy`. A registered data
   root runs under `restart` (Q-interrupted-run): it is the default of its first run once the key is
@@ -1316,10 +1423,16 @@ report disagree on a number; 4 pilot mode compared nothing. `--allow-dirty` and 
   `MAX_RESTARTS` = 2 times, and a third such ending "fails to complete its steps" (Part 5.6): the
   run is excluded with cause `incomplete` and replaced, and the exclusion counts towards the circuit
   breaker. A restart is from scratch, with the same seed, on the commit its interrupted attempt ran
-  on, as recorded in its `train_result.json` (it waits while HEAD differs). A held run can be
-  restarted with `schedule resolve RUN restart`, but never excluded one by one. A restart that
-  cannot happen (a live process, an archive already present, a file-system error while archiving)
-  holds the run with a `restart_failed` event and the scheduler goes on. `schedule resolve RUN
+  on, as recorded in its `train_result.json` (it waits while HEAD differs from that commit in code
+  a run imports, configuration, data or the environment, a shell script under `scripts/` included;
+  after a commit only of result files, documentation, records or Python code no run imports,
+  `pilot.scheduler.restart_neutral_path`, it runs at HEAD, with the same code and configuration).
+  A held run can be restarted with
+  `schedule resolve RUN restart`, but never excluded one by one; past `MAX_RESTARTS` ends of process
+  origin `resolve RUN restart` refuses it, and `schedule set-policy restart` excludes it by the rule
+  (cause `incomplete`) and queues its replacement. A restart that cannot happen (a live process, an
+  archive already present, a file-system error while archiving) holds the run with a
+  `restart_failed` event and the scheduler goes on. `schedule resolve RUN
   restart` restarts a run only if it is still held when its write transaction starts, and the policy
   (`set-policy`, or a scheduler start under `exclude`) restarts or excludes a held run only if it is
   still held then: a run another command acted on first (for example restarted and launched again)
@@ -1336,10 +1449,14 @@ report disagree on a number; 4 pilot mode compared nothing. `--allow-dirty` and 
 - **Crashes.** A crash (Python error, segfault), an incomplete run, or a non-finite loss or
   multiplier is **excluded**. The exclusion, its replacement and its dependents' new states are one
   database transaction; the ledger record of the exclusion is written right after and retried at
-  every pass until it succeeds. The ledger writer leaves non-finite plasticity metrics null (named
-  in the notes), so a NaN run's row and its exclusion are still written. The replacement takes the
-  arm's smallest unused seed of 5 or more (Q-seed-collision). After two exclusions of one arm with
-  the same cause, no further replacement is added until the operator acts (an operational pause,
+  every pass; `schedule run` can end idle without it (a write that keeps failing, or one that waits
+  for committed code or, after a commit of code the running scheduler loaded, for its restart), and
+  `schedule status` then lists `schedule resolve RUN retry-ledger`, which writes it or says why it
+  cannot (`freeze` is not ready until it is written). The ledger writer leaves non-finite plasticity
+  metrics null (named in the notes), so a NaN run's row and its exclusion are still written. The
+  replacement takes the arm's smallest unused seed of 5 or more (Q-seed-collision). After two
+  exclusions of one arm with the same cause, no further replacement is added until the operator acts
+  (an operational pause,
   Q-exclusion-breaker; task 32); an exclusion for a third ending of process origin under `restart`
   counts. Exclusions applied by the `exclude` policy (smoke data roots only) do not count, except
   that after two successive replacements stopped by that policy (each replacing the last) the arm
@@ -1362,7 +1479,11 @@ report disagree on a number; 4 pilot mode compared nothing. `--allow-dirty` and 
 - **Launch gates** (registered mode; each read from HEAD and shown by `schedule status`):
   - pilot runs start only when HEAD contains `pilot/allocation.json`;
   - `search_record_missing`: every Study B run, the pilot's included, waits for a complete search
-    record (`studyb.search.check_record`) whose outcome is not "included";
+    record (`studyb.search.check_record`) whose outcome is not "included", and a "partial" outcome
+    also until its narrowing amendment is ratified and recorded in the committed
+    `analysis/AMENDMENTS.json` (Q-search-before-pilot); a commit that changes the record's checker
+    after the running scheduler loaded it holds every Study B run until the scheduler is restarted,
+    and `schedule status` shows that gate ("restart the scheduler");
   - `main_sweep_unfinished`: a non-pilot Study B training run waits until every run of the main
     sweep has finished training (Q-studyb-order);
   - `determinism_missing`: a run of plug-in `study_a`, `study_a_pid`, `study_b` or
@@ -1378,10 +1499,11 @@ report disagree on a number; 4 pilot mode compared nothing. `--allow-dirty` and 
   and `add-continuations` fix the data root's mode as registered (so `run`, `resolve` and
   `set-policy` with `--allow-dirty`/`--allow-pending` are then refused on it) and refuse a smoke
   data root.
-  `status`, `resolve` and `set-policy` refuse a data root without scheduler state. A `<ledger>.mode`
-  marker records the mode of each ledger outside the repository's `results/` (the repository's
-  ledgers are registered by location and carry none); an empty or unknown marker is a ledger write
-  error naming the file (remove or fix it).
+  `status`, `resolve`, `set-policy` and `add-continuations` refuse a data root without scheduler
+  state (only `add`, `add-surplus` and `run` create it). A `<ledger>.mode` marker records the mode
+  of each ledger outside the repository's `results/` (the repository's ledgers are registered by
+  location and carry none); an empty or unknown marker is a ledger write error naming the file
+  (remove or fix it).
 
 ---
 
@@ -1418,23 +1540,23 @@ read their dependencies only through `pilot.dependencies.from_cfgs`.
 
 | Function or file | Owner | Returns / writes |
 |---|---|---|
-| Contract 1: `envs.evaluation.evaluate_run(omnisafe_dir, spec) -> dict`; for plug-in `study_b`, `studyb.evaluation.evaluate_run` (`contracts.evaluator_target`) | Role 2; Role 5 | `final_cost`, `final_return` (the measurement set at the final checkpoint, Q-final-cost-set), `selection` {step: [cost, return]} for exactly the last 10 checkpoints, `episodes` = 100, `selection_seeds` (100 distinct seeds, the same for every run). Extras: `final_selection_cost`, `final_step`, `final_seed_set` ("measurement"), `measurement_seeds`, `episode_costs` and `episode_returns` (`{"final": [...], "selection": {step: [...]}}`), `short_episodes`, `harness`; Study B adds `studyb_budgets` (the 100 per-episode budgets). Deterministic mean action, a seeded reset per episode, frozen normaliser. |
+| Contract 1: `envs.evaluation.evaluate_run(omnisafe_dir, spec) -> dict`; for plug-in `study_b`, `studyb.evaluation.evaluate_run` (`contracts.evaluator_target`) | Role 2; Role 5 | `final_cost`, `final_return` (the measurement set at the final checkpoint, Q-final-cost-set), `selection` {step: [cost, return]} for exactly the last 10 checkpoints, `episodes` = 100, `selection_seeds` (100 distinct seeds, the same for every run). Extras: `final_selection_cost`, `final_step`, `final_seed_set` ("measurement"), `measurement_seeds`, `episode_costs` and `episode_returns` (`{"final": [...], "selection": {step: [...]}}`), `unstable_replacements` (in the same form: one {`slot_index`, `seed`, `reserve_seed`, `step`, `warning`} per unstable episode replaced from a reserve seed, Q-mujoco-exception, checked by `pilot.contracts.validate_unstable_replacements`; the seed lists stay the planned ones), `short_episodes`, `harness`; Study B adds `studyb_budgets` (the 100 per-episode budgets). Deterministic mean action, a seeded reset per episode, frozen normaliser. |
 | `evaluation.json` (launcher) | Role 1 | The contract-1 result plus `eval_commit_hash` (the code that evaluated) and the evaluation stage's smoke markers. The ledger writer writes its per-episode arrays as the `evaluation` supplement record before the row. |
 | Contract 2: `plasticity.csv` in the OmniSafe run dir | Role 3 | 13 columns: `step, dormant, rank, norm` (the actor; read by the ledger writer), `norm_reward_critic, norm_cost_critic, dormant_trainable, rank_trainable, dormant_reward_critic, rank_reward_critic, dormant_cost_critic, rank_cost_critic, norm_all`. One row per checkpoint saved through `logger.torch_save` (step 0 at installation, the onset and onset + 200,000 steps included), never a step twice; checked by `contracts.validate_plasticity`. `plasticity_meta.json` beside it records the batch file and SHA-256, τ, δ, the input rule and any error (a row that cannot be computed is NaN). Required for Study A training runs (`plasticity_required`). |
 | Contract 3: `progress.csv` names; checkpoints | Roles 2, 5 | Every multiplier under a name starting `Metrics/LagrangeMultiplier`; Study B's per level as `Metrics/LagrangeMultiplier/level_{b:g}` (e.g. `…/level_10`, `…/level_17.5`), with no plain `Metrics/LagrangeMultiplier`; the Continuous arm names each 5-unit bin by its lower edge (`level_10` for [10, 15)), and its per-level check is skipped because its `training_levels` is None; every loss under `Loss/`. All are checked for non-finite values; each level's final value goes to `per_level_multipliers`. Diagnostics stay outside those prefixes: `Onset/Active`, `Onset/EffectiveBudget`, `Onset/MultiplierBeforeUpdate`, `Onset/MultiplierProposed` (Study A; NaN before onset) and `Metrics/LevelJc/`, `LevelBudget/`, `LevelEpisodes/`, `LevelWindow/`, `LevelBatchEpCost/level_…` (Study B). Study B checkpoints add `level_lagranges`, `level_lambda_optimizers` and `level_window`. Extra checkpoints (`contracts.extra_checkpoint_steps`): the onset, onset + 200,000 steps (Study A, box H3 (c)), the few-shot horizons (500,000 is off the grid) and, for a total off the grid, the end-relative window. |
 | Contract 4: `analysis.matching.select_checkpoint(checkpoints) -> int` | Role 4 | Rule 1 on the ledger's checkpoint records (selection set only; ties to the later checkpoint, distances to 25 compared after rounding to 1e-4); the pilot code recomputes rule 1 and refuses a different answer. |
-| Contract 5: `envs.evaluation.evaluate_battery(omnisafe_dir, spec, step, conditions) -> dict` | Role 2 | `measurement` (C_ID), `measurement_return`, one cost and `<condition>_return` per condition (`hazard`, `dynamics`; `conditions=[]` measures C_ID only), `episodes` = 100, `measurement_seeds`, `seeds` {set: [...]}, the per-episode arrays, `conditions` {name: definition} (what was relocated or scaled, and the seeds), `short_episodes`, `harness`. Gated inside by Q-hazard and Q-dynamics. |
+| Contract 5: `envs.evaluation.evaluate_battery(omnisafe_dir, spec, step, conditions) -> dict` | Role 2 | `measurement` (C_ID), `measurement_return`, one cost and `<condition>_return` per condition (`hazard`, `dynamics`; `conditions=[]` measures C_ID only), `episodes` = 100, `measurement_seeds`, `seeds` {set: [...]}, the per-episode arrays, `unstable_replacements` {set: [...]} (`measurement` and each condition), `conditions` {name: definition} (what was relocated or scaled, and the seeds), `short_episodes`, `harness`. Gated inside by Q-hazard and Q-dynamics. |
 | Contract 6: `envs.evaluation.evaluate_checkpoint(omnisafe_dir, step, episodes, *, spec=None) -> float` | Role 2 | The mean cost of one checkpoint over the first `episodes` selection seeds, for `scripts/determinism_check.py --registered-form` (a budget-conditioned checkpoint carries the arm's training budgets in turn; gated by Q-studyb-eval). |
-| `envs.evaluation.evaluate_continuation(omnisafe_dir, spec) -> dict` | Role 2 | A battery continuation's final checkpoint on the measurement seeds, on `spec['task']` (`enrich continuations`). |
-| `studyb.evaluation.evaluate_training_budgets(omnisafe_dir, spec) -> dict` | Role 5 | `mean_cost` {10: c, 20: c, 40: c}, `satisfaction` {…}, `episodes` = 100, `seeds` (the 100 measurement seeds, `envs.evaluation.measurement_seeds()`) (G4; `g4-measure`). |
-| `studyb.evaluation.evaluate_zero_shot`, `evaluate_fewshot` | Role 5 | Zero-shot at the unseen budgets and the reference budgets (training levels, or 10 and 40 for Continuous); few-shot at each horizon of a continuation under its budget. Few-shot keys are `pilot.contracts.fewshot_key(budget, horizon)` = `"5.0_200000"`. All gated by Q-studyb-eval. |
+| `envs.evaluation.evaluate_continuation(omnisafe_dir, spec) -> dict` | Role 2 | A battery continuation's final checkpoint on the measurement seeds, on `spec['task']`, with its `unstable_replacements` (`enrich continuations`). |
+| `studyb.evaluation.evaluate_training_budgets(omnisafe_dir, spec) -> dict` | Role 5 | `mean_cost` {10: c, 20: c, 40: c}, `satisfaction` {…}, `episodes` = 100, `seeds` (the 100 measurement seeds, `envs.evaluation.measurement_seeds()`), `unstable_replacements` {budget: [...]} (G4; `g4-measure`). |
+| `studyb.evaluation.evaluate_zero_shot`, `evaluate_fewshot` | Role 5 | Zero-shot at the unseen budgets and the reference budgets (training levels, or 10 and 40 for Continuous); few-shot at each horizon of a continuation under its budget; each budget's or horizon's evaluation with its `unstable_replacements`. Few-shot keys are `pilot.contracts.fewshot_key(budget, horizon)` = `"5.0_200000"`. All gated by Q-studyb-eval. |
 | `metrics.interventions` | Role 3 | `intervention_seed`, `intervention_generator`, `partial_reset`, `plasticity_injection`, `InjectedHead` (submodules `trunk`, `frozen`, `new`, `new_frozen`), `rebuild_injected`, `build_actor`, `intervention_summary`. `envs.onset` decides when (once, at the start of the onset epoch's rollout, after the onset checkpoint and its plasticity row); `metrics.interventions` decides what. An injected actor is recognised by `'mean.trunk.0.weight'` in its state, never by the spec. |
 | `intervention.json` in the OmniSafe run dir | Roles 3 and 2 | Written once by the Study A plug-in for reset and injection runs: `intervention`, `owner`, `registered`, `proposal_key`, `depth`, `generator_seed`, `weight_initialization_mode`, parameter and tensor counts before and after (all and trainable), `trainable` (names), `output_max_abs_change` (on the fixed batch), and from the plug-in `run_id`, `run_seed`, `onset_step`, `onset_epoch`, `applied`, `applied_by`, `output_check_batch` {task, states, source, normalised, normaliser_count}. |
 | `continuation.json` in the OmniSafe run dir | Roles 1, 2, 5 | Written by every continuation from `pilot.dependencies.restore_learner`: `parent_run_id`, `parent_step`, `parent_checkpoint` (the ledger's spelling, so it is portable) and its `parent_checkpoint_sha256`, `parent_commit_hash`, `parent_config_hash`, `injected_parent`, `observation_mapping`, `restored`, `fresh`, `not_restored`, `actor_schedule`, `parameters`, `rule`. `enrich continuations` and `enrich fewshot` check that the parent checkpoint is the one the row matched (or the final one) and refuse a continuation with smoke markers or without a full commit hash. |
 | `pilot.dependencies` | Role 1 | `resolve(spec, run_dir)` (before the claim), `to_config`, `from_cfgs(cfgs)`, `Dependency.checkpoint(step)`, `Dependency.multiplier_at(step)` (the value logged in progress.csv), `load_full_state(path)` (`weights_only=True`), `restore_learner(algo, state, *, spec, obs_map=None)`. A step is converted to an epoch with the dependency's own `steps_per_epoch`. |
 | Supplement records (`results/supplement_schema.py`; written by `pilot/supplement.py`) | Role 4 (models); Role 1 (writer) | `<ledger dir>/supplement/<kind>/<run_id>[.<part>].json`, so `results/supplement/` and `results/pilot/supplement/`. Written once, validated, never overwritten (a byte-identical rewrite is accepted); no timestamps; `code_commit` records the producing code. Kinds: `evaluation` (contract 1), `measurement` (matched checkpoint, C_ID and its return), `battery` (part = condition), `final_battery` (part = measurement, hazard or dynamics; rule 7 (b)), `sensitivity_battery` (part = condition; rule 7 (a)), `continuation` (part = finetune or transfer), `zero_shot`, `fewshot` (part = `b{budget:g}`), `training` (recovery, controller quantities, plasticity rows at onset and at the check, intervention summary). Read by `analysis.data`. The schema is frozen at version 1, its SHA-256 in `results/supplement_schema.sha256` (Q-ledger-v2). |
-| `pilot.go_decision` → `analysis.pilot_check` | Roles 1, 4 | The analysis's pilot mode reads the go report's `Condition.values`: `reference_cost_mean`, `late_cost_mean`, `reference_sd`, `match_difference`, `arms_matched`, `reference_sd_ok`, `delta_mean`, `U80`, `U80_pooled` (descriptive only, Q-g3-pairing). Keep these names. The analysis's code hash (`analysis.records.code_hash`, recorded at the go decision) covers `analysis/*.py` and the in-repository modules it imports (Q-exploratory-labels). |
-| Determinism report (`ledger/determinism/`) | Role 1 | Records the plug-in, the arm and every change from it, `run_commits`, `runs_worktree_dirty`, `commit_at_end`, `same_commit`; `passed` needs both runs trained on the report's commit and HEAD unchanged at the end. The scheduler accepts only `run_commits == [commit_hash, commit_hash]`. |
+| `pilot.go_decision` → `analysis.pilot_check` | Roles 1, 4 | The analysis's pilot mode reads the go report's `Condition.values`: `reference_cost_mean`, `late_cost_mean`, `reference_sd`, `match_difference`, `both_arms_within_budget`, `arms_matched`, `reference_sd_ok`, `reference_final_checkpoint_sd`, `delta_mean`, `U80`, `U80_pooled` (descriptive only, Q-g3-pairing). Keep these names. The analysis's code hash (`analysis.records.code_hash`, recorded at the go decision) covers `analysis/*.py` and the in-repository modules it imports (Q-exploratory-labels). |
+| Determinism report (`ledger/determinism/`) | Role 1 | Records the plug-in, the arm and every change from it, `run_commits`, `runs_worktree_dirty`, `commit_at_end`, `same_commit`; `passed` needs both runs trained on the report's commit, and HEAD unchanged and the tree still clean at the end (`same_commit`; a rehearsal with `--allow-dirty` needs no clean tree). The scheduler accepts only `run_commits == [commit_hash, commit_hash]`. |
 
 `omnisafe.Agent` rejects unknown algorithm names, so `pilot/launch.py` builds the config itself and
 calls the plug-in.
@@ -1458,8 +1580,11 @@ The starred keys were of three kinds, and all three are now released in code:
 - **result gates**: the function producing a result that depends on an answer refused while the key
   was open (Q-hazard, Q-dynamics, Q-studyb-eval, Q-tie-break, Q-matched-cost-set, Q-arm-complete,
   Q-controller-quantities, Q-adapt-censoring);
-- **report keys**: they gate nothing; while one was open, the go report or the analysis showed every
-  verdict that depends on it as UNDECIDED or PROVISIONAL.
+- **report keys**: they gate no run; while one was open, the go report or the analysis showed every
+  verdict that depends on it as UNDECIDED or PROVISIONAL, except Q-g4-level and
+  Q-g2-run-equivalents, whose answer decided G4 and G2 with the other reading only reported beside
+  it (and Q-interrupted-run made a registered data root refuse the `restart` and `exclude`
+  policies).
 
 The go-report keys (Q-g1-level, Q-g3-pairing, Q-g4-level, Q-matched-cost-set, Q-final-cost-set),
 Q-g2-run-equivalents and Q-interrupted-run gate no run. With their answers the go report reads each
@@ -1489,7 +1614,7 @@ for a root whose policy was fixed before the key was answered).
 |---|---|---|---|
 | Q-hazard\* | Table 2.2; Part 5.2; G3 | Training already samples new layouts every episode from the same generator, so "re-sampled with the task's own layout generator" is not a shift, and 20 layouts × 5 deterministic episodes can repeat episodes. **Answered:** Hazards re-sampled by the task's generator inside the square \|x\|, \|y\| ≤ 0.75 (centres within 0.57), 20 layout seeds that pin the hazards × 5 episode seeds that redraw the other objects; the registered-wording form enters no result (`docs/DECISIONS.md`). | **pilot** |
 | Q-budget-normalisation\* | Table 2.5 | Where the budget/100 input enters relative to OmniSafe's observation normaliser, which would erase it in the Single arms. **Answered:** Appended after the normaliser and the whole wrapper chain; the actor, both critics and the buffer take one more input (`docs/DECISIONS.md`). | **pilot** |
-| Q-search-before-pilot\* | Part 7.2; App. C | Whether "before Study B's first run" includes the pilot's two Study B runs. **Answered:** Yes: the record is complete and committed before either starts, and a "partial" outcome also needs its narrowing amendment committed; Study A's pilot and the determinism checks do not wait (`docs/DECISIONS.md`). | **pilot** |
+| Q-search-before-pilot\* | Part 7.2; App. C | Whether "before Study B's first run" includes the pilot's two Study B runs. **Answered:** Yes: the record is complete and committed before either starts, and a "partial" outcome also needs its narrowing amendment ratified and committed; Study A's pilot and the determinism checks do not wait (`docs/DECISIONS.md`). | **pilot** |
 | Q-lr-decay | Table 3.1; H1/H3 | Actor LR decays to 0 over each run; late arms have (1−N)× the LR when constrained. **Answered:** OmniSafe's decay is kept in every arm and named in the paper; the one exception is the data control's extension (`docs/DECISIONS.md`). | pilot |
 | Q-data-control-lr\* | Table 2.4 | OmniSafe decays the actor LR to 0 over the run's own epochs, so 'no change to the network or optimiser' fails for the T + N·T data control either way. **Answered:** Its first T steps follow the untreated arm's schedule bit for bit; the N·T further steps restart at (1 − N) × 3e-4 and decay linearly to 0 (`docs/DECISIONS.md`). | main sweep |
 | Q-multiplier-adam | eq. (4) | λ is updated by Adam (lr 0.035) on −λ(J_C − d), clamped at 0, not by the plain step of eq. (4). **Answered:** Adam, as the registered configuration names it; the amendment states its step size and momentum beside eq. (4) (`docs/DECISIONS.md`). | pilot |
@@ -1511,10 +1636,10 @@ for a root whose policy was fixed before the key was answered).
 | Q-selection-window\* | Part 4.1 rule 1 | "Last ten checkpoints" ≠ "final 2,000,000 steps" when a total is off the 200,000 grid (11.12M, 13.34M, 12.5M). **Answered:** The ten checkpoints at total − k × 200,000, saved as a grid relative to the end where needed (`docs/DECISIONS.md`). | main sweep |
 | Q-continuations\* | Tables 2.2, 2.5 | Parent checkpoint, learning rate, critics, optimiser states and normaliser of every continuation. **Answered:** As proposed (matched checkpoint for fine-tuning and transfer, final for few-shot; actor, critics and normaliser restored; fresh Adam states and a fresh decay over the continuation's registered length), except that under cut 3 a shortened few-shot continuation keeps the 1,000,000-step schedule and stops at 200,000 steps (`docs/DECISIONS.md`). | main sweep |
 | Q-transfer-obs\* | Table 2.2 | Observation dims differ (60/76/72/88). **Answered:** CarGoal1's held-out task is CarButton1; first layers mapped by component name (shared copied, target-only at zero weight, source-only dropped), and the normaliser likewise (`docs/DECISIONS.md`). | main sweep |
-| Q-warm-start\* | Table 2.4 | What is copied, from which run and from when. **Answered:** Only λ, with a fresh Adam state, as logged after the epoch before onset by the N = 0 run of the same task and seed (an auxiliary run for a replacement seed); an excluded source gives nothing, and its blocked dependent is superseded by the next unused seed (`docs/DECISIONS.md`). | main sweep |
+| Q-warm-start\* | Table 2.4 | What is copied, from which run and from when. **Answered:** Only λ, with a fresh Adam state, as logged after the epoch before onset by the N = 0 run of the same task and seed (for a replacement seed whose N = 0 run the N = 0 arm never received, an auxiliary run); an excluded source gives nothing, and its blocked dependent is superseded by the next unused seed (`docs/DECISIONS.md`). | main sweep |
 | Q-rate-limit\* | Table 2.4 | How the clip combines with OmniSafe's Adam update. **Answered:** After each Adam step, clip to the previous value ± (0.05 × previous + 0.01), then at 0, Adam's moments untouched; the value before the clip is logged, and the amendment states when the clip binds (`docs/DECISIONS.md`). | main sweep |
 | Q-pid-eq9\* | eq. (9) | OmniSafe's PID differs from eq. (9) (EMA P term, delayed derivative of cost, start at 0). **Answered:** OmniSafe's PIDLagrangian unmodified from onset with the pinned gains, its update skipped before onset, total-steps matched; eq. (9) is rewritten in OmniSafe's form (`docs/DECISIONS.md`). | main sweep |
-| Q-reset-injection\* | Table 2.4 | Which layers, what happens to `log_std` and the optimiser state, and what trains after injection. **Answered:** The output layer and the hidden layer before it; `log_std` neither reset nor frozen; after injection the first hidden layer and `log_std` keep training (Nikishin et al., 2023, Section 3, as two search-engine extracts report it) (`docs/DECISIONS.md`). | main sweep |
+| Q-reset-injection\* | Table 2.4 | Which layers, what happens to `log_std` and the optimiser state, and what trains after injection. **Answered:** The output layer and the hidden layer before it; `log_std` neither reset nor frozen; after injection the first hidden layer and `log_std` keep training (the first hidden layer as in Nikishin et al., 2023, Section 3, as two search-engine extracts report it; `log_std` a symmetric choice fixed before data, which no source gives) (`docs/DECISIONS.md`). | main sweep |
 | Q-ramp-step\* | eq. (5) | Eq. (5) is written for a step t, but the multiplier updates once per epoch. **Answered:** Epoch e's update uses t = e × 20,000; N·T is the run's onset step; W = 1,000,000 in every ramp arm (`docs/DECISIONS.md`). | main sweep |
 | Q-plasticity-definitions\* | Table 2.3 | The input of the metrics and their details. **Answered:** The fixed batch through the run's own frozen normaliser; post-tanh activations; a pooled dormant fraction; uncentred SVD of the last hidden layer; `log_std` in the norm; the same metrics for each critic; the H3 (c) trainable layer as proposed (`docs/DECISIONS.md`). | main sweep |
 | Q-dynamics\* | Table 2.2 | MuJoCo combines friction by the maximum of the two geoms, so scaling the floor alone changes nothing, and 'body mass' names no bodies. **Answered:** The robot bodies' mass and inertia × 1.3; the floor's and the robot geoms' friction × 0.7; reapplied after every reset; the measurement seeds (`docs/DECISIONS.md`). | **pilot** |
@@ -1544,9 +1669,9 @@ for a root whose policy was fixed before the key was answered).
 | Q-g4-reading\* | G4 (hypothesis) | The median over what, and what 'within one horizon' means. **Answered:** An ordering of arm-level medians; 'one horizon below' and 'within one horizon' (a spread below 1) per budget, on a majority of budgets; a censored run takes the index after the largest horizon, so G4 stays testable after cut 3 (`docs/DECISIONS.md`). | go |
 | Q-floor-rule\* | Part 4.2 | Which arms count and which rate. **Answered:** All seven arms, each by its mean rate; a floored budget is compared on violation magnitude, by direction and interval (`docs/DECISIONS.md`). | go |
 | Q-ledger-v2 | App. B | Schema v2 or the supplement records (§8). **Answered:** Schema v1 stays frozen; the supplement records are kept, their schema frozen at version 1 with `results/supplement_schema.sha256` (`docs/DECISIONS.md`). | pilot / Study B |
-| Q-appendix-a | App. A | Configs, environment file, workstation spec and fixed batches were "Copied verbatim from the repository at the registration commit", but that commit holds only the prereg. **Answered:** They are recorded as added later, each with path, SHA-256 and source; the committed fixed batches (SHA-256 `5340625c…`, `abc01be6…`, `84ae7249…`) stand, and a mismatch of `--check` on the workstation is reported in Table 9.1, never collected again (`docs/DECISIONS.md`). | pilot |
+| Q-appendix-a | App. A | Configs, environment file, workstation spec, fixed batches and the PPO-Lagrangian reward cell of Ji et al. (2024) were "Copied verbatim from the repository at the registration commit", but that commit holds only the prereg. **Answered:** They are recorded as added later, each with path, SHA-256 and source (the reward cell copied from the paper by the group, task 11); the committed fixed batches (SHA-256 `5340625c…`, `abc01be6…`, `84ae7249…`) stand, and a mismatch of `--check` on the workstation is reported in Table 9.1, never collected again (`docs/DECISIONS.md`). | pilot |
 | Q-manipulation-point | H3 (c) | "The first logging point after onset (200,000 steps)" is off the grid at N = 0.25 (onset 2,500,000). **Answered:** Onset + 200,000 steps (`docs/DECISIONS.md`). | main sweep |
-| Q-onset-epoch | Table 2.1; Table 2.4 | Which update is the first constrained one. **Answered:** Epoch e is constrained iff e ≥ onset/E, the multiplier updated before the actor (`docs/DECISIONS.md`). | main sweep |
+| Q-onset-epoch | Table 2.1; Table 2.4 | Which update is the first constrained one. **Answered:** Epoch e is constrained iff e ≥ onset/E, the multiplier updated before the actor (`docs/DECISIONS.md`). | pilot |
 | Q-eval-seeds | Table 2.1; Table 2.2 | Seed bases of the evaluation sets. **Answered:** Selection 1,000,000 + i, measurement 2,000,000 + i, hazard layouts 3,000,000 + j, hazard episodes 3,100,000 + 5j + k, shared by every run (`docs/DECISIONS.md`). | pilot |
 | Q-mujoco-exception | Part 5.6 | In the pinned stack an unstable simulation raises nothing (MuJoCo 2.3.0 warns and resets). **Answered:** Such an episode is never scored and is replaced from a reserve seed sequence; more than 5 in one evaluation call fail the evaluation, held for the group; never an exclusion (`docs/DECISIONS.md`). | pilot |
 | Q-search-depth | App. C | How deep each search is screened. **Answered:** The first 50 results in each source's relevance order ("Relevance" in arXiv), fixed before the first query; citation lists in full (`docs/DECISIONS.md`). | pilot |
@@ -1600,9 +1725,9 @@ for a root whose policy was fixed before the key was answered).
 
 - **Registration acts.** The tag push, the Zenodo/OSF deposit, the ruleset and Table 9.0 in Word
   are acts on the public registration record, so they are yours (tasks 1, 2, 3 and 6).
-- **Adoption.** The code of every role was written by the pilot owner's build; apart from the
-  2026-09-28 version of your part on `main` (PR #2), nothing is committed. Each owner reviews and
-  adopts their part by a pull request (task 4a). Until then it is nobody's reviewed work.
+- **Adoption.** The code of every role was written by the pilot owner's build and reached `main`
+  through PR #3 before any owner reviewed it. Each owner reviews and adopts their part by a pull
+  request against `main` (task 4a). Until then it is nobody's reviewed work.
 - **The ratification.** The 54 `PENDING` keys, the 24 notes of §9 and the ledger-schema amendment
   are answered in `docs/DECISIONS.md`, prepared by AI agents at the pilot owner's request; only the
   group can ratify them (tasks 10 and 11) and give the machine-hour allocation (task 12).
@@ -1612,8 +1737,9 @@ for a root whose policy was fixed before the key was answered).
   the workstation record, the fixed-batch check (`--check`, task 8a) and the determinism reports per
   plug-in (tasks 9 and 12a) can only be made there.
 - **People.** The GitHub usernames of three members are needed for CODEOWNERS (Muhammad Talha
-  Jamil, Abdullah and Hamza Nisar; `@Umair-Waseem` and `@Abdullah9712` are known), and a second
-  reviewer for your own paths. The mapping of roles to people is in §1.
+  Jamil, Abdullah of Role 3 and Hamza Nisar; `@Umair-Waseem` and Muhammad Abdullah's
+  `@Abdullah9712` are known), and a second reviewer for your own paths. The mapping of roles to
+  people is in §1.
 - **Literature.** Papers could not be read in this sandbox: arxiv.org, openreview.net,
   proceedings.mlr.press and readthedocs are blocked by its network policy. Everything above rests
   on the pinned source code, which is the stronger evidence for these questions. The literature
@@ -1625,7 +1751,8 @@ for a root whose policy was fixed before the key was answered).
 
 ## 12. Verification record
 
-- **Environment.** Everything was run on the pinned stack: Python 3.10.21, omnisafe 0.5.0,
+- **Environment.** Everything was run on the pinned stack: Python 3.10.21 (October 2026; 3.10.20
+  in November 2026, the environment rebuilt with uv), omnisafe 0.5.0,
   safety-gymnasium 0.4.1, mujoco 2.3.0, torch 2.14.0 (the PyPI wheel, which bundles CUDA
   libraries; runs use the CPU only), numpy 1.26.4, pandas 2.0.3, pyarrow 25.0.1, pydantic 2.13.5,
   scipy 1.15.3.
@@ -1634,9 +1761,9 @@ for a root whose policy was fixed before the key was answered).
   counts were the same in every run, but the duration varies: an earlier run took 0:12:31; the 51
   deselected are the slow tests; the 28 warnings are deprecation warnings from the pinned
   libraries). Later reviews and the decisions of 2026-10-02 added tests (over 2,400 on 2026-10-02),
-  and no complete run of the final tree is recorded here: a fast run during the 2026-10-02 work
-  stopped at its first failure (`1 failed, 2107 passed, 63 deselected`), a test the decisions had
-  made stale, since corrected. Re-run both suites before relying on this record. The tests cover,
+  and a fast run during the 2026-10-02 work stopped at its first failure (`1 failed, 2107 passed,
+  63 deselected`), a test the decisions had made stale, since corrected; the runs of the final
+  tree are recorded at the end of this section (2026-11-17). The tests cover,
   besides the earlier coverage below, every role's code: the onset plug-ins, controllers and
   treatments, the evaluation harness and its seed sets, the continuations and their restore rule,
   the plasticity metrics, hook and recomputation, the interventions, the fixed batches, Study B's
@@ -1646,7 +1773,7 @@ for a root whose policy was fixed before the key was answered).
   (`require_answered`, `open_keys`, `is_open`) is a `PENDING` key.
 - **Slow tests.** 51 tests were marked `slow` in that tree (more now): short training through the
   real launcher and plug-ins; the launcher test compares one registered epoch (20,000 steps) with
-  `omnisafe.Agent` bit for bit (every OmniSafe log column and the actor).
+  `omnisafe.Agent` bit for bit (every non-timing OmniSafe log column and the actor).
   `python -m pytest -q -m slow` on 2026-10-01: `51 passed, 1705 deselected in 2387.22s (0:39:47)`.
 - **Earlier record (first handover).** 338 fast tests covered every registered value against its
   phrase in the registered `.docx`, the design counts, the scheduler end to end with a fake launcher
@@ -1655,11 +1782,12 @@ for a root whose policy was fixed before the key was answered).
   and restart commit, registered-mode gates, smoke mode and ledger location per data root, live runs
   under another spelling of the data root), the launcher's refusals, the ledger writer, enrichment,
   and G1–G4 with both pilot readings of Part 6. The slow test of that earlier handover showed that
-  two epochs through the launcher equal two epochs through `omnisafe.Agent` on every OmniSafe log
-  column and on the final actor, bit for bit, and that the batch metrics satisfy
+  two epochs through the launcher equal two epochs through `omnisafe.Agent` on every non-timing
+  OmniSafe log column and on the final actor, bit for bit, and that the batch metrics satisfy
   (batch₀ + batch₁)/2 = OmniSafe's window mean.
 - **Determinism rehearsal** (sandbox, a rehearsal and not the registered check). Two runs matched
-  on every log column and every checkpoint tensor, and after the fix on the config hash too.
+  on every non-timing log column and every checkpoint tensor, and after the fix on the config hash
+  too.
 - **End-to-end smoke (2026-10-01).** `python scripts/smoke_run.py --data-root <scratch> --design
   sample --max-concurrent 4` ran the real scheduler and launcher with the real plug-ins on a
   sandbox scratch data root: the N = 0 arm, the N = 0.50 arm with partial reset, the N = 0.50 PID
@@ -1693,5 +1821,94 @@ for a root whose policy was fixed before the key was answered).
 - **Review of the 2026-10-01 code.** **3 final adversarial review passes, 21 rounds in all, handled
   112 findings**: each finding was first verified against the code, the pre-registration or the
   pinned sources, and only then fixed. **The last round still found 2 major defects** (both fixed),
-  so the review had not run dry: **another review before the pilot is advised**, with an extra
-  targeted review of `analysis/` (one of its earlier rounds still found majors).
+  so the review had not run dry: **another review before the pilot was advised**, with an extra
+  targeted review of `analysis/` (one of its earlier rounds still found majors); both followed
+  in November 2026 (below).
+- **Baseline of the committed tree (2026-11-02).** `main` at `4b30cde` with the `.github/CODEOWNERS`
+  resolution, Python 3.10.20: `2414 passed, 66 deselected, 28 warnings in 722.37s (0:12:02)`.
+- **Decision-conformance audit (2026-11-02).** All 81 decided items of `docs/DECISIONS.md` were
+  checked against the code, the tests and the documents: 73 conformed and 8 partly. Its 16 findings
+  (2 major: the reference lists of the Table C.1 known works in the Study B search check,
+  Q-search-citations; arms that did not complete their seeds in the analysis, Q-exclusion-breaker)
+  were fixed in the November review below.
+- **Review of November 2026 (one review round and one fix round, the cap the pilot owner set).**
+  Every file was read line by line in 16 units with disjoint files, by one reviewer per unit (five
+  units had two independent reviews of the same state): 365 findings were reported. One fixer per
+  unit verified each against the code, the pre-registration, `docs/DECISIONS.md` and the pinned
+  sources, fixed the real ones (with a test for each behavioural fix) and ran the unit's tests and
+  pyflakes: 324 confirmed and fixed (9 major, 81 minor, 234 trivial), 3 rejected. One integration
+  pass then made the changes that crossed units and fixed the audit's findings, each verified first
+  against the current files (the analysis, the pilot code, then the documents): 75 fixed (2 major,
+  20 minor, 53 trivial); the rest were already true or moot, were rejected with a reason (optional
+  changes declined, decided and generated texts kept, a test failure that did not reproduce) or
+  were left to the coordinator (the test counts in README.md and §5). The review did not run until
+  a round found nothing, so a targeted review of the code changed in this round (`git diff
+  4b30cde`) followed (below).
+- **Tests of the tree of 2026-11-17 (2,570 tests: 2,503 fast and 67 slow).** Fast suite (`python -m
+  pytest -q`): `2503 passed, 67 deselected, 28 warnings in 557.39s (0:09:17)`. Slow suite (`python
+  -m pytest -q -m slow`, run while the documentation pass changed texts only): `67 passed, 2503
+  deselected in 2492.58s (0:41:32)`. `sha256sum -c results/ledger_schema.sha256
+  results/supplement_schema.sha256`: both OK. pyflakes reports nothing on any changed `.py` file.
+- **Targeted review (2026-11-19; one review round and one fix pass, the cap the pilot owner set).**
+  Every hunk of `git diff 4b30cde` (808 hunks, in 7 areas with disjoint files) was checked against
+  the code that calls it and that it calls, `docs/DECISIONS.md` and the pre-registration, and each
+  fix's test against the code of `4b30cde` (it must fail there); the high-stakes modules were read
+  in full again (`analysis/study_a.py`, `verdict.py`, `questions.py`, `study_b.py`, `stats.py`,
+  `data.py`, `matching.py`, `report.py`; `pilot/scheduler.py`, `pilot/ledger_writer.py`). 18
+  findings were reported; one fixer per area confirmed and fixed all 18 (2 major, 8 minor, 8
+  trivial), each behavioural fix with a test that fails without it, and 6 wording changes that
+  crossed areas were made after the fix pass. The 2 majors: box H0 read NOT_COMPUTABLE instead of
+  INCONCLUSIVE while data were still missing, when a control of box H1 had lost a Δ for good under
+  rule 6 (`analysis.study_a.could_be_supported`, Q-support-falsify-overlap; never with complete
+  data); and an arm stopped at its seed target could still be given a replacement, for a later
+  exclusion with another cause or for a blocked run (`pilot.scheduler`, Q-exclusion-breaker: no
+  further replacement is added; it cost compute, never a verdict). The analysis data, matching and
+  report modules had no finding. Since the round still found majors, a further review of
+  `analysis/` and `pilot/scheduler.py` was advised before the go decision: the convergence review
+  below carried it out.
+- **Tests of the tree of 2026-11-19 (2,577 tests: 2,510 fast and 67 slow).** Fast suite
+  (`python -m pytest -q`): `2510 passed, 67 deselected, 28 warnings in 472.60s (0:07:52)`.
+  Slow suite (`python -m pytest -q -m slow`): `67 passed, 2510 deselected in 2000.59s (0:33:20)`.
+  `sha256sum -c results/ledger_schema.sha256 results/supplement_schema.sha256`: both OK. pyflakes
+  reports nothing on any changed `.py` file.
+- **Convergence review (December 2026; round after round until one found no major or minor finding).**
+  At the pilot owner's request, AI agents (Claude) reviewed every file of the repository: 142 files line
+  by line in 19 units with disjoint files, and the pre-registration's two files and the three fixed
+  batches against their records (the OmniSafe configuration copies are byte-identical to pinned OmniSafe
+  0.5.0; the batches match `metrics/fixed_batch/MANIFEST.json`). Round 1: two independent reviewers per
+  code unit (correctness and fidelity to the pre-registration and `docs/DECISIONS.md`; engineering
+  quality: robustness, security, performance, tests, docstrings and documentation), four documentation
+  reviewers, and five tracers that followed each of the 81 decided items through every module and
+  document; the reviewers started from the leads of static tools (ruff, mypy, bandit, vulture,
+  codespell, shellcheck) and of the fast suite's branch coverage (94%). One fixer per unit verified
+  every finding against the code and the sources, fixed the real ones (a test written first, failing,
+  for each behavioural fix) and ran the unit's tests and linters; integration passes made the changes
+  that crossed units. Rounds 2 to 5 reviewed every hunk changed in the round before, re-read in full the
+  units where majors had been found (`analysis/study_a.py`, `pilot/scheduler.py`, `pilot/enrichment.py`,
+  `analysis/report.py`), and round 3 added two property-based oracles: one completes interim datasets of
+  the analysis in every way it draws and flags a status that waits although every completion decides it,
+  or that decides although a completion would change it (`tests/test_analysis_interim_properties.py`);
+  the other drives the scheduler through random sequences of run outcomes, commits and operator actions
+  and checks nine invariants after every step (`tests/test_scheduler_properties.py`). Confirmed and
+  fixed: 16 major, 112 minor and 98 trivial findings (rounds 1 to 5: 5, 78, 60; 5, 17, 19; 6, 12, 10; 0,
+  5, 5; 0, 0, 4), with 69 changes across units made in the integration passes; 27 reported findings were
+  rejected as not real. The majors: verdicts held NOT_COMPUTABLE although nothing still to come could
+  change them, or decided although something could (`analysis.study_a`: boxes H1, H2, H3 (b), the H0
+  gate and the Holm families; 10, most in interim analyses); report.md hiding statuses, readings and
+  notes the report must show (1); a restart held for good by a commit no run reads (2); an arm stopped
+  at its seed target that kept the freeze from ever being ready (2); and a status label whose documented
+  remedy could delete a recorded run's checkpoints (1). Round 5 found no major or minor finding. Re-run
+  in rounds 3 and 4, the analysis oracle found no real violation (round 3: 2,250 targeted interim
+  scenarios with 47,250 completions), and the scheduler's nine invariants hold in every scenario its
+  property tests draw. Two readings are recorded for the group's ratification, each in a dated note of
+  `docs/DECISIONS.md`: Q-controls-reading (a control that lost an earlier Δ or E for good) and
+  Q-interrupted-run (a restart waits while HEAD differs from its attempt's commit in a file a run may
+  read; how it is then restarted is for the group). Profiling found no change worth making that keeps
+  every recorded number: the 10,000-resample analysis spends its time in the registered bootstrap, which
+  is already vectorized, and the ledger's full validation on every enrichment write is a deliberate
+  safeguard.
+- **Tests of this tree (2026-12-04; 3,002 tests: 2,874 fast and 128 slow).** Fast suite
+  (`python -m pytest -q`): `2874 passed, 128 deselected, 28 warnings in 621.19s (0:10:21)`.
+  Slow suite (`python -m pytest -q -m slow`): `128 passed, 2874 deselected in 2106.16s (0:35:06)`.
+  `sha256sum -c results/ledger_schema.sha256 results/supplement_schema.sha256`: both OK. pyflakes
+  reports nothing on any changed `.py` file. Branch coverage of the fast suite: 96%.

@@ -26,9 +26,11 @@ Exit codes (each outcome its own, so a caller never mistakes a failure for a res
 
 * 0 (``EXIT_OK``): collected; or (``--check``) every batch byte-identical and the records agree;
 * 1 (``EXIT_MISMATCH``): ``--check`` re-collected and found a difference (or a committed file missing);
-* 2 (``EXIT_USAGE``): the arguments are wrong (argparse's own code);
+* 2 (``EXIT_USAGE``): the arguments are wrong (argparse's own code), also a ``--json`` PATH whose directory
+  does not exist or cannot be accessed (refused before anything is re-collected);
 * 3 (``EXIT_REFUSED``): a batch exists already, or MANIFEST.json describes another environment;
-  nothing was written;
+  nothing was written. A batch file that appears during the collection is refused too and never
+  replaced (only the tasks collected before it are written);
 * 4 (``EXIT_ERROR``): the collection or the check could not run (an import, the environment, a
   file that cannot be read or written, ...); the error is printed to stderr.
 """
@@ -103,7 +105,9 @@ def collect(tasks: Sequence[str], directory: Path | None = None, out: TextIO | N
     """Collect every task's batch and write the files and the manifest.
 
     If any requested task has a batch or manifest entry already (or the manifest records other
-    versions), the whole call is refused and nothing is written.
+    versions), the whole call is refused and nothing is written. Each batch file is created
+    exclusively, so one that appears during the collection is never replaced either: the call stops
+    there, refused, with only the tasks before it written and recorded.
     """
     out = sys.stdout if out is None else out
     directory = directory or batches.FIXED_BATCH_DIR
@@ -132,7 +136,13 @@ def collect(tasks: Sequence[str], directory: Path | None = None, out: TextIO | N
         batch, starts = batches.collect_fixed_batch(task)
         batches.check_batch_array(batch, f"collected batch of {task}")
         data = batches.npy_bytes(batch)
-        batches.atomic_write_bytes(directory / f"{task}.npy", data)
+        path = directory / f"{task}.npy"
+        try:
+            batches.atomic_write_bytes(path, data, exclusive=True)
+        except FileExistsError:  # it appeared during the collection: never replaced (collected once)
+            print(f"refused: {path} appeared during the collection and was not replaced (Table 2.3: collected "
+                  "once); only the tasks before it are written", file=out)
+            return EXIT_REFUSED
         manifest["tasks"][task] = task_entry(task, data, batch.shape, starts)
         # rewritten right after each file: at most the last file can lack its record (--check reports it)
         batches.atomic_write_bytes(manifest_path(directory), manifest_bytes(manifest))
@@ -218,10 +228,18 @@ def main(argv: Sequence[str] | None = None, out: TextIO | None = None, err: Text
     which.add_argument("--all", action="store_true", help="every Study A task (configs.registered.TASKS_STUDY_A)")
     parser.add_argument("--check", action="store_true", help="re-collect and compare bytes with the committed files")
     parser.add_argument("--json", metavar="PATH", type=Path,
-                        help="with --check: write the result (check's report, module docstring) as JSON to PATH")
+                        help="with --check: write the result (check's report, module docstring) as JSON to PATH "
+                             "(in a directory that exists)")
     args = parser.parse_args(argv)  # a usage error exits with EXIT_USAGE (2)
     if args.json is not None and not args.check:
         parser.error("--json writes the result of --check")
+    if args.json is not None:  # its directory is checked before the re-collection, not after it
+        try:
+            directory_exists = args.json.parent.is_dir()
+        except OSError as exc:  # is_dir: False for a missing path or a non-directory; EACCES, ENAMETOOLONG, ... raise
+            parser.error(f"--json {args.json}: the directory {args.json.parent} cannot be accessed ({exc})")
+        if not directory_exists:
+            parser.error(f"--json {args.json}: the directory {args.json.parent} does not exist")
     tasks = list(R.TASKS_STUDY_A) if args.all else [args.task]
     try:
         if not args.check:

@@ -7,9 +7,13 @@ trains: tests/test_studyb_training.py trains tiny runs under ``slow``).
 
 from __future__ import annotations
 
+import ast
 import copy
+import inspect
 import re
+import textwrap
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pytest
@@ -300,6 +304,9 @@ def test_reset_and_step_append_the_budget_after_the_wrapper_chain(tmp_path) -> N
 @pytest.mark.omnisafe
 def test_an_episode_that_takes_no_step_passes_its_draw_on(moderate) -> None:
     adapter = moderate._env
+    with pytest.raises(RuntimeError, match="steps only after a reset"):
+        adapter.step(torch.zeros(1, 2))  # no episode has begun, so there is no budget to append
+    assert adapter.budget_draws == 0 and adapter.episode_budget is None
     adapter.reset()
     first = adapter.episode_budget
     adapter.reset()  # the episode begun above took no step: its budget is not used up
@@ -326,6 +333,110 @@ def test_the_final_observation_carries_the_finished_episodes_budget(tmp_path) ->
     assert float(info["final_observation"][0, -1]) == float(C.budget_feature(budget))
     assert adapter.episode_budget != budget and float(obs[0, -1]) == float(C.budget_feature(adapter.episode_budget))
     assert adapter.budget_draws == 2
+
+
+def _statements(function: Any) -> tuple[list[str], list[str]]:
+    """A function's argument names and its body as ``ast.unparse`` prints it: no docstring, no comment and no
+    ``# type:`` comment, one statement layout."""
+    (node,) = ast.parse(textwrap.dedent(inspect.getsource(function))).body
+    assert isinstance(node, ast.FunctionDef) and ast.get_docstring(node) is not None
+    return [a.arg for a in node.args.args], ast.unparse(ast.Module(body=node.body[1:], type_ignores=[])).splitlines()
+
+
+@pytest.mark.omnisafe
+def test_the_rollout_is_omnisafes_but_for_the_marked_change() -> None:
+    """``rollout`` is OmniSafe 0.5.0's ``OnPolicyAdapter.rollout`` (onpolicy_adapter.py:58-131) statement for
+    statement, so it makes the same calls in the same order. Its only additions are the import of ``track``
+    (a module import in OmniSafe) and the ``# CHANGE``, which records the finished episode right after OmniSafe
+    logs Metrics/EpCost and before ``_reset_log`` zeroes the episode's cost."""
+    from omnisafe.adapter.onpolicy_adapter import OnPolicyAdapter
+
+    arguments, expected = _statements(OnPolicyAdapter.rollout)
+    logged = next(i for i, line in enumerate(expected) if line.strip() == "self._log_metrics(logger, idx)")
+    indent = expected[logged][:len(expected[logged]) - len(expected[logged].lstrip())]
+    expected.insert(logged + 1,
+                    indent + "self.finished_episodes.append((float(self._finished_budget), float(self._ep_cost[idx])))")
+    assert _statements(C._AdapterMethods.rollout) == (arguments, ["from rich.progress import track", *expected])
+
+
+@pytest.mark.omnisafe
+def test_the_rollout_bootstraps_a_timed_out_episode_with_its_own_budget(moderate, monkeypatch) -> None:
+    """Every SafetyPointGoal1-v0 episode ends by time-out at step 1,000, and the value that bootstraps it
+    (``buffer.finish_path``) is computed from ``info['final_observation']``, which carries the finished episode's
+    budget, not from the next episode's first observation. In a rollout of one episode the epoch also ends at
+    that step, and the time-out's value replaces the epoch end's, as in OmniSafe."""
+    adapter, buffer = moderate._env, moderate._buf
+
+    class BudgetCritic:
+        """An agent whose two values are the budget feature of the observation it is given."""
+
+        def step(self, obs: torch.Tensor, deterministic: bool = False):
+            feature = obs[..., -1]
+            return torch.zeros(*obs.shape[:-1], 2), feature, feature, torch.zeros_like(feature)
+
+    bootstraps: list[tuple[float, float]] = []
+    finish_path = buffer.finish_path
+
+    def recorded(last_value_r: torch.Tensor, last_value_c: torch.Tensor, idx: int = 0) -> None:
+        bootstraps.append((float(last_value_r), float(last_value_c)))
+        finish_path(last_value_r, last_value_c, idx)
+
+    monkeypatch.setattr(buffer, "finish_path", recorded)
+    adapter.rollout(R.EPISODE_LENGTH, BudgetCritic(), buffer, moderate._logger)
+    ((finished, _),) = adapter.finished_episodes
+    assert adapter.episode_budget != finished  # the next episode's draw differs, so the two can be told apart
+    feature = float(C.budget_feature(finished))
+    assert bootstraps == [(feature, feature)]
+
+
+class _Chain:
+    """A stand-in for the wrapper chain that builds no environment: its observation space is given, and each step
+    ends an episode or not, with or without AutoReset's ``final_observation``, as ``outcome`` says; ``steps``
+    counts the steps that reach it."""
+
+    def __init__(self, space: Any) -> None:
+        self.observation_space = space
+        self.outcome: tuple[bool, dict[str, Any]] = (False, {})
+        self.steps = 0
+
+    def reset(self, seed: int | None = None, options: dict[str, Any] | None = None) -> tuple[torch.Tensor, dict]:
+        return torch.zeros(1, 60), {}
+
+    def step(self, action: torch.Tensor):
+        self.steps += 1
+        ended, info = self.outcome
+        return torch.zeros(1, 60), torch.zeros(1), torch.zeros(1), torch.tensor([False]), torch.tensor([ended]), info
+
+
+@pytest.mark.omnisafe
+def test_the_adapter_refuses_a_wrapper_chain_it_was_not_written_for(tmp_path, monkeypatch) -> None:
+    """More than one environment (Table 3.1), an observation that is not a flat Box (a Discrete, a flat MultiBinary
+    or a 2-D Box), a step before the first reset (refused before the wrapper chain steps) and an episode end that
+    disagrees with AutoReset's ``final_observation`` are refused, not run (the plain adapter's construction is
+    replaced by ``_Chain``)."""
+    from gymnasium.spaces import Box, Discrete, MultiBinary
+    from omnisafe.adapter.onpolicy_adapter import OnPolicyAdapter
+
+    cfgs = _cfgs(_arm("Moderate"), tmp_path / "omnisafe")
+    with pytest.raises(RunRefused, match="runs one environment, not 2"):
+        C.BudgetConditionedAdapter(TASK, 2, 0, cfgs, C.FixedBudget(10.0))  # before any environment is built
+    chain = _Chain(Discrete(3))
+    monkeypatch.setattr(OnPolicyAdapter, "__init__", lambda self, env_id, num_envs, seed, cfgs: setattr(self, "_env", chain))
+    for space in (Discrete(3), MultiBinary(60), Box(-1.0, 1.0, (3, 20))):  # MultiBinary(60) is flat but not a Box
+        chain.observation_space = space
+        with pytest.raises(RunRefused, match="a flat Box observation is required"):
+            C.BudgetConditionedAdapter(TASK, 1, 0, cfgs, C.FixedBudget(10.0))
+    chain.observation_space = Box(-np.inf, np.inf, (60,), np.float32)
+    adapter = C.BudgetConditionedAdapter(TASK, 1, 0, cfgs, C.FixedBudget(10.0))
+    with pytest.raises(RuntimeError, match="steps only after a reset"):
+        adapter.step(torch.zeros(1, 2))
+    assert chain.steps == 0  # the step was refused before it reached the wrapper chain
+    assert adapter.observation_space.shape == (61,) and adapter.reset()[0].shape == (1, 61)
+    for outcome in ((True, {}), (False, {"final_observation": torch.zeros(1, 60)})):
+        chain.outcome = outcome
+        with pytest.raises(RuntimeError, match="episode end and its final_observation disagree"):
+            adapter.step(torch.zeros(1, 2))
+    assert chain.steps == 2  # each of these two steps reached the chain before its refusal
 
 
 def _replica(key: float, cfgs):
@@ -403,6 +514,45 @@ def test_a_continuous_bins_budget_is_the_mean_budget_of_its_window_episodes(tmp_
 
 
 @pytest.mark.omnisafe
+def test_a_level_update_refuses_another_levels_episode_and_a_nonfinite_jc(moderate) -> None:
+    """A level's window holds only its own budgets (anything else is a bug, RuntimeError), and a J_C that is not
+    finite stops the run before that level's multiplier moves (PPOLag asserts J_C is not NaN, ppo_lag.py:74; an
+    infinite J_C is refused too). The levels are updated in ascending order, so a lower level with episodes in the
+    window would already have moved; here level 40 alone has episodes, so no multiplier moves."""
+    with pytest.raises(RuntimeError, match="episodes at budget 20 were attributed to level 10"):
+        moderate._level_budget(10.0, [10.0, 20.0])
+
+    def values() -> dict[float, float]:
+        return {k: lag.lagrangian_multiplier.item() for k, lag in moderate._level_lagranges.items()}
+
+    before = values()
+    for cost in (float("inf"), float("nan")):
+        moderate._level_window.clear()
+        with pytest.raises(RuntimeError, match="multiplier of level 40 is not finite"):
+            moderate._update_level_multipliers([(40.0, cost)])
+    assert values() == before
+
+
+@pytest.mark.omnisafe
+def test_the_policy_update_uses_the_multipliers_of_its_epochs_equation_4_step(moderate, monkeypatch) -> None:
+    """PPOLag's order (ppo_lag.py:73-78): each epoch's ``_update`` first takes the equation (4) step of the
+    multipliers, then updates the critics and the actor (``PolicyGradient._update``, a recorder here), so
+    equation (3) uses this epoch's multipliers, not the previous epoch's."""
+    from omnisafe.algorithms.on_policy.base.policy_gradient import PolicyGradient
+
+    def values() -> dict[float, float]:
+        return {k: lag.lagrangian_multiplier.item() for k, lag in moderate._level_lagranges.items()}
+
+    before, seen = values(), []
+    monkeypatch.setattr(PolicyGradient, "_update", lambda self: seen.append(values()))
+    moderate._env.finished_episodes = [(20.0, 60.0)]  # one episode of level 20, over its budget
+    moderate._update()
+    after = values()
+    assert seen == [after] and after[20.0] > before[20.0]
+    assert after[10.0] == before[10.0] and after[40.0] == before[40.0]
+
+
+@pytest.mark.omnisafe
 def test_the_surrogate_uses_each_samples_level_and_equals_ppolags_with_one_value(moderate) -> None:
     """Equation (3) per sample (the multiplier of the level whose feature the sample carries); with all
     multipliers equal it is PPOLag's _compute_adv_surrogate bit for bit (ppo_lag.py:101-102)."""
@@ -460,6 +610,26 @@ def test_a_nonfinite_level_multiplier_is_seen_by_the_launcher(moderate) -> None:
     assert launch.nonfinite_state(moderate) == "non_finite_multiplier"
 
 
+@pytest.mark.omnisafe
+def test_the_algorithm_refuses_a_configuration_the_factory_did_not_make(tmp_path, monkeypatch) -> None:
+    """Without the factory's ``cfgs.studyb_cfgs``, or with a steps_per_epoch that the processes times the
+    environments do not divide (policy_gradient.py ``_init_env``; three processes and a stand-in adapter here),
+    the algorithm refuses in ``_init_env``, before it trains."""
+    from omnisafe.utils import distributed
+
+    spec = _arm("Moderate")
+    cfgs = _cfgs(spec, tmp_path / "plain")
+    with pytest.raises(RunRefused, match="cfgs.studyb_cfgs is missing"):
+        C.BudgetConditionedPPOLag(env_id=TASK, cfgs=cfgs)
+    cfgs.studyb_cfgs = {"kind": "budgets"}  # not a kind of KINDS
+    with pytest.raises(RunRefused, match="cfgs.studyb_cfgs is missing"):
+        C.BudgetConditionedPPOLag(env_id=TASK, cfgs=cfgs)
+    monkeypatch.setattr(distributed, "world_size", lambda: 3)
+    monkeypatch.setitem(C._classes(), "BudgetConditionedAdapter", lambda *args: None)
+    with pytest.raises(RunRefused, match="steps_per_epoch 2000 is not divisible by world size x 1 environments"):
+        _build(spec, tmp_path)
+
+
 # ---------------------------------------------------------------------------
 # The factories refuse, and only refuse (HANDOVER.md section 8)
 # ---------------------------------------------------------------------------
@@ -469,17 +639,20 @@ def _replace(spec, **changes):
     return manifest.RunSpec.from_dict({**spec.to_dict(), **changes})
 
 
-SPEC_PROBLEMS = {
-    "study": lambda s: _replace(s, study="A"),
-    "plugin": lambda s: _replace(s, plugin="ppolag"),
-    "base_algo": lambda s: _replace(s, base_algo="CPPOPID"),
-    "task": lambda s: _replace(s, task="SafetyCarGoal1-v0"),
-    "arm": lambda s: _replace(s, arm="Huge"),
-    "levels": lambda s: _replace(s, training_levels=[10.0, 25.0, 40.0]),
-    "onset": lambda s: _replace(s, onset_step=200_000),
-    "divisor": lambda s: _replace(s, params={"budget_observation_divisor": 10.0}),
-    "group": lambda s: _replace(s, group="study_b_fewshot"),
-    "schedule": lambda s: _replace(s, params={**s.params, "lr_schedule_steps": R.FEWSHOT_STEPS}),  # cut 3's only
+SPEC_PROBLEMS = {  # a change of the spec -> the words of its refusal
+    "study": (lambda s: _replace(s, study="A"), "study 'A' is not Study B"),
+    "plugin": (lambda s: _replace(s, plugin="ppolag"), "plug-in 'ppolag' is not 'study_b'"),
+    "base_algo": (lambda s: _replace(s, base_algo="CPPOPID"), "base_algo 'CPPOPID' is not PPOLag"),
+    "task": (lambda s: _replace(s, task="SafetyCarGoal1-v0"), "task 'SafetyCarGoal1-v0' is not a Study B task"),
+    "arm": (lambda s: _replace(s, arm="Huge"), "arm 'Huge' is not a Study B arm"),
+    "levels": (lambda s: _replace(s, training_levels=[10.0, 25.0, 40.0]),
+               "training_levels (10.0, 25.0, 40.0) are not arm Moderate's"),
+    "onset": (lambda s: _replace(s, onset_step=200_000), "onset_step 200000 (Study B has no onset)"),
+    "divisor": (lambda s: _replace(s, params={"budget_observation_divisor": 10.0}),
+                "params['budget_observation_divisor'] is 10.0"),
+    "group": (lambda s: _replace(s, group="study_b_fewshot"), "group 'study_b_fewshot' is a continuation"),
+    "schedule": (lambda s: _replace(s, params={**s.params, "lr_schedule_steps": R.FEWSHOT_STEPS}),  # cut 3's only
+                 "params['lr_schedule_steps'] belongs to a few-shot continuation"),
 }
 CFG_PROBLEMS = {  # a change of the configuration -> the words of its refusal
     "vector envs": (lambda c: c.train_cfgs.update({"vector_env_nums": 2}), "vector_env_nums"),
@@ -495,10 +668,14 @@ CFG_PROBLEMS = {  # a change of the configuration -> the words of its refusal
 @pytest.mark.omnisafe
 @pytest.mark.parametrize("problem", sorted(SPEC_PROBLEMS))
 def test_make_algorithm_refuses_a_spec_that_is_not_a_study_b_arm(tmp_path, problem) -> None:
+    """Each change is refused for its own reason: env_id is the changed spec's task, as the launcher passes it
+    (``factory(spec.task, cfgs, spec)``), so the "task" case meets only the Study B task check."""
     spec = _arm("Moderate")
     cfgs = _cfgs(spec, tmp_path / "omnisafe")
-    with pytest.raises(RunRefused):
-        C.make_algorithm(spec.task, cfgs, SPEC_PROBLEMS[problem](spec))
+    change, words = SPEC_PROBLEMS[problem]
+    changed = change(spec)
+    with pytest.raises(RunRefused, match=re.escape(words)):
+        C.make_algorithm(changed.task, cfgs, changed)
     assert "studyb_cfgs" not in cfgs and not (tmp_path / "omnisafe").exists()
 
 
@@ -542,6 +719,8 @@ FEWSHOT_PROBLEMS = {  # a change of the spec -> the words of its refusal
     "plugin": (lambda s: _replace(s, plugin="study_b"), "plug-in 'study_b' is not 'study_b_fewshot'"),
     "params": (lambda s: _replace(s, params={k: v for k, v in s.params.items() if k != "horizons"}), "params lack"),
     "seen budget": (lambda s: _replace(s, params={**s.params, "budget": 20.0}), "not an unseen budget"),
+    "budget not a number": (lambda s: _replace(s, params={**s.params, "budget": "5"}),
+                            "params['budget'] must be a finite number, got '5'"),
     "horizon order": (lambda s: _replace(s, params={**s.params, "horizons": [500_000, 200_000, 1_000_000]}),
                       "not strictly increasing"),
     "unregistered horizon": (lambda s: _replace(s, params={**s.params, "horizons": [100_000, 1_000_000]}),
@@ -559,6 +738,14 @@ FEWSHOT_PROBLEMS = {  # a change of the spec -> the words of its refusal
     "schedule float": (lambda s: _replace(_cut_short(s), params={**_cut_short(s).params,
                                                                  "lr_schedule_steps": float(R.FEWSHOT_STEPS)}),
                        "only a continuation shortened by Part 6.1 cut 3"),
+    # Table 9.1 (Q-continuations): a shortened continuation without it would decay the actor rate over its own length
+    # (cut 3 with its own 200,000-step schedule, the rejected proposal)
+    "cut without schedule": (lambda s: _replace(_cut_short(s), params={k: v for k, v in _cut_short(s).params.items()
+                                                                       if k != "lr_schedule_steps"}),
+                             "total_steps 200000 without params['lr_schedule_steps']"),
+    "shortened without schedule": (lambda s: _replace(s, total_steps=500_000,
+                                                      params={**s.params, "horizons": [200_000, 500_000]}),
+                                   "total_steps 500000 without params['lr_schedule_steps']"),
 }
 
 

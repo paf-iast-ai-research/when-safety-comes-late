@@ -204,21 +204,22 @@ def test_a_continuations_starting_checkpoint_names_q_continuations() -> None:
     Table 2.2: "Training continues for 1,000,000 steps". The continuation starts from the parent's matched
     checkpoint (Part 4.1 rule 1), the checkpoint whose robustness gap it measures (eq. 1).
 
-    Proposals of Q-continuations, not the table's: every continuation trains with PPO-Lagrangian.
+    Answered in Table 9.1 (Q-continuations), not the table's: every continuation trains with PPO-Lagrangian.
     """'''
     assert len(unlabelled_continuation_starts(wrong)) == 1
     listed = """'''Runs that depend on other runs:
 
     * the battery's continuations (Table 2.2), from the parent's matched
       checkpoint (``params["parent_step"]``);
-    * Study B's few-shot continuations, from the parent's final checkpoint (proposal of Q-continuations).
+    * Study B's few-shot continuations, from the parent's final checkpoint (answered in Table 9.1, Q-continuations).
     '''"""
     assert [p.startswith("* the battery's") for p in unlabelled_continuation_starts(listed)] == [True]
 
 
 def test_the_q_h3_scope_text_quotes_box_h3_verbatim() -> None:
-    """Every single-quoted span of the Q-h3-scope text, and of the analysis docstrings that copy it, is box H3's own
-    wording: 'does not reduce' is not (box H3 (b): "... and additional constrained training does not.")."""
+    """Every single-quoted span of the Q-h3-scope text is box H3's own wording, and the analysis modules that copy
+    that text (analysis/study_a.py, analysis/verdict.py) do not carry the misquotation 'does not reduce' (box H3 (b):
+    "... and additional constrained training does not."). Their other single-quoted spans are not checked here."""
     text = R.PENDING["Q-h3-scope"]
     spans = re.findall(r"'([^']+)'", text)
     assert spans and "does not reduce" not in spans

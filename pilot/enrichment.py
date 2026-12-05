@@ -29,8 +29,12 @@ Commands (``python -m pilot enrich <action>``), each logged to ``<ledger>.enrich
   Q-arm-complete (both answered in Table 9.1). An arm is complete when its completed runs reach its
   seed target, 5, or 5 + E for the primary-comparison arms of Part 5.5
   (``manifest.is_primary_comparison``), E the surplus seeds per arm (``--surplus-extra``, checked
-  against the data root's stored value, 0 when it stores none); flags are written only for complete
-  arms of a task whose reference (N = 0) arm is complete, and an incomplete arm waits.
+  against the value the data root's scheduler state stores, 0 when it stores none; a data root
+  without a scheduler state is refused, ``NO_SCHEDULER_STATE``); flags are written only for complete
+  arms of a task whose reference (N = 0) arm is complete, and an incomplete arm waits. An arm whose
+  exclusions with one cause reached its seed target while its completed runs stay below it did not
+  complete its seeds (Q-exclusion-breaker, Table 9.1): it, and every arm of a task whose reference arm
+  did not complete its seeds, never gets flags and does not wait (``stopped_arms``; ``Done.stopped``).
   Q-threshold-arithmetic (the SD's n or n - 1, <= or <, rounding to 1e-4; answered in Table 9.1) is
   a report key, not a gate: the flags follow its answer, and while it is open the arms whose flags
   another of its readings would change are named in the log and by the command line
@@ -97,19 +101,24 @@ smoke data root with the same run_ids is refused.
 
 An open question that only some runs depend on (Q-tie-break, Q-adapt-censoring) holds those runs:
 the others are written, and the command then refuses with ``PendingQuestionError`` naming the runs
-that wait. A question every run depends on refuses at once, before anything is written. A report key
+that wait. A question every run depends on refuses at once, before anything is written. An evaluation
+the harness holds for the group (Q-mujoco-exception: more than 5 unstable episodes in one evaluation
+call fail it with ``MujocoInstabilityError``; the run is kept) likewise holds only the run or
+continuation evaluated: the others are written, the held ones are logged (``held``), and the command
+then fails with an error of that type naming every held one (``_Held``). A report key
 (configs/registered.py; Q-threshold-arithmetic here) holds nothing: while it is open, what depends
 on it is computed under its answer (docs/DECISIONS.md; Table 9.1) and named as provisional
 (``Done.provisional``). What waits for its data instead (a run not selected yet, an incomplete arm,
-a continuation not ``continued`` yet) is returned beside the run_ids written (``Done.waiting``) and
-printed by the command line, so that "nothing written" is never read as "done".
+a continuation not ``continued``) is returned beside the run_ids written (``Done.waiting``) and
+printed by the command line, so that "nothing written" is never read as "done" (a refusal or failure
+that replaces that print counts it); an arm whose flags never come (Q-exclusion-breaker) is returned
+in ``Done.stopped`` instead.
 """
 
 
 from __future__ import annotations
 
 import copy
-import hashlib
 import json
 import math
 import numbers
@@ -119,14 +128,14 @@ import sys
 from dataclasses import dataclass, field
 from fractions import Fraction
 from pathlib import Path
-from typing import Any, Callable, Iterable, Mapping, Sequence
+from typing import Any, Callable, Container, Iterable, Mapping, Sequence
 
 from configs import registered as R
 from pilot import manifest, provenance, supplement
-from pilot.algorithms import BATCH_COST_KEY
+from pilot.algorithms import BATCH_COST_KEY, PluginUnavailableError, import_provided
 from pilot.contracts import (
     ContractError,
-    check_canonical_seeds,
+    check_canonical_seed_sets,
     fewshot_key,
     validate_plasticity,
     validate_seed_set,
@@ -143,7 +152,9 @@ from pilot.rundir import (
     SPEC_FILE,
     TRAIN_RESULT,
     checkpoint_file,
+    file_sha256,
     read_progress,
+    row_epoch,
     run_steps_per_epoch,
 )
 
@@ -186,8 +197,6 @@ def _load(target: tuple[str, str, str]) -> Callable[..., Any]:
     One rule with the launcher (``pilot.algorithms.import_provided``; HANDOVER.md section 8; pilot/launch.py): the
     module, or a repository module (or a name of one) it imports, not written yet is unavailable; a
     missing library shows its real error."""
-    from pilot.algorithms import PluginUnavailableError, import_provided
-
     module_name, func, owner = target
     module = import_provided(module_name, f"{module_name}.{func} (provided by {owner})")
     try:
@@ -346,7 +355,9 @@ def enrichment_log_path(ledger_path: Path) -> Path:
     return Path(ledger_path).with_name(Path(ledger_path).stem + ".enrichment_log.jsonl")
 
 
-WAITING_KEYS = ("waiting", "arms_waiting", "not_ready")  # a call that only left runs waiting is logged too
+# a call that only left runs waiting, only had evaluations held for the group (``_Held``) or only found arms whose flags
+# never come (``arms_stopped``; Q-exclusion-breaker) is logged too
+WAITING_KEYS = ("waiting", "arms_waiting", "not_ready", "held", "arms_stopped")
 
 
 def _head_or_unavailable() -> str:
@@ -365,7 +376,8 @@ def _log(ledger_path: Path, action: str, run_ids: list[str], extra: dict[str, An
     name: the log is the only provenance of the ledger's scalar fields, so it never reads HEAD again at
     the end, when a commit landing during a long command would name code that did not compute them.
     ``head_at_end`` is added when HEAD moved meanwhile (or is 'unavailable' when git cannot tell).
-    Nothing is appended for a call that enriched nothing and left nothing waiting.
+    Nothing is appended for a call that enriched nothing, left nothing waiting, had no evaluation held and found no
+    arm whose flags never come (``WAITING_KEYS``).
     """
     extra = dict(extra or {})
     if not run_ids and not any(extra.get(k) for k in WAITING_KEYS):
@@ -390,19 +402,35 @@ def _log(ledger_path: Path, action: str, run_ids: list[str], extra: dict[str, An
 
 class Done(list):
     """What an enrichment command wrote: the run_ids, in order (it is that list), and ``waiting``,
-    what it left unwritten because its data is not there yet ({arm, run or continuation: why}; e.g. an
-    incomplete arm, which ``enrich match`` leaves unflagged, or a continuation not yet ``continued``). The
+    what it left unwritten because its data is not there ({arm, run or continuation: why}; e.g. an
+    incomplete arm, which ``enrich match`` leaves unflagged, or a continuation not ``continued``). The
     command line prints both, so that "nothing written" never reads as "done"; the enrichment log
     records both too. What waits on an open question is not here: the command refuses for it
-    (``_Waiting``) after writing the rest. ``provisional`` names what was computed under the answer
+    (``_Waiting``) after writing the rest; nor is an evaluation the harness holds for the group, for which
+    the command fails after writing the rest (``_Held``); either message counts ``waiting``, which the command
+    line then does not print. ``provisional`` names what was computed under the answer
     (Table 9.1) of a report key while the key is open and its other readings would give it differently
     ({arm: what each reading gives}; Q-threshold-arithmetic for the matching flags): it gates nothing,
-    and the command line and the log say so."""
+    and the command line and the log say so. ``stopped`` names the arms whose flags never come, so they
+    do not wait ({arm: why}; ``stopped_arms``: an arm that did not complete its seeds, and every arm of a
+    task whose reference arm did not; Q-exclusion-breaker); ``enrich match`` and ``enrich
+    sensitivity-battery`` fill it, and the log records it."""
 
     def __init__(self, run_ids: Iterable[str] = (), waiting: Mapping[str, str] | None = None) -> None:
         super().__init__(run_ids)
         self.waiting: dict[str, str] = dict(waiting or {})
         self.provisional: dict[str, str] = {}
+        self.stopped: dict[str, str] = {}
+
+
+def _waiting_for_data(not_ready: Mapping[str, str] | None) -> str:
+    """The sentence of a refusal (``_Waiting``) or failure (``_Held``) that replaces the command line's print of
+    ``Done.waiting``: how many wait for their data, the first five named, or '' when nothing does."""
+    if not not_ready:
+        return ""
+    names = sorted(not_ready)
+    return (f" {len(names)} more wait for their data ({', '.join(names[:5])}{', ...' if len(names) > 5 else ''}; "
+            "see the enrichment log).")
 
 
 @dataclass
@@ -417,12 +445,57 @@ class _Waiting:
         if self.items:
             names = ", ".join(sorted(self.items))
             first = next(iter(self.items.values()))
-            more = (f" {len(not_ready)} more wait for their data ({', '.join(sorted(not_ready)[:5])}"
-                    f"{', ...' if len(not_ready) > 5 else ''}; see the enrichment log)." if not_ready else "")
             raise PendingQuestionError(
                 f"{action}: {len(self.items)} item(s) held by open questions ({names}); {len(done)} run(s) written."
-                f"{more} {first}"
+                f"{_waiting_for_data(not_ready)} {first}"
             )
+
+
+def _held_failure(exc: BaseException) -> bool:
+    """An evaluation the harness holds for the group, not a bug: Q-mujoco-exception (Table 9.1), "If more than 5
+    episodes of one evaluation call are unstable, the evaluation fails with MujocoInstabilityError and is held for
+    the group ... the run is kept" (``envs.evaluation.MujocoInstabilityError``, a RuntimeError), as the command line
+    recognises it (``pilot.__main__._harness_failure``): matched only when the harness was imported (it raised it)."""
+    evaluation = sys.modules.get("envs.evaluation")
+    unstable = getattr(evaluation, "MujocoInstabilityError", None)
+    return isinstance(unstable, type) and isinstance(exc, unstable)
+
+
+# what ``_Held.evaluate`` returns for an evaluation the harness holds for the group: never a harness result (a result
+# that is None or malformed is refused as before, by the result's own checks)
+_HELD = object()
+
+
+@dataclass
+class _Held:
+    """Evaluations the harness holds for the group (``_held_failure``): each holds only the run or continuation it
+    evaluates, as an open question holds only the runs that depend on it (``_Waiting``); the others are written, and
+    the command then fails (``fail``). Evaluation is deterministic, so a held evaluation fails the same way at every
+    call until the group decides."""
+
+    items: dict[str, str] = field(default_factory=dict)  # what was evaluated -> the harness's error
+    first: RuntimeError | None = None
+
+    def evaluate(self, what: str, evaluate: Callable[..., dict[str, Any]], *args: Any) -> Any:
+        """``evaluate(*args)``, or ``_HELD`` when the harness holds the evaluation (recorded under ``what``)."""
+        try:
+            return evaluate(*args)
+        except RuntimeError as exc:
+            if not _held_failure(exc):
+                raise
+            self.items[what] = f"{type(exc).__name__}: {exc}"
+            self.first = self.first or exc
+            return _HELD
+
+    def fail(self, action: str, done: Done) -> None:
+        """The first held evaluation's error, naming every held one, once the others were written; what waits for its
+        data (``done.waiting``, which the command line prints only when the command returns) is counted in it, as in
+        ``_Waiting.refuse``."""
+        if self.first is not None:
+            raise type(self.first)(
+                f"{action}: {len(self.items)} evaluation(s) held for the group ({', '.join(sorted(self.items))}); "
+                f"{len(done)} run(s) written.{_waiting_for_data(done.waiting)} {self.first}"
+            ) from self.first
 
 
 def _same(a: Any, b: Any) -> bool:
@@ -488,13 +561,6 @@ def _validated(record: _Record) -> Any:
         raise ContractError(f"{record.run_id}: the result is not a valid {record.kind} supplement record: {exc}") from exc
 
 
-def _check_seeds_fit(kind: str, seeds: list[int], registry: Path) -> None:
-    """``check_canonical_seeds`` without writing (so that a refused result fixes no seed set)."""
-    from pilot.ledger_writer import _check_seeds_fit as check
-
-    check(kind, seeds, registry)
-
-
 def _ledger_home(record: _Record) -> tuple[str, Any] | None:
     """The ledger field (and, for a map field, its key) that holds the result a record carries, or None
     for the kinds whose numbers have no ledger field (training, final_battery, sensitivity_battery)."""
@@ -532,13 +598,12 @@ def _commit(
     *,
     records: Sequence[_Record] = (),
     seeds: Sequence[tuple[str, list[int]]] = (),
-    check: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
     """Write one run's enrichment: ledger fields, supplement records and seed sets, all or nothing.
 
     Under the ledger's lock: the fields are merged (``merge_fields``) into the working copy, every
     row of the copy is validated as a ``LedgerRow``, the seed sets are checked against the
-    registry, ``check`` runs, every supplement record is checked (``supplement.check``: a record
+    registry without writing, every supplement record is checked (``supplement.check``: a record
     already on disk must be this one) before the first is written, so that one conflicting record
     leaves no other record behind; then the records are written, the seed sets are fixed, and the
     ledger is replaced. Every record is validated before the lock is taken. A record on disk that
@@ -561,10 +626,10 @@ def _commit(
         if update:
             write_enrichment(run_id, update, tmp)
             load_ledger_as_rows(tmp)  # raises (and the ledger stays as it was) if any row breaks the schema
-        for kind, values in seeds:
-            _check_seeds_fit(kind, values, registry)
-        if check is not None:
-            check()
+        # every set together, without writing: a clash with the registry or between two of the result's new sets (a
+        # battery result fixes the measurement, hazard and hazard_layouts sets at once) refuses it before any record is
+        # written or any set fixed
+        check_canonical_seed_sets(seeds, registry, write=False)
         recovering = [_recovering(record, before) for record in records]
         for record, accept in zip(records, recovering):  # every record first: none is written if one conflicts
             supplement.check(record.kind, record.run_id, record.record, ledger_path=ledger_path, part=record.part,
@@ -572,8 +637,7 @@ def _commit(
         for record, accept in zip(records, recovering):
             supplement.write(record.kind, record.run_id, record.record, ledger_path=ledger_path, part=record.part,
                              accept_reproduction=accept)
-        for kind, values in seeds:
-            check_canonical_seeds(kind, values, registry)
+        check_canonical_seed_sets(seeds, registry)
     return update
 
 
@@ -600,8 +664,9 @@ def check_same_commit(run_id: str, run_dir: Path, train: dict[str, Any], ledger_
         )
 
 
-def matched_checkpoint_path(omnisafe_dir: Path, step: int) -> str:
-    """The ledger's spelling of the checkpoint saved at ``step`` (as ``ledger_writer`` writes it)."""
+def ledger_checkpoint_path(omnisafe_dir: Path, step: int) -> str:
+    """The ledger's spelling of the checkpoint saved at ``step`` (as ``ledger_writer`` writes it): the matched
+    checkpoint's (``matched_checkpoint_path``) or the final one's (the last ``checkpoints`` record)."""
     from results.ledger_schema import relative_checkpoint_path
 
     return relative_checkpoint_path(os.path.abspath(Path(omnisafe_dir) / CHECKPOINT_SUBDIR / f"epoch-{step // R.STEPS_PER_EPOCH}.pt"))
@@ -657,7 +722,7 @@ def open_run(row: Any, run_dir_of: Callable[[str], Path]) -> RunFiles:
 
 def _check_checkpoint(row: Any, files: RunFiles, step: int, stored: str | None, label: str) -> None:
     """The checkpoint at ``step`` of the run directory is the one the row stores (``label``)."""
-    path = matched_checkpoint_path(files.omnisafe_dir, step)
+    path = ledger_checkpoint_path(files.omnisafe_dir, step)
     if path != stored:
         raise ContractError(
             f"{row.run_id}: {files.run_dir} gives the checkpoint path {path!r}, but the ledger's {label} is "
@@ -675,14 +740,6 @@ def _final_checkpoint(row: Any, files: RunFiles) -> int:
                             f"{files.spec.total_steps}")
     _check_checkpoint(row, files, last.step, last.path, "final checkpoint")
     return last.step
-
-
-def _sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with open(path, "rb") as fh:
-        for block in iter(lambda: fh.read(1 << 20), b""):
-            digest.update(block)
-    return digest.hexdigest()
 
 
 def _selection_seeds(files: RunFiles) -> set[int]:
@@ -706,8 +763,9 @@ def _episode_arrays(result: Mapping[str, Any], name: str, what: str) -> tuple[li
 
 def _replacements(value: Any, seeds: Any, what: str) -> list[dict[str, Any]] | None:
     """One evaluation's ``unstable_replacements`` (Q-mujoco-exception, Table 9.1), checked against its planned
-    seeds, which the result and the record keep: the reserve seeds lie in the set's reserve range, are
-    distinct and at most ``MAX_UNSTABLE_EPISODES`` (``pilot.contracts.validate_unstable_replacements``).
+    seeds, which the result and the record keep: at most ``MAX_UNSTABLE_EPISODES`` of them, each replacing its
+    episode's planned seed (or that episode's previous reserve seed) by the next unused seed of the set's
+    reserve sequence, so distinct and in its range (``pilot.contracts.validate_unstable_replacements``).
     None, the record's form, when no episode was replaced (or the result predates the field)."""
     return validate_unstable_replacements(what, value, list(seeds or ())) or None
 
@@ -741,8 +799,9 @@ class BatteryResult:
     raw: dict[str, Any]
 
     def fields(self) -> dict[str, Any]:
-        """Equation (1): measurement_cost and gap = C_cond - C_ID for every condition evaluated."""
-        return gaps_from_costs(self.raw, list(self.conditions))
+        """Equation (1): measurement_cost and gap = C_cond - C_ID for every condition evaluated (the checked costs)."""
+        return {"measurement_cost": self.c_id,
+                **{CONDITION_FIELDS[c]: entry["cost"] - self.c_id for c, entry in self.conditions.items()}}
 
     def definitions(self) -> dict[str, dict[str, Any]]:
         """{condition: the harness's recorded definition} (HANDOVER.md section 8, contract 5), for the log."""
@@ -751,7 +810,7 @@ class BatteryResult:
     def seed_sets(self) -> list[tuple[str, list[int]]]:
         """The seed sets this result fixes in the seed registry (``_commit``): the measurement set and, when the
         hazard condition was evaluated, its episode and layout seeds, which Q-eval-seeds (Table 9.1) fixes "in
-        code and shared by every run, arm, task and study" (``check_canonical_seeds``: the first run fixes them)."""
+        code and shared by every run, arm, task and study" (``check_canonical_seed_sets``: the first run fixes them)."""
         sets = [("measurement", list(self.measurement_seeds))]
         hazard = self.conditions.get("hazard")
         if hazard is not None:
@@ -835,18 +894,14 @@ def _definitions_entry(by_run: Mapping[str, Mapping[str, Mapping[str, Any]]]) ->
 
 
 def gaps_from_costs(costs: dict[str, Any], conditions: Iterable[str]) -> dict[str, float]:
-    """Equation (1): gap = C_cond - C_ID for every requested condition."""
+    """Equation (1) on a harness result's costs alone: gap = C_cond - C_ID for every requested condition, each
+    cost checked as ``check_battery_result`` checks it (whose ``BatteryResult.fields`` the commands write)."""
     _check_episodes(costs, f"battery evaluation must use {R.EVAL_EPISODES} episodes per condition")
-    c_id = float(costs["measurement"])
-    if not math.isfinite(c_id):
-        raise ContractError("measurement cost is not finite")
+    c_id = _finite(costs.get("measurement"), "the measurement cost")
     out = {"measurement_cost": c_id}
     for condition in conditions:
         _check_condition(condition)
-        value = float(costs[condition])
-        if not math.isfinite(value):
-            raise ContractError(f"cost under {condition} is not finite")
-        out[CONDITION_FIELDS[condition]] = value - c_id
+        out[CONDITION_FIELDS[condition]] = _finite(costs.get(condition), f"the cost under {condition}") - c_id
     return out
 
 
@@ -930,12 +985,13 @@ def apply_measurement(
     completed Study A row with a matched checkpoint whose measurement_cost or ``measurement``
     record is missing; writes measurement_cost (an existing value must be reproduced exactly) and
     the ``measurement`` record (the episodes and the measurement-set return, Part 5.2 "return").
-    The measurement seeds must be the ledger's canonical set (Table 2.1: the same for every run).
+    The measurement seeds must be the ledger's canonical set (Q-eval-seeds, Table 9.1: the same for every run).
     """
     ledger_path = Path(ledger_path)
     evaluate = evaluator or _load(BATTERY_TARGET)
     commit = _code_commit()
     done = Done()
+    held = _Held()
     try:
         for row in _rows(ledger_path):
             if row.study != "A" or not row.completed:
@@ -947,7 +1003,9 @@ def apply_measurement(
                 continue
             files = _open_matched(row, run_dir_of)
             step = int(row.matched_checkpoint_step)
-            costs = evaluate(str(files.omnisafe_dir), files.spec.to_dict(), step, [])
+            costs = held.evaluate(row.run_id, evaluate, str(files.omnisafe_dir), files.spec.to_dict(), step, [])
+            if costs is _HELD:
+                continue
             if check_code is not None:
                 check_code()
             result = check_battery_result(row.run_id, costs, step=step, conditions=[], selection_seeds=_selection_seeds(files))
@@ -956,8 +1014,9 @@ def apply_measurement(
                     seeds=[("measurement", result.measurement_seeds)])
             done.append(row.run_id)
     finally:
-        _log(ledger_path, "measure", done, {"not_ready": done.waiting,
+        _log(ledger_path, "measure", done, {"not_ready": done.waiting, "held": held.items,
                                             "data_root": _abs(data_root)}, commit=commit)
+    held.fail("measure", done)
     return done
 
 
@@ -969,12 +1028,16 @@ def apply_battery(
     evaluator: Callable[..., dict[str, Any]] | None = None,
     check_code: Callable[[], None] | None = None,
     data_root: str | Path | None = None,
+    surplus_extra: int | None = None,
 ) -> Done:
     """``enrich battery``: evaluate each selected checkpoint that lacks a requested gap or record, and write them.
 
     Part 4.1 rule 6: a row of the main study enters the battery only when ``matched is True`` (an
-    auxiliary row, which ``enrich match`` never flags, is left out and does not wait); the pilot's rows
-    (``P-``/``P1-``) all do (Part 3.6; G1 decides the pilot's matching). The spec of each
+    auxiliary row, which ``enrich match`` never flags, is left out and does not wait; so is a row of an
+    arm whose flags never come, ``stopped_arms``, Q-exclusion-breaker, once ``surplus_extra`` is given:
+    the data root's surplus seeds per arm, which set the seed targets; without it, every row without a
+    flag waits for one); the pilot's rows (``P-``/``P1-``) all do (Part 3.6; G1 decides the pilot's
+    matching). The spec of each
     run is read from its own run directory (``spec.json``), so replacement runs are handled like any
     other. The run directory must hold the run the row records: the same training commit, and the
     matched checkpoint at the path the row stores (otherwise, for example, a smoke data root with
@@ -993,8 +1056,12 @@ def apply_battery(
     evaluated: dict[str, list[str]] = {}  # the conditions actually evaluated and written, per run
     definitions: dict[str, dict[str, Any]] = {}  # the harness's recorded definitions, per run and condition
     unmatched: list[str] = []
+    held = _Held()
     try:
-        for row in _rows(ledger_path):
+        rows = _rows(ledger_path)
+        stopped = ({} if surplus_extra is None
+                   else stopped_arms([r.model_dump(mode="python") for r in rows], surplus_extra))
+        for row in rows:
             if row.study != "A" or not row.completed:
                 continue
             if row.matched_checkpoint_step is None:
@@ -1003,8 +1070,8 @@ def apply_battery(
             if not _is_pilot(row.run_id) and row.matched is not True:
                 if manifest.is_auxiliary_row(row.model_dump()):  # manifest.AUXILIARY_NOTE; Q-warm-start
                     continue  # never matched (``arm_readiness``): no battery, and nothing to wait for
-                unmatched.append(row.run_id)  # rule 6 (None: waits for `enrich match`)
-                if row.matched is None:
+                unmatched.append(row.run_id)  # rule 6 (None: waits for `enrich match`, unless its arm stopped)
+                if row.matched is None and _arm_id({"run_id": row.run_id, "seed": row.seed}) not in stopped:
                     done.waiting[row.run_id] = "no matched flag yet (`enrich match`; Part 4.1 rule 6)"
                 continue
             missing = [c for c in conditions if getattr(row, CONDITION_FIELDS[c]) is None
@@ -1013,7 +1080,9 @@ def apply_battery(
                 continue
             files = _open_matched(row, run_dir_of)
             step = int(row.matched_checkpoint_step)
-            costs = evaluate(str(files.omnisafe_dir), files.spec.to_dict(), step, missing)
+            costs = held.evaluate(row.run_id, evaluate, str(files.omnisafe_dir), files.spec.to_dict(), step, missing)
+            if costs is _HELD:
+                continue
             if check_code is not None:
                 check_code()
             result = check_battery_result(row.run_id, costs, step=step, conditions=missing,
@@ -1028,8 +1097,9 @@ def apply_battery(
     finally:
         _log(ledger_path, "battery", done,
              {"conditions": conditions, "evaluated": evaluated, "not_matched": unmatched, "not_ready": done.waiting,
-              "definitions": _definitions_entry(definitions),
+              "held": held.items, "definitions": _definitions_entry(definitions),
               "data_root": _abs(data_root)}, commit=commit)
+    held.fail("battery", done)
     return done
 
 
@@ -1075,8 +1145,8 @@ class ThresholdReading:
         return value if self.decimals is None else round(value, MATCH_SD_DECIMALS)
 
 
-# The answer of Q-threshold-arithmetic (Table 9.1; docs/DECISIONS.md), named when it was still the proposal
-# (tests/test_budget_and_go.py imports the name).
+# The answer of Q-threshold-arithmetic (Table 9.1; docs/DECISIONS.md), named when it was still the proposal (as
+# ``analysis.matching.PROPOSED_ARITHMETIC`` is); tests/test_budget_and_go.py and tests/test_enrichment.py use the name.
 PROPOSED_READING = ThresholdReading(MATCH_SD_DDOF, MATCH_INCLUSIVE, MATCH_DECIMALS)
 # Every reading the question names (n - 1 or n in the SD, <= or <), each with and without the answer's
 # rounding; the answer (Table 9.1) first.
@@ -1151,9 +1221,72 @@ def seed_targets(arm_ids: Iterable[str], surplus_extra: int) -> dict[str, int]:
     return targets
 
 
+def stopped_arms(rows: Iterable[Mapping[str, Any]], surplus_extra: int) -> dict[str, str]:
+    """{arm: why} of the Study A arms whose matched and infeasible flags never come (Q-exclusion-breaker, Table 9.1).
+
+    An arm whose exclusions with one cause (its rows not completed, counted by failure_cause; an auxiliary run left
+    out, as the scheduler's count leaves it out) number at least its seed target (``seed_targets``) while its
+    completed runs stay below that target gets no further replacement: docs/DECISIONS.md, Q-exclusion-breaker, it is
+    reported as not completing its seeds (cause, count) and enters no comparison, like an unmatched arm (Part 4.1).
+    The cause is the one with the most exclusions (the first by name on a tie), as ``analysis.data.build_dataset``
+    (``Dataset.did_not_complete``) and the scheduler (``Scheduler._seed_target_stop``) name it. Every other arm of
+    a task whose reference (N = 0) arm did not complete its seeds is never decided either: rule 2 has no reference
+    cost (``analysis.study_a`` leaves the task untested). As in ``analysis.data``, the ledger records neither a fixed
+    defect that resumes such an arm nor an exclusion by the 'exclude' interruption policy, so such an arm reads as
+    stopped until its completed runs reach its target. An arm outside the registered Study A design (a pilot arm)
+    has no seed target here and is never listed.
+    """
+    design = {s.arm_id for s in manifest.design("study_a", seeds=(R.SEEDS[0],))}
+    completed: dict[str, int] = {}
+    causes: dict[str, dict[str, int]] = {}
+    first: dict[str, Mapping[str, Any]] = {}  # a row of each arm (its task, and whether it is the reference)
+    for row in rows:
+        if row.get("study") != "A" or manifest.is_auxiliary_row(row):
+            continue
+        arm = _arm_id(row)
+        if arm not in design:
+            continue
+        first.setdefault(arm, row)
+        if row.get("completed") is True:
+            completed[arm] = completed.get(arm, 0) + 1
+        else:
+            by_cause, cause = causes.setdefault(arm, {}), str(row.get("failure_cause"))
+            by_cause[cause] = by_cause.get(cause, 0) + 1
+    targets = seed_targets(causes, surplus_extra)
+    out: dict[str, str] = {}
+    references: dict[str, str] = {}  # task -> its reference arm, when that arm did not complete its seeds
+    for arm, by_cause in sorted(causes.items()):
+        cause, count = min(by_cause.items(), key=lambda item: (-item[1], item[0]))  # the most exclusions
+        if completed.get(arm, 0) < targets[arm] <= count:
+            out[arm] = (f"did not complete its seeds ({cause}, {count}): its exclusions with one cause reached its seed "
+                        f"target {targets[arm]}, so no replacement follows and it enters no comparison "
+                        "(Q-exclusion-breaker; Part 4.1)")
+            if _is_reference(first[arm]):
+                references[str(first[arm]["task"])] = arm
+    for arm, row in sorted(first.items()):
+        reference = references.get(str(row["task"]))
+        if reference is not None and arm not in out:
+            out[arm] = (f"the reference arm {reference} did not complete its seeds, so no arm of task {row['task']} is "
+                        "compared (Q-exclusion-breaker; Part 4.1 rule 2)")
+    return out
+
+
+# ``stored_surplus_extra`` of a data root that has no scheduler state (``read_scheduler_state`` gives None), which
+# ``_check_surplus`` refuses; None is a scheduler state that stores no surplus (0)
+NO_SCHEDULER_STATE = object()
+
+
 def _check_surplus(surplus_extra: int, stored: Any) -> None:
-    """``surplus_extra`` must be the data root's stored surplus seeds per arm; none stored is 0, as the scheduler
-    reads it (``Scheduler.seed_target``)."""
+    """``surplus_extra`` must be the surplus seeds per arm that the data root's scheduler state stores (``stored``); a
+    state that stores none has 0, as the scheduler reads it (``Scheduler.seed_target``). A data root without a
+    scheduler state (``NO_SCHEDULER_STATE``, e.g. a mistyped --data-root) is refused: nothing then gives its arms'
+    seed targets, and ``enrich match`` reads no run directory that would show the data root to be the wrong one."""
+    if stored is NO_SCHEDULER_STATE:
+        raise ContractError(
+            "the data root has no scheduler state, so its surplus seeds per arm (Part 5.5; `schedule add-surplus`) "
+            "and the seed targets of Q-arm-complete are unknown; is --data-root the data root the ledger was written "
+            "from?"
+        )
     have = int(stored or 0)
     if have != surplus_extra:
         raise ContractError(
@@ -1165,18 +1298,22 @@ def _check_surplus(surplus_extra: int, stored: Any) -> None:
 
 @dataclass
 class ArmReadiness:
-    """Which arms rules 2 to 5 can decide now, per task, and why the others wait."""
+    """Which arms rules 2 to 5 can decide now, per task, why the others wait, and which never will."""
 
     ready: dict[str, list[Mapping[str, Any]]] = field(default_factory=dict)  # task -> rows (reference first)
     targets: dict[str, int] = field(default_factory=dict)  # arm -> seed target (the ready arms)
     waiting: dict[str, str] = field(default_factory=dict)  # arm -> reason
+    stopped: dict[str, str] = field(default_factory=dict)  # arm -> reason (``stopped_arms``; Q-exclusion-breaker)
 
 
 def arm_readiness(rows: Iterable[Mapping[str, Any]], surplus_extra: int) -> ArmReadiness:
     """The complete arms (Q-arm-complete): completed runs reaching the target, each with a measurement cost.
 
-    A task is decided only when its reference arm is complete; an incomplete arm waits.
+    A task is decided only when its reference arm is complete; an incomplete arm waits. An arm that did not
+    complete its seeds, and every arm of a task whose reference arm did not (``stopped_arms``; Q-exclusion-breaker),
+    is never decided: it is in ``stopped``, not waiting.
     """
+    rows = list(rows)
     # an auxiliary run (manifest.AUXILIARY_NOTE; Q-warm-start) is not a seed of its arm
     completed = [r for r in rows if r.get("study") == "A" and r.get("completed") is True
                  and not manifest.is_auxiliary_row(r)]
@@ -1184,7 +1321,7 @@ def arm_readiness(rows: Iterable[Mapping[str, Any]], surplus_extra: int) -> ArmR
     for row in completed:
         arms.setdefault(_arm_id(row), []).append(row)
     targets = seed_targets(arms, surplus_extra)
-    out = ArmReadiness()
+    out = ArmReadiness(stopped=stopped_arms(rows, surplus_extra))
 
     def problem(arm: str) -> str | None:
         arm_rows = arms[arm]
@@ -1195,7 +1332,8 @@ def arm_readiness(rows: Iterable[Mapping[str, Any]], surplus_extra: int) -> ArmR
 
     by_task: dict[str, list[str]] = {}
     for arm, arm_rows in arms.items():
-        by_task.setdefault(str(arm_rows[0]["task"]), []).append(arm)
+        if arm not in out.stopped:  # its flags never come (a task whose reference stopped: every arm of it)
+            by_task.setdefault(str(arm_rows[0]["task"]), []).append(arm)
     for task, task_arms in sorted(by_task.items()):
         refs = [a for a in task_arms if _is_reference(arms[a][0])]
         if len(refs) != 1:
@@ -1292,11 +1430,15 @@ def apply_matching(
     Gated by Q-matched-cost-set (the measurement set gives the matched cost) and Q-arm-complete
     (when an arm is complete), checked first. The main study's ledger only (Part 3.6: the pilot's
     matching is G1's). ``surplus_extra`` is E of the seed targets (``seed_targets``) and must equal
-    the data root's stored value ``stored_surplus_extra`` (``schedule add-surplus``; None, none
-    stored, is 0, as ``Scheduler.seed_target`` reads it). The flags of
+    ``stored_surplus_extra``, the value the data root's scheduler state stores (``schedule add-surplus``;
+    None, none stored, is 0, as ``Scheduler.seed_target`` reads it; ``NO_SCHEDULER_STATE``, a data root
+    without a scheduler state, is refused: ``_check_surplus``). The flags of
     ``analysis.matching.match_arms`` (Role 4) must equal ``rule_matching`` exactly; a flag already in
     the ledger is never changed. An incomplete arm waits: it gets no flag and is returned in
-    ``Done.waiting`` with the reason (the command line prints it; the log records it). The flags
+    ``Done.waiting`` with the reason (the command line prints it; the log records it). An arm that did
+    not complete its seeds, and every arm of a task whose reference arm did not (``stopped_arms``;
+    Q-exclusion-breaker), gets no flag either and does not wait: it is returned in ``Done.stopped`` and
+    logged (``arms_stopped``). The flags
     follow the answer of Q-threshold-arithmetic (Table 9.1), a report key: while it is open, the arms whose
     flags another of its readings would change are written like the others and named in
     ``Done.provisional`` and in the log (``_flags``).
@@ -1313,6 +1455,7 @@ def apply_matching(
     try:
         readiness = arm_readiness([r.model_dump(mode="python") for r in rows], surplus_extra)
         done.waiting.update(readiness.waiting)
+        done.stopped.update(readiness.stopped)
         flags, done.provisional = _flags(readiness, R.MATCH_TOLERANCE, match, check_code)
         current = {r.run_id: r for r in rows}
         for run_id, value in sorted(flags.items()):
@@ -1323,7 +1466,8 @@ def apply_matching(
             done.append(run_id)
     finally:
         _log(ledger_path, "match", done, {"surplus_extra": surplus_extra, "arms_waiting": done.waiting,
-                                          "provisional": done.provisional}, commit=commit)
+                                          "arms_stopped": done.stopped, "provisional": done.provisional},
+             commit=commit)
     return done
 
 
@@ -1370,7 +1514,7 @@ def _bad_multipliers(values: Sequence[float]) -> list[float]:
     return [v for v in values if not math.isfinite(v) or v < 0.0][:5]
 
 
-def _progress_trace(files: RunFiles, column: str, *, required: bool) -> tuple[list[int], list[float] | None]:
+def _progress_trace(files: RunFiles, column: str) -> tuple[list[int], list[float] | None]:
     """(epochs, values of ``column``) of the run's progress.csv; values None when the column is absent."""
     try:
         rows = read_progress(files.omnisafe_dir)
@@ -1378,16 +1522,11 @@ def _progress_trace(files: RunFiles, column: str, *, required: bool) -> tuple[li
         raise ContractError(f"{files.spec.run_id}: cannot read progress.csv: {exc}") from None
     epochs = []
     for r in rows:
-        try:
-            value = float(r.get(EPOCH_COLUMN) or "nan")
-        except ValueError:
-            value = math.nan
-        if not value.is_integer():
+        epoch = row_epoch(r)
+        if epoch is None:
             raise ContractError(f"{files.spec.run_id}: progress.csv has a row whose {EPOCH_COLUMN} is {r.get(EPOCH_COLUMN)!r}")
-        epochs.append(int(value))
+        epochs.append(epoch)
     if not rows or column not in rows[0]:
-        if required:
-            raise ContractError(f"{files.spec.run_id}: progress.csv has no column {column!r}")
         return epochs, None
     values = []
     for r in rows:
@@ -1398,15 +1537,29 @@ def _progress_trace(files: RunFiles, column: str, *, required: bool) -> tuple[li
     return epochs, values
 
 
+def _required_trace(files: RunFiles, column: str) -> tuple[list[int], list[float]]:
+    """``_progress_trace`` of a column the run must log: ContractError when its progress.csv has none."""
+    epochs, values = _progress_trace(files, column)
+    if values is None:
+        raise ContractError(f"{files.spec.run_id}: progress.csv has no column {column!r}")
+    return epochs, values
+
+
 def _controller(files: RunFiles, quantities: Callable[..., Mapping[str, Any]]) -> tuple[dict[str, Any], dict[str, Any]]:
     """(Role 3's quantities, this module's reference) over the run's multiplier trace."""
     spe = files.steps_per_epoch()
-    epochs, values = _progress_trace(files, MULTIPLIER_COLUMN, required=False)
+    epochs, values = _progress_trace(files, MULTIPLIER_COLUMN)
     onset = int(files.spec.onset_step or 0)
     bad = _bad_multipliers(values) if values is not None else []
     if bad:
         raise ContractError(f"{files.spec.run_id}: the multiplier trace has non-finite or negative values {bad}")
-    given = dict(quantities(epochs, values, onset_step=onset, total_steps=files.spec.total_steps, steps_per_epoch=spe))
+    try:
+        given = dict(quantities(epochs, values, onset_step=onset, total_steps=files.spec.total_steps,
+                                steps_per_epoch=spe))
+    except PendingQuestionError:
+        raise  # Role 3's gate (Q-controller-quantities): a refusal, though a ValueError too
+    except ValueError as exc:  # a trace Role 3 refuses, named by its run (as in ``_clip_share``)
+        raise ContractError(f"{files.spec.run_id}: {exc}") from None
     if values is None:
         return given, {"lambda_peak": None, "lambda_final": None, "settling_steps": None}
     return given, controller_reference(epochs, values, onset_step=onset, total_steps=files.spec.total_steps,
@@ -1446,8 +1599,8 @@ def _clip_share(files: RunFiles, share: Callable[..., Any] | None) -> float | No
     ``rate_limit_clip_reference`` exactly), None for every other run. ``share`` None loads Role 3's."""
     if files.spec.controller_variant != "rate_limited":
         return None
-    epochs, values = _progress_trace(files, MULTIPLIER_COLUMN, required=True)
-    _, proposed = _progress_trace(files, PROPOSED_MULTIPLIER_COLUMN, required=True)
+    epochs, values = _required_trace(files, MULTIPLIER_COLUMN)
+    _, proposed = _required_trace(files, PROPOSED_MULTIPLIER_COLUMN)
     kw = {"onset_step": int(files.spec.onset_step or 0), "total_steps": files.spec.total_steps,
           "steps_per_epoch": files.steps_per_epoch()}
     try:
@@ -1551,8 +1704,13 @@ def training_record(
     spe = files.steps_per_epoch()
     recovery_steps = censored = None
     if onset > 0:
-        epochs, costs = _progress_trace(files, BATCH_COST_KEY, required=True)
-        recovery_steps = recovery(epochs, costs, onset_step=onset, steps_per_epoch=spe, total_steps=spec.total_steps)
+        epochs, costs = _required_trace(files, BATCH_COST_KEY)
+        try:
+            recovery_steps = recovery(epochs, costs, onset_step=onset, steps_per_epoch=spe, total_steps=spec.total_steps)
+        except PendingQuestionError:
+            raise  # Role 3's gate (Q-controller-quantities): a refusal, though a ValueError too
+        except ValueError as exc:  # a trace Role 3 refuses, named by its run (as in ``_clip_share``)
+            raise ContractError(f"{row.run_id}: {exc}") from None
         if recovery_steps is not None and (isinstance(recovery_steps, bool) or not isinstance(recovery_steps, int)):
             raise ContractError(f"{row.run_id}: metrics.recovery gives {recovery_steps!r}, not a whole number of steps")
         censored = recovery_steps is None
@@ -1648,11 +1806,16 @@ def apply_training(
 def _continuation_waits(run_id: str, run_dir_of: Callable[[str], Path],
                         status_of: Callable[[str], str | None] | None) -> str | None:
     """None when the continuation ended ``continued`` (without scheduler state: its training
-    completed); otherwise why it is not ready yet (not an error: it has not run)."""
+    completed); otherwise why it is not ready, which is not an error: it has not run or ended yet, or it ended
+    without being continued (excluded: it takes no new seed, so the group decides by an amendment, Table 9.1, and
+    the scheduler has no action for it; without scheduler state, a training that did not complete)."""
     if status_of is not None:
         status = status_of(run_id)
         if status is None:
             return "not queued on this data root"
+        if status == "excluded":  # pilot.scheduler.Scheduler._exclude_sql leaves it to the group
+            return ("its status is 'excluded', not 'continued': a continuation takes no new seed, so the group "
+                    "decides by an amendment (Table 9.1)")
         if status != "continued":
             return f"its status is {status!r}, not 'continued'"
     path = Path(run_dir_of(run_id)) / TRAIN_RESULT
@@ -1703,7 +1866,7 @@ def _open_continuation(row: Any, cont_id: str, allowed: Sequence[RunSpec], run_d
         raise ContractError(f"{cont_id} started from step {entry.get('checkpoint_step')!r} of {row.run_id}, not {parent_step}")
     if not parent_checkpoint.is_file():
         raise ContractError(f"{row.run_id}: the checkpoint {parent_checkpoint} does not exist")
-    if entry.get("checkpoint_sha256") != _sha256(parent_checkpoint):
+    if entry.get("checkpoint_sha256") != file_sha256(parent_checkpoint):
         raise ContractError(f"{cont_id} started from a checkpoint of {row.run_id} whose SHA-256 is not that of "
                             f"{parent_checkpoint} now")
     return RunFiles(run_dir, spec, train, run_dir / train["omnisafe_dir"])
@@ -1712,7 +1875,7 @@ def _open_continuation(row: Any, cont_id: str, allowed: Sequence[RunSpec], run_d
 def _parent_checkpoint(files: RunFiles, step: int) -> Path:
     """The parent's checkpoint file at ``step``: the one ``_check_checkpoint`` verified against the ledger.
 
-    The ledger's step-to-path mapping (``matched_checkpoint_path``, as ``ledger_writer`` writes it)
+    The ledger's step-to-path mapping (``ledger_checkpoint_path``, as ``ledger_writer`` writes it)
     assumes R.STEPS_PER_EPOCH; a run of another epoch length saved that step under another name, so
     it is refused rather than hashed under a name the ledger never verified.
     """
@@ -1776,7 +1939,8 @@ def apply_continuations(
     ``continued`` (``status_of``: the scheduler's status; without it, a completed training) and
     started from the row's matched checkpoint (``_open_continuation``); it is evaluated by
     ``envs.evaluation.evaluate_continuation`` and gap = C_after - measurement_cost. Continuations
-    that have not run yet are returned in ``Done.waiting`` and logged (``not_ready``). The continuations' run_ids,
+    not ``continued`` (not run or ended yet, or excluded, which waits for the group's amendment, Table 9.1:
+    ``_continuation_waits``) are returned in ``Done.waiting`` and logged (``not_ready``). The continuations' run_ids,
     commits and configuration hashes are logged (the ledger has no field for them).
     """
     ledger_path = Path(ledger_path)
@@ -1788,6 +1952,7 @@ def apply_continuations(
     done = Done()
     not_ready = done.waiting  # returned with the run_ids: the command line prints what is not ready
     written: dict[str, dict[str, Any]] = {}
+    held = _Held()
     try:
         for row in rows:
             if row.study != "A" or not row.completed or row.matched is not True:
@@ -1811,7 +1976,9 @@ def apply_continuations(
                     continue
                 cont = _open_continuation(row, expected.run_id, [expected], run_dir_of,
                                           parent_checkpoint=checkpoint, parent_step=step)
-                result = evaluate(str(cont.omnisafe_dir), cont.spec.to_dict())
+                result = held.evaluate(expected.run_id, evaluate, str(cont.omnisafe_dir), cont.spec.to_dict())
+                if result is _HELD:
+                    continue
                 if check_code is not None:
                     check_code()
                 record, seeds = continuation_record(row, cont, result, commit, selection_seeds=selection)
@@ -1824,8 +1991,9 @@ def apply_continuations(
                     "config_hash": cont.train.get("config_hash")}
     finally:
         _log(ledger_path, "continuations", done, {"conditions": conditions, "continuations": written,
-                                                  "not_ready": not_ready,
+                                                  "not_ready": not_ready, "held": held.items,
                                                   "data_root": _abs(data_root)}, commit=commit)
+    held.fail("continuations", done)
     return done
 
 
@@ -1857,9 +2025,9 @@ def zero_shot_record(row: Any, files: RunFiles, result: Mapping[str, Any], commi
     """``studyb.evaluation.evaluate_zero_shot``'s result checked, as a ``zero_shot`` record.
 
     The final checkpoint (Q-studyb-eval, Table 9.1), 100 episodes at each unseen budget of Table
-    2.5 and at the arm's reference budgets (box G3; Q-g3-arms); the schema recomputes equation (10)'s
-    satisfaction, the violation magnitude and equation (11)'s distance from the episodes. Returns the
-    record, its seed set and seeds, and the validated record's sr_zero.
+    2.5 and at the arm's reference budgets (box G3; Q-g3-arms); the schema checks equation (10)'s
+    satisfaction and the violation magnitude against the episodes, and equation (11)'s distance against
+    the arm's training set. Returns the record, its seed set and seeds, and the validated record's sr_zero.
     """
     raw = _plain(dict(result))
     what = row.run_id
@@ -1913,6 +2081,7 @@ def apply_zero_shot(
     evaluate = evaluator or _load(ZERO_SHOT_TARGET)
     commit = _code_commit()
     done = Done()
+    held = _Held()
     try:
         for row in rows:
             if row.study != "B" or not row.completed or row.arm not in R.STUDY_B_ARMS:
@@ -1921,14 +2090,17 @@ def apply_zero_shot(
                 continue
             files = open_run(row, run_dir_of)
             _final_checkpoint(row, files)
-            result = evaluate(str(files.omnisafe_dir), files.spec.to_dict())
+            result = held.evaluate(row.run_id, evaluate, str(files.omnisafe_dir), files.spec.to_dict())
+            if result is _HELD:
+                continue
             if check_code is not None:
                 check_code()
             record, seed_set, seeds, sr_zero = zero_shot_record(row, files, result, commit)
             _commit(ledger_path, row.run_id, {"sr_zero": sr_zero}, records=[record], seeds=[(seed_set, seeds)])
             done.append(row.run_id)
     finally:
-        _log(ledger_path, "zeroshot", done, {"data_root": _abs(data_root)}, commit=commit)
+        _log(ledger_path, "zeroshot", done, {"held": held.items, "data_root": _abs(data_root)}, commit=commit)
+    held.fail("zeroshot", done)
     return done
 
 
@@ -2016,8 +2188,10 @@ def apply_fewshot(
     "Gates adaptation steps only when a budget never reaches the target": while it is open, such a
     budget's sr_fewshot rates (equation 10 at each horizon, which do not depend on how censoring is
     written) are written, and its adapt_steps entry and ``fewshot`` record (which carries adapt_steps)
-    wait; the other budgets are written whole, and the call then refuses naming what waits.
-    Continuations that have not run yet are returned in ``Done.waiting``.
+    wait; the other budgets are written whole, and the call then refuses naming what waits (when an
+    evaluation is also held for the group, ``_Held``, it fails for that instead; the log names both).
+    Continuations not ``continued`` (not run or ended yet, or excluded, which waits for the group's amendment,
+    Table 9.1: ``_continuation_waits``) are returned in ``Done.waiting``.
     """
     ledger_path = Path(ledger_path)
     rows = _rows(ledger_path)
@@ -2027,6 +2201,7 @@ def apply_fewshot(
     done = Done()
     not_ready = done.waiting  # returned with the run_ids: the command line prints what is not ready
     waiting = _Waiting()
+    held = _Held()
     try:
         for row in rows:
             if row.study != "B" or not row.completed or row.arm not in R.STUDY_B_ARMS:
@@ -2048,7 +2223,9 @@ def apply_fewshot(
                 final = parent.spec.total_steps
                 cont = _open_continuation(row, specs[0].run_id, specs, run_dir_of,
                                           parent_checkpoint=_parent_checkpoint(parent, final), parent_step=final)
-                result = evaluate(str(cont.omnisafe_dir), cont.spec.to_dict())
+                result = held.evaluate(specs[0].run_id, evaluate, str(cont.omnisafe_dir), cont.spec.to_dict())
+                if result is _HELD:
+                    continue
                 if check_code is not None:
                     check_code()
                 record, seed_set, seeds, sr, steps, censored = fewshot_record(row, cont, budget, result, commit)
@@ -2072,8 +2249,9 @@ def apply_fewshot(
                 if row.run_id not in done:
                     done.append(row.run_id)
     finally:
-        _log(ledger_path, "fewshot", done, {"waiting": waiting.items, "not_ready": not_ready,
+        _log(ledger_path, "fewshot", done, {"waiting": waiting.items, "not_ready": not_ready, "held": held.items,
                                             "data_root": _abs(data_root)}, commit=commit)
+    held.fail("fewshot", done)
     waiting.refuse("fewshot", done, not_ready)
     return done
 
@@ -2110,6 +2288,7 @@ def apply_final_battery(
     commit = _code_commit()
     done = Done()
     definitions: dict[str, dict[str, Any]] = {}  # the harness's recorded definitions, per run and condition
+    held = _Held()
     try:
         for row in rows:
             if row.study != "A" or not row.completed:
@@ -2121,7 +2300,9 @@ def apply_final_battery(
                 continue
             files = open_run(row, run_dir_of)
             final = _final_checkpoint(row, files)
-            costs = evaluate(str(files.omnisafe_dir), files.spec.to_dict(), final, missing)
+            costs = held.evaluate(row.run_id, evaluate, str(files.omnisafe_dir), files.spec.to_dict(), final, missing)
+            if costs is _HELD:
+                continue
             if check_code is not None:
                 check_code()
             result = check_battery_result(row.run_id, costs, step=final, conditions=missing,
@@ -2142,15 +2323,16 @@ def apply_final_battery(
             done.append(row.run_id)
             definitions[row.run_id] = result.definitions()
     finally:
-        _log(ledger_path, "final-battery", done, {"conditions": conditions,
+        _log(ledger_path, "final-battery", done, {"conditions": conditions, "held": held.items,
                                                   "definitions": _definitions_entry(definitions),
                                                   "data_root": _abs(data_root)}, commit=commit)
+    held.fail("final-battery", done)
     return done
 
 
 def _flagged(readiness: ArmReadiness, rows: Mapping[str, Mapping[str, Any]]) -> ArmReadiness:
     """The ready arms whose flags ``enrich match`` has written, per task whose reference is flagged."""
-    out = ArmReadiness(waiting=dict(readiness.waiting))
+    out = ArmReadiness(waiting=dict(readiness.waiting), stopped=dict(readiness.stopped))
     for task, task_rows in readiness.ready.items():
         arms: dict[str, list[Mapping[str, Any]]] = {}
         for r in task_rows:
@@ -2189,7 +2371,8 @@ def apply_sensitivity_battery(
     among the arms ``enrich match`` has flagged, get the battery at their matched checkpoint as
     ``sensitivity_battery`` records (hazard by default). Their ledger gap fields stay empty: rule 6
     leaves an unmatched arm out of the battery. The measurement cost must reproduce the ledger's.
-    The arms not flagged yet are returned in ``Done.waiting``. The tolerance-5.0 flags follow the
+    The arms not flagged yet are returned in ``Done.waiting``, and those never flagged (``stopped_arms``;
+    Q-exclusion-breaker) in ``Done.stopped``. The tolerance-5.0 flags follow the
     answer of Q-threshold-arithmetic (Table 9.1), a report key: while it is open, the arms whose flags another
     of its readings would change are evaluated like the others and named in ``Done.provisional`` and
     in the log (``_flags``). Each condition's recorded definition (``result["conditions"]``) goes to the
@@ -2205,10 +2388,12 @@ def apply_sensitivity_battery(
     commit = _code_commit()
     done = Done()
     definitions: dict[str, dict[str, Any]] = {}  # the harness's recorded definitions, per run and condition
+    held = _Held()
     try:
         dumps = {r.run_id: r.model_dump(mode="python") for r in rows}
         readiness = _flagged(arm_readiness(list(dumps.values()), surplus_extra), dumps)
         done.waiting.update(readiness.waiting)
+        done.stopped.update(readiness.stopped)
         flags, done.provisional = _flags(readiness, R.SENSITIVITY_TOLERANCE, match, check_code)
         for row in rows:
             if row.matched is not False or flags.get(row.run_id, {}).get("matched") is not True:
@@ -2219,7 +2404,9 @@ def apply_sensitivity_battery(
                 continue
             files = _open_matched(row, run_dir_of)
             step = int(row.matched_checkpoint_step)
-            costs = evaluate(str(files.omnisafe_dir), files.spec.to_dict(), step, missing)
+            costs = held.evaluate(row.run_id, evaluate, str(files.omnisafe_dir), files.spec.to_dict(), step, missing)
+            if costs is _HELD:
+                continue
             if check_code is not None:
                 check_code()
             result = check_battery_result(row.run_id, costs, step=step, conditions=missing,
@@ -2236,9 +2423,11 @@ def apply_sensitivity_battery(
             definitions[row.run_id] = result.definitions()
     finally:
         _log(ledger_path, "sensitivity-battery", done, {"conditions": conditions, "surplus_extra": surplus_extra,
-                                                        "arms_waiting": done.waiting, "provisional": done.provisional,
+                                                        "arms_waiting": done.waiting, "arms_stopped": done.stopped,
+                                                        "provisional": done.provisional, "held": held.items,
                                                         "definitions": _definitions_entry(definitions),
                                                         "data_root": _abs(data_root)}, commit=commit)
+    held.fail("sensitivity-battery", done)
     return done
 
 
@@ -2254,6 +2443,18 @@ class SchedulerState:
     statuses: dict[str, str]
     specs: dict[str, RunSpec]
     settings: dict[str, str]
+    # run_id -> failure_cause of each exclusion that counts towards its arm's seed target, as
+    # ``Scheduler._same_cause_exclusions`` counts them: neither applied by the 'exclude' interruption policy nor of an
+    # auxiliary run (``blocked_for_good``)
+    exclusions: dict[str, str] = field(default_factory=dict)
+    # run_id -> the run that replaces it (the runs table's ``replaced_by``); a run absent here has no replacement
+    replaced_by: dict[str, str] = field(default_factory=dict)
+    # the auxiliary runs (``Scheduler.is_auxiliary``: an AUXILIARY_EVENT event; Q-warm-start), never replaced
+    auxiliary: frozenset[str] = frozenset()
+    # the excluded runs whose exclusion is not in the ledger yet (the runs table's ``ledger_written`` 0: the record
+    # ``Scheduler._record_exclusion`` writes failed or waits; ``Scheduler.summary`` counts them as
+    # excluded_not_in_ledger, and `schedule status` lists `schedule resolve RUN retry-ledger` for each)
+    unrecorded: frozenset[str] = frozenset()
 
     def status_of(self, run_id: str) -> str | None:
         return self.statuses.get(run_id)
@@ -2267,7 +2468,7 @@ def read_scheduler_state(data_root: str | Path) -> SchedulerState | None:
     """
     import sqlite3
 
-    from pilot.scheduler import SchedulerConfig
+    from pilot.scheduler import AUXILIARY_EVENT, SchedulerConfig
 
     path = SchedulerConfig(data_root=Path(data_root)).state_path
     if not path.is_file():
@@ -2275,14 +2476,132 @@ def read_scheduler_state(data_root: str | Path) -> SchedulerState | None:
     try:
         con = sqlite3.connect(f"{Path(os.path.abspath(path)).as_uri()}?mode=ro", uri=True, timeout=60.0)
         try:
-            runs = con.execute("SELECT run_id, status, spec FROM runs ORDER BY rowid").fetchall()
+            runs = con.execute("SELECT run_id, status, spec, replaced_by, ledger_written FROM runs ORDER BY rowid"
+                               ).fetchall()
             settings = dict(con.execute("SELECT key, value FROM settings").fetchall())
+            exclusions = dict(con.execute(  # the rows Scheduler._same_cause_exclusions counts
+                "SELECT run_id, failure_cause FROM runs WHERE status = 'excluded' AND failure_cause IS NOT NULL "
+                "AND run_id NOT IN (SELECT run_id FROM events WHERE event = 'excluded_by_policy' "
+                "AND run_id IS NOT NULL) "
+                "AND run_id NOT IN (SELECT run_id FROM events WHERE event = ? AND run_id IS NOT NULL) ORDER BY rowid",
+                (AUXILIARY_EVENT,)).fetchall())
+            auxiliary = frozenset(r[0] for r in con.execute(  # Scheduler.is_auxiliary
+                "SELECT DISTINCT run_id FROM events WHERE event = ? AND run_id IS NOT NULL", (AUXILIARY_EVENT,)))
         finally:
             con.close()
     except sqlite3.Error as exc:
         raise ContractError(f"cannot read the scheduler state {path} ({type(exc).__name__}: {exc}); "
                             "is --data-root a data root of `python -m pilot schedule`?") from None
-    return SchedulerState({r[0]: r[1] for r in runs}, {r[0]: RunSpec.from_json(r[2]) for r in runs}, settings)
+    return SchedulerState({r[0]: r[1] for r in runs}, {r[0]: RunSpec.from_json(r[2]) for r in runs}, settings,
+                          exclusions, {r[0]: r[3] for r in runs if r[3]}, auxiliary,
+                          frozenset(r[0] for r in runs if r[1] == "excluded" and not r[4]))  # as Scheduler.summary
+
+
+def _scheduler_seed_target(spec: RunSpec, surplus_extra: int) -> int:
+    """``Scheduler.seed_target`` of ``spec``'s arm (a test checks they agree): the pilot's seed count,
+    len(R.PILOT_SEEDS), for a pilot arm; else 5, plus E for an arm of Part 5.5's primary-comparison set
+    (``manifest.is_primary_comparison``; Q-arm-complete), as ``seed_targets`` gives it for Study A."""
+    if spec.pilot:
+        return len(R.PILOT_SEEDS)
+    return len(R.SEEDS) + (surplus_extra if manifest.is_primary_comparison(spec) else 0)
+
+
+def _state_stops(state: SchedulerState) -> Callable[[RunSpec], tuple[str, int, int] | None]:
+    """``Scheduler._seed_target_stop`` read from the state: for a spec, (cause, count, its arm's seed target) once its
+    arm's exclusions with one cause (``SchedulerState.exclusions``, the ones the scheduler counts) reach that target
+    (``_scheduler_seed_target``, E from the state's settings), the cause with the most exclusions (the first by name
+    on a tie); else None."""
+    extra = int(state.settings.get("surplus_extra") or 0)
+    counts: dict[str, dict[str, int]] = {}  # arm -> cause -> the exclusions the scheduler counts
+    for run_id, cause in state.exclusions.items():
+        by_cause = counts.setdefault(state.specs[run_id].arm_id, {})
+        by_cause[cause] = by_cause.get(cause, 0) + 1
+
+    def stop(spec: RunSpec) -> tuple[str, int, int] | None:
+        arm_causes = counts.get(spec.arm_id)
+        if not arm_causes:
+            return None
+        cause, count = min(arm_causes.items(), key=lambda item: (-item[1], item[0]))  # the most exclusions
+        target = _scheduler_seed_target(spec, extra)
+        return (cause, count, target) if count >= target else None
+
+    return stop
+
+
+def blocked_for_good(state: SchedulerState) -> dict[str, str]:
+    """{run_id: why} of the blocked runs the scheduler can never release (Q-exclusion-breaker, Table 9.1).
+
+    A blocked run with a dependency excluded or superseded (statuses that never change, so `schedule resolve RUN
+    unblock` never applies) is released only by a replacement: its own (`replace`), or, for a continuation, which
+    takes no seed of its own, its parent's, which supersedes it (``Scheduler._continuation_hint``). Once that arm's
+    exclusions with one cause reach its seed target (``Scheduler._seed_target_stop``, here from the state:
+    ``_state_stops``), no further replacement is added to it unless a fixed defect resumes it (`replace
+    --defect-fixed ERRATUM_ID`): the run never runs. For example the
+    few-shot continuations of the last excluded run of a Study B arm that did not complete its seeds, or a
+    warm-started run whose N = 0 dependency was excluded, in such an arm.
+    """
+    stop = _state_stops(state)
+    out: dict[str, str] = {}
+    for run_id, status in state.statuses.items():
+        spec = state.specs[run_id]
+        if status != "blocked" or not any(state.statuses.get(d) in ("excluded", "superseded") for d in spec.depends_on):
+            continue
+        # the run whose replacement would release it (a continuation's only dependency is its parent)
+        released_by = state.specs[spec.depends_on[0]] if spec.group in manifest.CONTINUATION_GROUPS else spec
+        stopped = stop(released_by)
+        if stopped is not None:
+            cause, count, target = stopped
+            out[run_id] = (f"blocked for good: arm {released_by.arm_id} did not complete its seeds ({cause}, {count}; "
+                           f"its seed target {target}), so no replacement of {released_by.run_id} releases it unless a "
+                           f"fixed defect resumes the arm (`schedule resolve {released_by.run_id} replace "
+                           "--defect-fixed ERRATUM_ID`; Q-exclusion-breaker)")
+    return out
+
+
+def awaiting_replacement(state: SchedulerState) -> dict[str, str]:
+    """{run_id: why} of the excluded runs that wait for the operator's `schedule resolve RUN replace`
+    (Q-exclusion-breaker, Table 9.1: "With or without a defect, the operator then runs `schedule resolve RUN replace`,
+    so every exclusion is repeated with the next unused seed as Part 5.6 requires").
+
+    Such a run is excluded and left without a replacement (``SchedulerState.replaced_by``): by the circuit breaker's
+    pause (``Scheduler._paused_by``), or deferred for uncommitted or moved code, or found in the ledger, which
+    ``schedule status`` lists among its decisions with the steps before `replace`. Left out are the excluded runs
+    that `replace` does not repeat: a continuation (it takes no new seed: the group decides by an amendment, Table
+    9.1, and its parent's gap or few-shot fields stay missing), an auxiliary run (never repeated; Q-warm-start: its
+    blocked dependent is replaced instead), and every run of an arm stopped at its seed target, whatever its own
+    cause (``Scheduler._seed_target_stop``, here from the state: ``_state_stops``), which did not complete its seeds
+    and gets no further replacement unless a fixed defect resumes it. A run excluded by the 'exclude' interruption
+    policy, which the stop does not count, waits like any other.
+    """
+    stop = _state_stops(state)
+    out: dict[str, str] = {}
+    for run_id, status in state.statuses.items():
+        spec = state.specs[run_id]
+        if (status != "excluded" or run_id in state.replaced_by or spec.group in manifest.CONTINUATION_GROUPS
+                or run_id in state.auxiliary or stop(spec) is not None):
+            continue
+        out[run_id] = (f"excluded without a replacement: it waits for the operator's `schedule resolve {run_id} "
+                       f"replace`, which repeats it with the next unused seed of arm {spec.arm_id} "
+                       "(Q-exclusion-breaker; Part 5.6; `schedule status` gives the steps before it)")
+    return out
+
+
+def excluded_not_in_ledger(state: SchedulerState) -> dict[str, str]:
+    """{run_id: why} of the excluded runs whose exclusion is not in the ledger yet (``SchedulerState.unrecorded``;
+    Part 5.6: "the exclusion and its cause are recorded in the ledger").
+
+    The scheduler writes the record right after the exclusion and retries it at every pass, but `schedule run` ends
+    idle once nothing is left to launch, with the record still unwritten when its write keeps failing or waits
+    (``Scheduler._ledger_code_problem``: uncommitted code, or code the scheduler loaded that HEAD changed);
+    `schedule status` then lists `schedule resolve RUN retry-ledger` among its decisions. A ledger frozen before it
+    lacks the exclusion and its cause (and under-counts its arm's exclusions, which Q-exclusion-breaker reports with
+    each arm). A continuation is no ledger row: its exclusion is marked recorded at once (the event log keeps it),
+    unless the scheduler stopped before, which the next `schedule run` or `retry-ledger` completes.
+    """
+    return {run_id: ("excluded, but its exclusion is not in the ledger yet (Part 5.6: the exclusion and its cause "
+                     f"are recorded in the ledger): `schedule resolve {run_id} retry-ledger` records it, or says why "
+                     "it cannot (`schedule status` lists it)")
+            for run_id in state.statuses if run_id in state.unrecorded}
 
 
 def expected_records(row: Any) -> list[tuple[str, str | None]]:
@@ -2316,8 +2635,11 @@ def expected_records(row: Any) -> list[tuple[str, str | None]]:
     return out
 
 
-def expected_fields(row: Any) -> list[str]:
-    """The enrichment fields a completed ledger row should hold once enriched (Appendix B)."""
+def expected_fields(row: Any, stopped: Container[str] = ()) -> list[str]:
+    """The enrichment fields a completed ledger row should hold once enriched (Appendix B).
+
+    ``stopped``: the arms whose flags never come (``stopped_arms``; Q-exclusion-breaker), of whose rows matched and
+    infeasible are not expected."""
     if not row.completed:
         return []
     pilot = _is_pilot(row.run_id)
@@ -2329,6 +2651,8 @@ def expected_fields(row: Any) -> list[str]:
             fields += list(CONDITION_FIELDS.values())
         elif manifest.is_auxiliary_row(row.model_dump()):
             pass  # an auxiliary run is left out of its arm (arm_readiness): `enrich match` never flags it
+        elif _arm_id({"run_id": row.run_id, "seed": row.seed}) in stopped:
+            pass  # its arm, or its task's reference arm, did not complete its seeds: `enrich match` never flags it
         else:
             fields += ["matched", "infeasible"]
             if row.matched is True:
@@ -2348,35 +2672,66 @@ def _missing_field(row: Any, name: str) -> bool:
     return False
 
 
+# The scheduler statuses of a run that has finished: ``completeness_report`` counts the others as not finished (apart
+# from a blocked run that never runs, ``blocked_for_good``), and the command line's ``completeness`` prints them
+# (pilot/__main__.py). An excluded run left without a replacement may still wait for the operator's `replace`, and
+# one whose exclusion is not in the ledger yet for its record; each is counted apart (``awaiting_replacement``,
+# ``excluded_not_in_ledger``).
+FINISHED_STATUSES = ("ledgered", "continued", "excluded", "superseded")
+
+
 def completeness_report(ledger_path: Path, state: SchedulerState | None = None) -> dict[str, Any]:
     """Per arm: runs queued and their statuses, ledger rows, enrichment fields still missing and
     supplement records still missing (HANDOVER.md section 4, task 33; the operator's tool before the freeze).
 
     Read-only: the ledger, its supplement and (``state``) the data root's scheduler state are read,
-    nothing is written. Continuations are arms of their own in the scheduler's counts.
+    nothing is written. Continuations are arms of their own in the scheduler's counts. With a scheduler
+    state, whose surplus seeds per arm set the seed targets (none stored: 0, as ``Scheduler.seed_target``
+    reads it), the arms whose flags never come (``stopped_arms``; Q-exclusion-breaker) are listed under
+    ``stopped`` and in the notes, and matched and infeasible are not expected of their rows; a blocked run
+    that never runs (``blocked_for_good``: only a replacement in an arm that did not complete its seeds
+    would release it) is listed under ``blocked_for_good``, counted per arm and in the notes, and not
+    counted as not finished (so the freeze can then be ready); an excluded run that waits for the
+    operator's `schedule resolve RUN replace` (``awaiting_replacement``: e.g. one the circuit breaker's
+    pause left without a replacement, which an arm without a completed run shows in no field) is listed
+    under ``awaiting_replacement``, counted per arm and in the totals, and named in the notes; so is an
+    excluded run whose exclusion is not in the ledger yet (``excluded_not_in_ledger``: its record failed
+    or waits, and `schedule run` can end idle without it; `schedule resolve RUN retry-ledger` writes it),
+    under ``excluded_not_in_ledger``; without a state, no arm is taken as stopped and no run is listed
+    under any of the three.
     """
     from pilot.scheduler import DONE_TRAINING
 
     ledger_path = Path(ledger_path)
     rows = _rows(ledger_path) if ledger_path.exists() else []
+    dumps = [r.model_dump(mode="python") for r in rows]
+    stopped = {} if state is None else stopped_arms(dumps, int(state.settings.get("surplus_extra") or 0))
+    never_run = {} if state is None else blocked_for_good(state)
+    unrepeated = {} if state is None else awaiting_replacement(state)
+    unrecorded = {} if state is None else excluded_not_in_ledger(state)
     arms: dict[str, dict[str, Any]] = {}
 
     def arm(key: str) -> dict[str, Any]:
-        return arms.setdefault(key, {"queued": 0, "trained": 0, "ledgered": 0, "by_status": {}, "ledger_rows": 0,
+        return arms.setdefault(key, {"queued": 0, "trained": 0, "ledgered": 0, "by_status": {}, "blocked_for_good": 0,
+                                     "awaiting_replacement": 0, "excluded_not_in_ledger": 0, "ledger_rows": 0,
                                      "completed": 0, "fields_missing": {}, "records_missing": {}})
 
-    for run_id, spec in (state.specs.items() if state else ()):
-        entry = arm(spec.arm_id)
-        entry["queued"] += 1
-        status = state.statuses[run_id]
-        entry["by_status"][status] = entry["by_status"].get(status, 0) + 1
-        entry["trained"] += int(status in DONE_TRAINING)  # training finished (continuations: "continued")
-        entry["ledgered"] += int(status == "ledgered")
-    for row in rows:
-        entry = arm(_arm_id(row.model_dump(mode="python")))
+    if state is not None:
+        for run_id, spec in state.specs.items():
+            entry = arm(spec.arm_id)
+            entry["queued"] += 1
+            status = state.statuses[run_id]
+            entry["by_status"][status] = entry["by_status"].get(status, 0) + 1
+            entry["blocked_for_good"] += int(run_id in never_run)  # blocked: not counted as not finished
+            entry["awaiting_replacement"] += int(run_id in unrepeated)  # excluded: finished, its `replace` to come
+            entry["excluded_not_in_ledger"] += int(run_id in unrecorded)  # excluded: finished, its record to come
+            entry["trained"] += int(status in DONE_TRAINING)  # training finished (continuations: "continued")
+            entry["ledgered"] += int(status == "ledgered")
+    for row, dump in zip(rows, dumps, strict=True):
+        entry = arm(_arm_id(dump))
         entry["ledger_rows"] += 1
         entry["completed"] += int(bool(row.completed))
-        for name in expected_fields(row):
+        for name in expected_fields(row, stopped):
             if _missing_field(row, name):
                 entry["fields_missing"].setdefault(name, []).append(row.run_id)
         for kind, part in expected_records(row):
@@ -2386,13 +2741,20 @@ def completeness_report(ledger_path: Path, state: SchedulerState | None = None) 
         "arms": len(arms), "queued": sum(a["queued"] for a in arms.values()), "ledger_rows": len(rows),
         "fields_missing": sum(len(v) for a in arms.values() for v in a["fields_missing"].values()),
         "records_missing": sum(len(v) for a in arms.values() for v in a["records_missing"].values()),
-        "not_finished": sum(n for a in arms.values() for s, n in a["by_status"].items()
-                            if s not in ("ledgered", "continued", "excluded", "superseded")),
+        "not_finished": sum(n for a in arms.values() for s, n in a["by_status"].items() if s not in FINISHED_STATUSES)
+        - len(never_run),
+        "arms_stopped": len(stopped), "blocked_for_good": len(never_run), "awaiting_replacement": len(unrepeated),
+        "excluded_not_in_ledger": len(unrecorded),
     }
     return {"ledger": str(ledger_path), "scheduler_state": state is not None, "totals": totals,
-            "arms": dict(sorted(arms.items())),
+            "arms": dict(sorted(arms.items())), "stopped": stopped, "blocked_for_good": never_run,
+            "awaiting_replacement": unrepeated, "excluded_not_in_ledger": unrecorded,
             "notes": ["sensitivity_battery records (Part 4.1 rule 7 (a)) depend on the tolerance-5.0 matching and are "
-                      "not counted here; run `enrich sensitivity-battery`"]}
+                      "not counted here; run `enrich sensitivity-battery`",
+                      *(f"{a}: {why}; matched and infeasible are not expected of its rows" for a, why in stopped.items()),
+                      *(f"{r}: {why}; it is not counted as not finished" for r, why in never_run.items()),
+                      *(f"{r}: {why}" for r, why in unrepeated.items()),
+                      *(f"{r}: {why}" for r, why in unrecorded.items())]}
 
 
 def _repo_rel(path: Path) -> str:
@@ -2482,8 +2844,13 @@ def freeze_report(ledger_path: Path, *, state: SchedulerState | None = None, dat
     the analysis code since the one it records (``analysis_changes_since``; Part 5.8: "not edited
     between the go decision and the final analysis except to fix errors, each of which is recorded
     in Part 9"); and the completeness totals.
-    ``ready`` is True when nothing is missing, nothing is unfinished and the tree is clean; ``problems``
-    says why not.
+    ``ready`` is True when the ledger exists, nothing is missing, nothing is unfinished (a blocked run that
+    never runs, ``blocked_for_good``, is not unfinished), no excluded run waits for the operator's `replace`
+    (``awaiting_replacement``) or for its record in the ledger (``excluded_not_in_ledger``: `schedule
+    resolve RUN retry-ledger`), a scheduler state was read, the tree is clean, every go report (in the
+    directory or committed at HEAD) is committed at HEAD, readable and in the working tree, and there is
+    one the decision was taken from, which records a full commit whose analysis changes git lists;
+    ``problems`` says why not.
     """
     from analysis.records import IMPORTED_CODE
     from pilot.scheduler import SchedulerConfig
@@ -2502,7 +2869,7 @@ def freeze_report(ledger_path: Path, *, state: SchedulerState | None = None, dat
         candidates.append(SchedulerConfig(data_root=Path(data_root)).state_path)
     for path in candidates:
         if path.is_file():
-            files[_repo_rel(path)] = _sha256(path)
+            files[_repo_rel(path)] = file_sha256(path)
     problems: list[str] = []
     head = provenance.commit_hash()
     dirty = provenance.dirty_paths()
@@ -2552,6 +2919,12 @@ def freeze_report(ledger_path: Path, *, state: SchedulerState | None = None, dat
                             "records are missing (`python -m pilot completeness`)")
         if totals["not_finished"]:
             problems.append(f"{totals['not_finished']} scheduled runs have not finished")
+        if totals["awaiting_replacement"]:
+            problems.append(f"{totals['awaiting_replacement']} excluded run(s) wait for the operator's `schedule "
+                            "resolve RUN replace` (Q-exclusion-breaker; `python -m pilot completeness` names them)")
+        if totals["excluded_not_in_ledger"]:
+            problems.append(f"{totals['excluded_not_in_ledger']} exclusion(s) are not in the ledger yet (`schedule "
+                            "resolve RUN retry-ledger`; Part 5.6; `python -m pilot completeness` names them)")
     if state is None:
         problems.append("no scheduler state was read (pass the data root)")
     return {

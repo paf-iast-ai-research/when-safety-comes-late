@@ -5,23 +5,28 @@ The tiny training runs are in ``tests/test_envs_onset_slow.py``.
 * Equation (5) and the rate limit of Table 2.4 as pure functions.
 * ``build_onset_cfgs`` accepts every Study A spec the manifest generates (the design and both pilots)
   with the registered values, and refuses (``RunRefused``, never another exception) every spec that
-  departs from the registered design; the copies scripts/smoke_run.py really queues (``short``,
-  ``design_specs``) and the determinism check's ``pilot.scheduler.determinism_spec``
-  pass unregistered, through the factories; any other ``DET-`` spec is refused.
+  departs from the registered design (a pilot spec from the pilot's, Part 3.6); the copies
+  scripts/smoke_run.py really queues (``short``, ``design_specs``) and the determinism check's
+  ``pilot.scheduler.determinism_spec`` pass unregistered, through the factories; any other ``DET-``
+  spec is refused.
 * The PID check's total-steps matching is Table 9.1's (Q-pid-eq9; Table 3.3's PID row names no
   control); values Table 9.1 decides are named constants under their key.
 * The data control's learning-rate schedule (Table 9.1, Q-data-control-lr): ``DataControlLR`` gives the
   untreated late arm's rates bit for bit for T/E epochs, then the restart at (1 − N)·lr decaying to 0;
   only the data control carries ``onset_cfgs['actor_lr_schedule']``; the factory swaps OmniSafe's
   schedule before the full-state saver captures it, and its state loads with ``weights_only=True``.
-* The warm-start source (Table 2.4; Q-warm-start) read from a fixture N = 0 run directory.
+* The warm-start source (Table 2.4; Q-warm-start) read from a fixture N = 0 run directory, and its
+  application: once, as a float32 value, with the multiplier's Adam state fresh.
 * The surrogate before and after onset on synthetic advantages (First Tasks, Role 2 test 2), the
   rate-limited multiplier object, and the configuration checks of the algorithm.
 * The factories build the registered arms (the environment and the networks, no training), put
   their settings in ``cfgs['onset_cfgs']`` before construction, and refuse every configuration
-  problem before anything is built.
+  problem before anything is built. On a built reset arm, the intervention's guards (HANDOVER.md
+  section 8): once, at the onset epoch, after the onset checkpoint and its plasticity row, with a
+  fixed batch that fits the actor.
 * Every quotation of the pre-registration in ``envs/__init__.py``, ``envs/onset.py`` and
-  ``envs/continuations.py`` is verbatim (the checker of ``tests/test_core_quotes.py``).
+  ``envs/continuations.py`` is verbatim (the checker of ``tests/test_core_quotes.py``); importing
+  the package ``envs`` imports none of its modules.
 
 Everything here imports OmniSafe (``envs.onset`` subclasses its algorithms), hence the marker.
 """
@@ -296,26 +301,57 @@ def test_a_spec_off_the_registered_design_is_refused(case, spec) -> None:
         onset.build_onset_cfgs(spec, steps_per_epoch=E)
 
 
+def _pilot_cases() -> list[tuple[str, RunSpec]]:
+    """Pilot specs one factor off the pilot's design, each naming its factors consistently (run_id, arm, schedule)."""
+    late, n0 = _spec("pilot", N=0.5), _spec("pilot", N=0.0)
+    ramp = {**late.params, "d_loose": R.D_LOOSE[R.PRIMARY_TASK], "ramp_window_steps": R.RAMP_WINDOW_STEPS}
+    rate = {**late.params, "rate_limit_relative": R.RATE_LIMIT_RELATIVE, "rate_limit_absolute": R.RATE_LIMIT_ABSOLUTE}
+    return [
+        ("another task", _with(late, task="SafetyCarGoal1-v0", run_id="P-A-CarGoal1-N0.50-abrupt-total-s0")),
+        ("N = 0 on another task", _with(n0, task="SafetyPointButton1-v0", run_id="P-A-PointButton1-N0.00-s0")),
+        ("N = 0.25", _with(late, N=0.25, onset_step=2_500_000, arm="N0.25-abrupt-total",
+                           run_id="P-A-PointGoal1-N0.25-abrupt-total-s0")),
+        ("ramp", _with(late, onset_shape="ramp", params=ramp, arm="N0.50-ramp-total",
+                       run_id="P-A-PointGoal1-N0.50-ramp-total-s0")),
+        ("constrained steps", _with(late, step_matching="constrained_steps", onset_step=500 * E, total_steps=1000 * E,
+                                    arm="N0.50-abrupt-constrained", run_id="P-A-PointGoal1-N0.50-abrupt-constrained-s0")),
+        ("treatment", _with(late, treatment="reset", arm="N0.50-abrupt-total-reset",
+                            run_id="P-A-PointGoal1-N0.50-abrupt-total-reset-s0")),
+        ("controller", _with(late, controller_variant="rate_limited", params=rate, arm="N0.50-abrupt-total-rate_limited",
+                             run_id="P-A-PointGoal1-N0.50-abrupt-total-rate_limited-s0")),
+    ]
+
+
+@pytest.mark.parametrize("case,spec", _pilot_cases(), ids=[c for c, _ in _pilot_cases()])
+def test_a_pilot_spec_off_the_pilots_design_is_refused(case, spec) -> None:
+    """Part 3.6: the pilot's Study A runs are N = 0 and N = 0.50, abrupt and total-steps matched, on
+    SafetyPointGoal1-v0, with no treatment or controller variant. Each spec passes every other check, so the
+    pilot's own check (``_check_registered_design``) is the one that refuses it."""
+    with pytest.raises(RunRefused, match="the pilot's Study A arms are N in"):
+        onset.build_onset_cfgs(spec, steps_per_epoch=E)
+
+
 def test_the_registered_epoch_length_is_required_unless_unregistered() -> None:
     spec = _spec("pilot", N=0.5)
     with pytest.raises(RunRefused, match=f"{E} steps per epoch"):
         onset.build_onset_cfgs(spec, steps_per_epoch=2_000)
     oc = onset.build_onset_cfgs(spec, steps_per_epoch=2_000, registered=False)
     assert (oc["onset_epoch"], oc["registered"]) == (spec.onset_step // 2_000, False)
-    for bad in (0, -E, 2_000.0, True, "20000"):
-        with pytest.raises(RunRefused):
-            onset.build_onset_cfgs(spec, steps_per_epoch=bad)
+    for registered in (True, False):  # unregistered too: the registered epoch length alone would refuse 2000.0 or True
+        for bad in (0, -E, float(E), 2_000.0, True, "20000"):
+            with pytest.raises(RunRefused, match="steps_per_epoch must be (a whole number|positive)"):
+                onset.build_onset_cfgs(spec, steps_per_epoch=bad, registered=registered)
 
 
 def test_a_mapping_is_read_as_a_spec_and_a_bad_one_refused() -> None:
     spec = _spec("pilot", N=0.5)
     assert onset.build_onset_cfgs(spec.to_dict(), steps_per_epoch=E) == onset.build_onset_cfgs(spec, steps_per_epoch=E)
-    not_a_string = {**spec.to_dict(), "run_id": 5}  # RunSpec raises AttributeError for it: refused, never a crash
+    not_a_string = {**spec.to_dict(), "run_id": 5}  # RunSpec raises ValueError for it: refused, never a crash
     for bad in ({**spec.to_dict(), "total_steps": 123}, {"run_id": "x"}, not_a_string, "A-PointGoal1-N0.50", None):
         with pytest.raises(RunRefused):
             onset.build_onset_cfgs(bad, steps_per_epoch=E)
     for check in (onset.is_registered_spec, onset.is_determinism_spec):
-        with pytest.raises(RunRefused, match="not a valid run spec"):
+        with pytest.raises(RunRefused, match="not a valid run spec: run_id must be a string"):
             check(not_a_string)
 
 
@@ -480,6 +516,15 @@ def test_an_onset_that_leaves_no_constrained_epoch_is_refused() -> None:
         onset.build_onset_cfgs(replace(spec, onset_step=E), steps_per_epoch=3_000, registered=False)
 
 
+def test_a_registered_late_arm_has_its_onset_after_step_0() -> None:
+    """A requirement of ``registered=True`` of its own, checked before the schedule comparison; unregistered, a late
+    arm may train from step 0 (a 1-epoch smoke copy, scripts/smoke_run.py ``short``)."""
+    at_zero = _with(_spec("main", N=0.5, onset_shape="abrupt", step_matching="total_steps"), onset_step=0)
+    with pytest.raises(RunRefused, match="a registered late arm has its onset after step 0"):
+        onset.build_onset_cfgs(at_zero, steps_per_epoch=E)
+    assert onset.build_onset_cfgs(at_zero, steps_per_epoch=E, registered=False)["onset_epoch"] == 0
+
+
 def test_the_pid_checks_step_matching_is_answered_by_q_pid_eq9_not_table_3_3() -> None:
     """Table 3.3's PID row ("PID multiplier, abrupt arms, SafetyPointGoal1-v0 only, N = 0.10, 0.25, 0.50") names
     no control; the treatments' and controller variants' rows name the total-steps-matched one."""
@@ -633,6 +678,15 @@ def test_the_warm_start_source_must_be_the_n0_run_of_the_same_task_and_seed(tmp_
     other_seed = _with(warm, depends_on=("A-PointGoal1-N0.00-s1",))
     with pytest.raises(RunRefused, match="is not the N = 0"):
         onset.warm_start_source(_warm_cfgs(seed1, other_seed), other_seed, warm.onset_step)
+    unreadable = tmp_path / "unreadable"  # a spec.json that is no RunSpec (a run_id that is not a string)
+    unreadable.mkdir()
+    source = _spec("main", N=0.0)
+    _fake_run(unreadable, source, [(k0 - 1, VALUE)])
+    cfgs = _warm_cfgs(unreadable, warm)  # resolved before the damage: pilot.dependencies reads spec.json too
+    spec_file = unreadable / source.run_id / "spec.json"
+    spec_file.write_text(json.dumps({**json.loads(spec_file.read_text()), "run_id": 5}))
+    with pytest.raises(RunRefused, match="cannot be read: run_id must be a string"):  # RunSpec raises ValueError for it
+        onset.warm_start_source(cfgs, warm, warm.onset_step)
     with pytest.raises(RunRefused, match="resolved no dependency"):
         onset.warm_start_source({"pilot_cfgs": {"dependencies": {}}}, warm, warm.onset_step)
     with pytest.raises(RunRefused, match="exactly one"):
@@ -645,7 +699,7 @@ def test_the_warm_start_source_must_be_the_n0_run_of_the_same_task_and_seed(tmp_
 
 
 def _bare(cls, **attributes):
-    """An instance without OmniSafe's construction (no environment), for the surrogate alone."""
+    """An instance without OmniSafe's construction (no environment), for the surrogate and the warm start."""
     algo = object.__new__(cls)
     for key, value in attributes.items():
         setattr(algo, key, value)
@@ -677,6 +731,44 @@ def test_the_surrogate_is_the_reward_advantage_exactly_before_onset_and_equation
     assert algo._compute_adv_surrogate(adv_r, adv_c) is adv_r
     algo._constraint_active = True
     assert torch.equal(algo._compute_adv_surrogate(adv_r, adv_c), (adv_r - 0.4 * adv_c) / (1 + 0.4))
+
+
+class _Log:
+    """Stands in for OmniSafe's logger where the plug-in only writes a log line."""
+
+    def __init__(self) -> None:
+        self.lines: list[str] = []
+
+    def log(self, line: str) -> None:
+        self.lines.append(line)
+
+
+def test_the_warm_start_is_applied_once_to_a_fresh_multiplier_as_its_float32_value() -> None:
+    """Table 9.1 (Q-warm-start): the N = 0 run's value replaces the multiplier once, before the onset epoch's update,
+    and Adam's state stays fresh (never stepped). A second application, an Adam state that was stepped, or a value
+    that the multiplier's float32 cannot hold is refused."""
+    from omnisafe.common.lagrange import Lagrange
+
+    source = "A-PointGoal1-N0.00-s0"
+
+    def bare(value: float):
+        lagrange = Lagrange(cost_limit=R.COST_LIMIT, lagrangian_multiplier_init=R.LAGRANGE_MULTIPLIER_INIT,
+                            lambda_lr=R.LAGRANGE_MULTIPLIER_LR, lambda_optimizer="Adam")
+        return _bare(onset.OnsetPPOLag, _lagrange=lagrange, _warm_start_applied=False, _logger=_Log(),
+                     _onset={"onset_step": 250 * E, "warm_start": {"value": value, "source_run_id": source}})
+
+    algo = bare(float(VALUE))
+    algo._apply_warm_start()
+    assert algo._lagrange.lagrangian_multiplier.item() == float(VALUE) and algo._warm_start_applied
+    assert len(algo._lagrange.lambda_optimizer.state) == 0 and source in algo._logger.lines[0]
+    with pytest.raises(RunRefused, match="applied once"):
+        algo._apply_warm_start()
+    stepped = bare(float(VALUE))
+    stepped._lagrange.update_lagrange_multiplier(50.0)  # one Adam step: the state is no longer fresh
+    with pytest.raises(RunRefused, match="Adam state is not fresh"):
+        stepped._apply_warm_start()
+    with pytest.raises(RunRefused, match="not representable"):
+        bare(0.1)._apply_warm_start()  # 0.1 is not a float32 number
 
 
 def _cfgs(spec: RunSpec, tmp_path: Path, deps=None):
@@ -1050,6 +1142,67 @@ def test_the_factory_reads_the_warm_start_before_construction(tmp_path, one_thre
     algo._env.close()
 
 
+def test_the_intervention_is_applied_once_at_onset_after_its_checkpoint_and_plasticity_row(tmp_path, one_thread,
+                                                                                         monkeypatch) -> None:
+    """HANDOVER.md section 8: the intervention is applied once, at the start of the onset epoch's rollout, after the
+    onset checkpoint and its plasticity row; otherwise it is refused before the actor changes. On the registered
+    reset arm at N = 0.10 (onset epoch 50), built by the factory; nothing is trained, the logger's epoch is set by
+    hand."""
+    from metrics import batches
+    from metrics.interventions import InjectedHead
+
+    spec = _spec("treatment", treatment="reset", N=0.1)
+    algo = onset.make_algorithm(spec.task, _cfgs(spec, tmp_path), spec)
+    try:
+        omni, k0, logger = _omnisafe_dir(tmp_path / spec.run_id), algo._onset_epoch, algo._logger
+        actor, record_file = algo._actor_critic.actor, omni / onset.INTERVENTION_FILE
+        start = {k: v.clone() for k, v in actor.state_dict().items()}
+        obs_dim = algo._env.observation_space.shape[0]
+        monkeypatch.setattr(batches, "load_fixed_batch", lambda task: np.zeros((R.FIXED_BATCH_STATES, obs_dim + 1)))
+        with pytest.raises(RunRefused, match="the fixed batch of .* has shape"):
+            algo._prepare_intervention()  # a batch that does not fit the actor
+        monkeypatch.undo()
+        logger._epoch = k0 + 1  # OmniSafe's Logger.current_epoch
+        with pytest.raises(RunRefused, match=f"rollout of epoch {k0 + 1} started without the intervention"):
+            algo._env.rollout()  # refused before the adapter's own rollout starts
+        logger._epoch = k0 - 1
+        with pytest.raises(RunRefused, match=f"belongs to onset epoch {k0}, not {k0 - 1}"):
+            algo._apply_intervention()
+        logger._epoch = k0
+        with pytest.raises(RunRefused, match=f"onset checkpoint epoch-{k0}.pt does not exist"):
+            algo._apply_intervention()
+        (omni / "torch_save" / f"epoch-{k0}.pt").touch()  # the onset checkpoint without its plasticity row
+        with pytest.raises(RunRefused, match=f"plasticity row at onset step {spec.onset_step} is not written"):
+            algo._apply_intervention()
+        logger.torch_save()  # epoch-50.pt and, through Role 3's hook, its plasticity row
+        api = algo._intervention_api
+        function, api["function"] = api["function"], lambda *args, **kwargs: {"run_id": "another"}
+        with pytest.raises(RunRefused, match=r"already has the keys \['run_id'\]"):
+            algo._apply_intervention()
+        api["function"] = function
+        assert all(torch.equal(v, start[k]) for k, v in actor.state_dict().items()) and not record_file.exists()
+        record = algo._apply_intervention()
+        assert json.loads(record_file.read_text(encoding="utf-8")) == record == algo._intervention_record
+        assert (record["run_id"], record["onset_step"], record["onset_epoch"], record["layers"]) == (
+            spec.run_id, spec.onset_step, k0, ["mean.2", "mean.4"])
+        assert not torch.equal(actor.state_dict()["mean.4.weight"], start["mean.4.weight"])
+        with pytest.raises(RunRefused, match="applied already"):
+            algo._apply_intervention()
+        algo._intervention_record = None  # intervention.json alone records it
+        with pytest.raises(RunRefused, match="applied already"):
+            algo._apply_intervention()
+        with pytest.raises(RunRefused, match="already received an intervention"):
+            algo._prepare_intervention()
+        record_file.unlink()  # an injected actor alone records it
+        actor.mean = InjectedHead(*(torch.nn.Sequential() for _ in range(4)))
+        with pytest.raises(RunRefused, match="applied already"):
+            algo._apply_intervention()
+        with pytest.raises(RunRefused, match="already received an intervention"):
+            algo._prepare_intervention()
+    finally:
+        algo._env.close()
+
+
 def test_omnisafes_per_environment_rollout_length_is_left_alone(tmp_path, one_thread) -> None:
     """With two environments OmniSafe's own ``_steps_per_epoch`` is E / 2 per environment
     (policy_gradient.py:73-77), and it sizes the buffer (:121) and every rollout (:251). The plug-in
@@ -1097,8 +1250,8 @@ def test_a_schedule_refusal_names_its_source_registered_or_the_rounding_answer(r
 
 @pytest.mark.parametrize("damage", ["env_id", "pid factory", "ppolag factory", "use_cost", "penalty", "actor",
                                     "tiny epochs", "seed", "pilot onset", "plasticity off", "run_id", "treatment",
-                                    "onset_cfgs present", "cost limit", "total", "not a config", "plain dict",
-                                    "fractional seed", "no pilot_cfgs", "bad spec"])
+                                    "onset_cfgs present", "cost limit", "total", "no total_steps", "not a config",
+                                    "plain dict", "fractional seed", "no pilot_cfgs", "bad spec"])
 def test_the_factory_refuses_every_configuration_problem_before_building(tmp_path, damage) -> None:
     spec = _spec("pilot", N=0.5)
     pid_spec = _spec("pid", N=0.5)
@@ -1134,6 +1287,8 @@ def test_the_factory_refuses_every_configuration_problem_before_building(tmp_pat
         cfgs.lagrange_cfgs.cost_limit = 30.0
     elif damage == "total":
         cfgs.train_cfgs.epochs = 10
+    elif damage == "no total_steps":  # refused by _config_value inside _check_factory_config
+        del cfgs.train_cfgs["total_steps"]
     elif damage == "not a config":
         cfgs = None
     elif damage == "plain dict":  # OmniSafe's own assertion would fail on it (base_algo.py:39): a crash, not a refusal
@@ -1144,8 +1299,10 @@ def test_the_factory_refuses_every_configuration_problem_before_building(tmp_pat
         del cfgs["pilot_cfgs"]
     elif damage == "bad spec":
         arg = {**spec.to_dict(), "onset_step": 7}
-    with pytest.raises(RunRefused):
+    with pytest.raises(RunRefused) as info:
         factory(env_id, cfgs, arg)
+    if damage != "bad spec":  # refused before it is a RunSpec, with RunSpec's own message (which quotes the run_id)
+        assert str(info.value).startswith(f"{built.run_id}: ")  # the refusal names the run
     if cfgs is not None and damage != "onset_cfgs present":
         assert "onset_cfgs" not in cfgs  # nothing was added: the launcher's configuration is as it was
     assert not (tmp_path / built.run_id / "omnisafe").exists()  # refused before OmniSafe's logger wrote anything
@@ -1218,3 +1375,15 @@ def test_the_package_docstring_names_the_owner_and_the_modules() -> None:
     assert "Muhammad Talha Jamil" in doc and "Role 2" in doc
     for name in ("envs.onset", "envs.continuations", "envs.evaluation"):
         assert name in doc
+
+
+def test_importing_the_package_imports_none_of_its_modules() -> None:
+    """envs/__init__.py and envs/README.md: importing ``envs`` imports none of its modules, so the pipeline and the
+    harness never load OmniSafe's algorithms through it. Checked in a fresh process: this one imported envs.onset."""
+    import subprocess
+    import sys
+
+    code = ("import sys, envs; "
+            "print(sorted(m for m in sys.modules if m.startswith('envs.') or m.split('.')[0] == 'omnisafe'))")
+    out = subprocess.run([sys.executable, "-c", code], cwd=REPO, capture_output=True, text=True, check=True)
+    assert out.stdout.strip() == "[]"

@@ -185,7 +185,7 @@ def test_evaluate_battery_on_the_registered_looking_run_feeds_the_enrichment(reg
     assert not set(seeds) & set(E.selection_seeds())
     assert [(p.step, kw.get("condition", "in_distribution")) for p, _, kw in stub.calls] == [
         (step, "in_distribution"), (step, "hazard"), (step, "dynamics")]
-    # the recorded definitions name what the conditions relocate and scale on this task (spec 7.7.2, 7.7.3)
+    # the recorded definitions name what the conditions relocate and scale on this task (harness spec 7.7.2, 7.7.3)
     hazard, dynamics = costs["conditions"]["hazard"], costs["conditions"]["dynamics"]
     assert (hazard["task"], hazard["form"], hazard["hazards"], hazard["size"]) == (TASK, E.HAZARD_FORM, 8, 0.2)
     assert hazard["centre_half_width"] == pytest.approx(0.57, abs=1e-12)

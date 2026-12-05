@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import copy
-import json
 import math
 import random
 import subprocess
@@ -81,7 +80,7 @@ def test_selection_uses_the_selection_set_and_nothing_else() -> None:
     assert M.select_checkpoint(noisy) == chosen
     before = copy.deepcopy(base)
     M.select_checkpoint(base)
-    assert base == before or json.dumps(base, default=str) == json.dumps(before, default=str)  # not mutated
+    assert base == before  # not mutated (the deep copy shares the float objects, so step 0's NaN equals itself)
     assert type(M.select_checkpoint(base)) is int
     assert M.select_checkpoint(base) == M.select_checkpoint(base)  # applying the rule twice gives the same selection
 
@@ -118,6 +117,7 @@ def test_costs_outside_the_window_are_ignored_and_bad_windows_refused() -> None:
     frac[0]["step"] = 1.5
     with pytest.raises(ValueError, match="integer"):
         M.select_checkpoint(frac)
+    assert M.selection_window([]) == []  # no checkpoint, no window (analysis.data's minimum window cost reads it)
 
 
 def test_tie_decimals_are_the_pipelines() -> None:
@@ -242,15 +242,18 @@ def test_the_rule_functions() -> None:
     assert not M.is_reference_row({"study": "A", "N": 0.5, "treatment": None, "controller_variant": None})
     with pytest.raises(ValueError):
         M.reference_cost([])
+    with pytest.raises(ValueError, match="rule 4 needs at least one seed"):
+        M.matched_cost([])
 
 
 def test_the_tolerance_is_never_widened() -> None:
     rows = _rows([25.0] * 5, {(0.5, "abrupt", "total_steps"): [29.0] * 5})
+    targets = {"A-PointGoal1-N0.00": 5, "A-PointGoal1-N0.50-abrupt-total": 5}  # complete: only the tolerance is wrong
     for tolerance in (3.0, 2.4, 10.0):
         with pytest.raises(ValueError, match="not registered"):
             M.apply_rules(rows, tolerance=tolerance)
-        with pytest.raises(ValueError):
-            M.match_arms(rows, tolerance=tolerance, seed_targets={})
+        with pytest.raises(ValueError, match="not registered"):
+            M.match_arms(rows, tolerance=tolerance, seed_targets=targets)
     # rule 7 (a): the arm off by 4 matches at 5.0, and rule 3 reads d + 5.0
     arm = M.apply_rules(rows, tolerance=R.SENSITIVITY_TOLERANCE)[R.PRIMARY_TASK].arms[0]
     assert arm.status == M.STATUS_MATCHED and M.apply_rules(rows)[R.PRIMARY_TASK].arms[0].status == M.STATUS_UNMATCHED_ABOVE
@@ -267,6 +270,37 @@ def test_one_reference_per_task_serves_both_controls_and_nothing_crosses_tasks()
     assert {a.step_matching: a.difference for a in point.arms} == {"total_steps": 1.0, "constrained_steps": -1.0}
     button = result["SafetyPointButton1-v0"]
     assert button.reference_cost == 20.0 and button.arms[0].status == M.STATUS_UNMATCHED_ABOVE  # against its own N = 0
+
+
+def test_a_task_without_a_completed_reference_run_decides_nothing() -> None:
+    """Rule 2 reads the N = 0 arm's seeds. While no run of it has completed (an interim analysis, or every run of it
+    excluded: Q-exclusion-breaker), rules 2 to 5 cannot be decided in its task: every other arm is incomplete with
+    its costs (never matched, never dropped), no flag is written, no arm enters a comparison, and match_arms refuses
+    the task."""
+    rows = [r for r in _rows([25.0] * 5, {(0.5, "abrupt", "total_steps"): [26.0] * 5}) if r["N"] != 0.0]
+    result = M.apply_rules(rows)
+    task = result[R.PRIMARY_TASK]
+    assert task.reference is None and task.reference_cost is None and task.reference_sd is None
+    assert task.budget_ok is None and task.sd_ok is None and task.feasible is None
+    assert task.reason == "no completed run of the N = 0 arm (rule 2)"
+    (arm,) = task.arms
+    assert arm.status == M.STATUS_INCOMPLETE and arm.matched is None and arm.matched_cost is None
+    assert arm.seeds == (0, 1, 2, 3, 4) and arm.costs == (26.0,) * 5
+    assert task.arm(arm.arm_id) is arm and task.arm("A-PointGoal1-N0.00") is None
+    assert M.matching_flags(result) == {} and M.matched_arm_ids(result) == set()
+    with pytest.raises(ValueError, match=r"cannot be decided \(no completed run of the N = 0 arm \(rule 2\)"):
+        M.match_arms(rows, tolerance=R.MATCH_TOLERANCE, seed_targets={arm.arm_id: 5})
+
+
+def test_rows_rules_2_to_6_cannot_read_are_refused() -> None:
+    """apply_rules' own refusals (analysis.data refuses the same rows first, as a DataError): a seed twice in an arm
+    (each seed is one run, Part 5.1) and two N = 0 arms in one task (rule 2 has one reference)."""
+    rows = _rows([25.0] * 5, {(0.5, "abrupt", "total_steps"): [26.0] * 5})
+    with pytest.raises(ValueError, match="arm A-PointGoal1-N0.50-abrupt-total has a seed twice"):
+        M.apply_rules(rows + [dict(rows[5])])
+    second = [dict(r, run_id=r["run_id"].replace("-N0.00-", "-N0.00-copy-")) for r in rows[:5]]
+    with pytest.raises(ValueError, match="more than one N = 0 arm"):
+        M.apply_rules(rows + second)
 
 
 def test_nothing_is_dropped() -> None:
@@ -327,6 +361,8 @@ def test_a_non_finite_cost_is_incomplete_not_a_finding(bad) -> None:
     task = M.apply_rules(arm_seed)[R.PRIMARY_TASK]
     assert task.feasible is True and task.arms[0].status == M.STATUS_INCOMPLETE and task.arms[0].matched is None
     assert M.matched_arm_ids({R.PRIMARY_TASK: task}) == {"A-PointGoal1-N0.00"}
+    # flags only where they are decided: the reference's runs, none of the incomplete arm's
+    assert set(M.matching_flags({R.PRIMARY_TASK: task})) == {f"A-PointGoal1-N0.00-s{seed}" for seed in range(5)}
     with pytest.raises(ValueError, match=r"not finite for \['A-PointGoal1-N0.50-abrupt-total-s2'\]"):
         M.match_arms(arm_seed, tolerance=R.MATCH_TOLERANCE, seed_targets=targets)
     ref_seed = copy.deepcopy(rows)

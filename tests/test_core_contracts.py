@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import json
 import math
-import sys
 import warnings
 from collections import Counter
 from fractions import Fraction
@@ -77,7 +76,6 @@ def test_a_harness_whose_own_import_fails_shows_the_real_error(tmp_path, monkeyp
     with pytest.raises(ModuleNotFoundError) as exc:
         contracts.load_evaluator(_det_spec())
     assert exc.value.name == "wpcore_library_that_is_not_installed"
-    sys.modules.pop("wpcore_fake_harness", None)
 
 
 # ---------------------------------------------------------------------------
@@ -101,9 +99,10 @@ def test_extra_checkpoint_steps_of_each_kind_of_run() -> None:
     assert contracts.extra_checkpoint_steps(fewshot) == [500_000]  # Table 2.5: the middle horizon is off the grid
     short = manifest.apply_cuts([fewshot], manifest.CUTS[:3])[0]  # cut 3: first horizon only
     assert contracts.extra_checkpoint_steps(short) == []
-    # the determinism check has no manipulation step, but an onset (the launcher's slow test) is saved
-    assert contracts.extra_checkpoint_steps(RunSpec.from_dict({**_det_spec().to_dict(), "total_steps": 40_000,
-                                                               "onset_step": 20_000})) == [20_000]
+    # a plug-in outside Study A's (the ppolag determinism check, given an onset) saves the onset, no manipulation step:
+    # the onset 300,000 and onset + 200,000 = 500,000 both lie off the grid and within the run; only the onset is listed
+    assert contracts.extra_checkpoint_steps(RunSpec.from_dict({**_det_spec().to_dict(), "total_steps": 1_000_000,
+                                                               "onset_step": 300_000})) == [300_000]
     assert all(contracts.extra_checkpoint_steps(s) == [] for s in manifest.design("study_b"))
     # no continuation saves the end-relative window: rule 1 does not select from it
     parent = next(s for s in manifest.design("main") if s.N == 0.50)
@@ -197,6 +196,21 @@ def test_an_off_grid_total_too_short_for_the_window_is_named(monkeypatch) -> Non
     assert "-700000" not in str(info.value)  # no negative step is named as missing
 
 
+def test_an_on_grid_total_too_short_for_the_window_is_refused_too() -> None:
+    """Q-selection-window's window is total - k x 200,000 (k = 0..9) for every run: an on-grid total below 1,800,000
+    steps is refused as an off-grid one is, never given a 'window' that holds step 0 and an off-grid checkpoint, and
+    no negative step is named as missing; 1,800,000 steps hold the window exactly."""
+    ten = sorted(set(range(0, 1_600_001, 200_000)) | {500_000})  # nine grid checkpoints and an onset
+    with pytest.raises(ContractError, match=r"the total 1,600,000 is shorter than the 10-checkpoint"):
+        contracts.selection_window(ten, 1_600_000)
+    eleven = sorted(set(range(0, 1_000_001, 200_000)) | set(range(100_000, 1_000_000, 200_000)))
+    with pytest.raises(ContractError, match=r"the total 1,000,000 is shorter than the 10-checkpoint") as info:
+        contracts.selection_window(eleven, 1_000_000)
+    assert "-200000" not in str(info.value)
+    exact = list(range(0, 1_800_001, 200_000))
+    assert contracts.selection_window(exact, 1_800_000) == exact == contracts.end_relative_window(1_800_000)
+
+
 def test_the_selection_window_does_not_depend_on_the_order_of_the_steps() -> None:
     """``steps`` are sorted on entry, so a descending list gives the same window."""
     grid = list(range(0, 2_000_001, 200_000))
@@ -253,7 +267,8 @@ def test_selection_keys_are_parsed_strictly(tmp_path) -> None:
 
 
 @pytest.mark.parametrize("bad", [{"final_cost": "20"}, {"final_return": True}, {"episodes": "100"},
-                                 {"final_cost": None}, {"final_cost": math.nan}])
+                                 {"final_cost": None}, {"final_cost": math.nan}, {"final_cost": 10**400},
+                                 {"final_return": Fraction(10**400)}])
 def test_contract_one_values_must_be_finite_numbers(tmp_path, bad) -> None:
     spec, omni, good = _evaluation_run(tmp_path)
     with pytest.raises(ContractError, match="not (a number|finite)"):
@@ -501,6 +516,33 @@ def test_the_seed_registry_is_fsynced_around_its_rename(tmp_path, monkeypatch) -
     assert events == ["fsync file", "replace", "fsync dir"]
     assert json.loads(registry.read_text()) == {"selection": SELECTION}
     assert not registry.with_name(registry.name + ".tmp").exists()
+    events.clear()
+    both = tmp_path / "both.seeds.json"  # a run's two sets: fixed together, in one write
+    contracts.check_canonical_seed_sets([("selection", SELECTION), ("measurement", MEASUREMENT)], both)
+    assert events == ["fsync file", "replace", "fsync dir"]
+    assert json.loads(both.read_text()) == {"selection": SELECTION, "measurement": MEASUREMENT}
+
+
+def test_a_runs_seed_sets_are_checked_together_before_either_is_fixed(tmp_path) -> None:
+    """A clash between two sets of one run (here the measurement set's reserve sequence running into the selection set,
+    or the two sets overlapping) refuses the run on an empty registry, before either set is fixed."""
+    registry = tmp_path / "ledger.seeds.json"
+    into_selection = list(range(950_000, 950_100))  # reserve 1,000,000..1,000,004: seeds of the selection set
+    overlapping = SELECTION[50:] + MEASUREMENT[:50]
+    for write in (False, True):
+        with pytest.raises(ContractError, match=r"reserve seeds \[1000000.*measurement set"):
+            contracts.check_canonical_seed_sets([("selection", SELECTION), ("measurement", into_selection)], registry,
+                                                write=write)
+        with pytest.raises(ContractError, match="overlap"):
+            contracts.check_canonical_seed_sets([("selection", SELECTION), ("measurement", overlapping)], registry,
+                                                write=write)
+    assert not registry.exists()
+    contracts.check_canonical_seed_sets([], registry)  # no sets (a failed run): nothing read, nothing written
+    assert not registry.exists()
+    contracts.check_canonical_seed_sets([("selection", SELECTION), ("measurement", MEASUREMENT)], registry)
+    contracts.check_canonical_seed_sets([("selection", SELECTION), ("measurement", MEASUREMENT)], registry)  # again
+    with pytest.raises(ContractError, match="measurement seeds differ from those of earlier runs"):
+        contracts.check_canonical_seed_sets([("selection", SELECTION), ("measurement", into_selection)], registry)
 
 
 def test_final_replacements_are_checked_against_the_measurement_set(tmp_path) -> None:

@@ -46,8 +46,8 @@ Answered in Table 9.1 (Q-reset-injection, a run gate of the reset and injection 
   the encoder, which keeps training, and the number of trainable parameters is unchanged. ``log_std``
   has no source (the networks of Nikishin et al. have no state-independent standard deviation): it
   keeps training as a symmetric choice fixed before data (``docs/DECISIONS.md``, Q-reset-injection).
-  Role 3 reads the paper on the workstation before the group's ratification meeting and records any
-  contradiction as an erratum.
+  Role 3 reads the paper on the workstation before the group's ratification meeting and records what
+  it finds for that meeting (``docs/DECISIONS.md``, Q-reset-injection).
 * Equation (8) is evaluated as ``frozen(z) + (new(z) - new_frozen(z))``: with new == new_frozen the
   bracket is exactly zero, so the output is bit-identical at injection (``(f + f1) - f2`` need not be,
   because of rounding).

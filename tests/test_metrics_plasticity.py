@@ -123,6 +123,8 @@ def test_dormant_known_number_of_zero_units_in_an_actor() -> None:
     row = P.measure({"actor": actor}, x.numpy(), step=0)
     assert row["dormant"] == len(dead) / 128
     assert row["dormant_trainable"] == len(dead) / 64  # H3 (c) on mean[3] only
+    # Table 2.3: the rank of the penultimate features, mean[3] (its dead units lower it), not of the first layer
+    assert row["rank"] == row["rank_trainable"] == P.effective_rank(acts["3"]) < P.effective_rank(acts["1"])
 
 
 def test_dormant_bad_shapes_and_empty() -> None:
@@ -295,6 +297,10 @@ def test_hooks_removed_even_when_forward_fails() -> None:
 def test_measure_columns_repeatability_and_neutrality() -> None:
     torch.manual_seed(5)
     actor, rc, cc = TinyActor(), TinyCritic(), TinyCritic()
+    with torch.no_grad():  # two dead units in the cost critic's last hidden layer: its columns differ from the reward's
+        for name, p in cc.named_parameters():
+            if name in ("critic_0.2.weight", "critic_0.2.bias"):
+                p[:2] = 0.0
     batch = np.random.default_rng(0).normal(size=(40, 6)).astype(np.float32)
     parts = P.NetworkParts(actor, rc, cc, None)
     state = copy.deepcopy([m.state_dict() for m in (actor, rc, cc)])
@@ -308,12 +314,17 @@ def test_measure_columns_repeatability_and_neutrality() -> None:
         assert all(torch.equal(v, m.state_dict()[k]) for k, v in s.items())
     assert first["step"] == 4000
     assert first["norm"] == first["norm_all"] == P.parameter_norm(actor)
-    assert first["norm_reward_critic"] == P.parameter_norm(rc)
-    assert isinstance(first["rank"], int) and 1 <= first["rank"] <= 8
     x = torch.from_numpy(batch)
-    acts = P.hidden_activations(rc.critic_0, x)
-    assert first["dormant_reward_critic"] == P.dormant_fraction(acts.values())
-    assert first["rank_reward_critic"] == P.effective_rank(acts["3"])
+    acts = P.hidden_activations(actor.mean, x)
+    assert first["dormant"] == P.dormant_fraction(acts.values())
+    assert isinstance(first["rank"], int)
+    assert first["rank"] == first["rank_trainable"] == P.effective_rank(acts["3"])  # the penultimate layer (Table 2.3)
+    for label, critic in (("reward_critic", rc), ("cost_critic", cc)):  # each critic's own columns
+        acts = P.hidden_activations(critic.critic_0, x)
+        assert first[f"norm_{label}"] == P.parameter_norm(critic)
+        assert first[f"dormant_{label}"] == P.dormant_fraction(acts.values())
+        assert first[f"rank_{label}"] == P.effective_rank(acts["3"])
+    assert all(first[f"{m}_cost_critic"] != first[f"{m}_reward_critic"] for m in ("norm", "dormant", "rank"))
 
 
 def test_measure_applies_the_normaliser_and_handles_missing_critics() -> None:

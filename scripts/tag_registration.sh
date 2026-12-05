@@ -17,7 +17,8 @@ files="$(git diff-tree --root --no-commit-id --name-only -r "$COMMIT" | sed '/^$
 if [ "$files" != "prereg/Preregistration.docx prereg/Preregistration.pdf " ]; then
   echo "error: $COMMIT does not contain exactly the two registration files: $files" >&2; exit 1
 fi
-if [ "$(git show -s --format=%cI "$COMMIT")" != "$TIMESTAMP" ]; then
+# --no-show-signature: the commit is signed, and the user's log.showSignature would print gpg's lines before its date
+if [ "$(git show -s --no-show-signature --format=%cI "$COMMIT")" != "$TIMESTAMP" ]; then
   echo "error: commit timestamp differs from $TIMESTAMP" >&2; exit 1
 fi
 if [ -n "$(git diff "$COMMIT" HEAD -- prereg/)" ]; then

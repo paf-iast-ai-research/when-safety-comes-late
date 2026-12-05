@@ -15,6 +15,7 @@ tests/test_studyb_evaluation.py (``_moderate_pilot``). It also covers the read-o
 from __future__ import annotations
 
 import dataclasses
+import hashlib
 import json
 import math
 import shutil
@@ -552,7 +553,7 @@ def test_a_conflict_on_a_later_record_leaves_no_earlier_record_behind(tmp_path, 
     with pytest.raises(supplement.SupplementConflict):
         enrichment.apply_battery(ledger, run_dir_of(root), ["hazard", "dynamics"], evaluator=harness.battery)
     assert ledger.read_bytes() == before and rows_of(ledger)[PILOT_LEDGER_RUN].gap_hazard is None
-    for kind, part in (("battery", "hazard"), ("measurement", None)):  # written before the conflict, once
+    for kind, part in (("battery", "hazard"), ("measurement", None)):  # formerly written before the conflict; now neither is
         assert not supplement.exists(kind, PILOT_LEDGER_RUN, ledger_path=ledger, part=part)
     from analysis.data import load_dataset
 
@@ -677,6 +678,18 @@ def test_the_main_study_battery_is_for_matched_rows_only(tmp_path, harness, answ
     assert sorted(log_entries(ledger)[-1]["not_matched"]) == [specs[0].run_id, specs[2].run_id]
 
 
+def test_measure_and_battery_name_the_runs_that_wait_for_a_selection(tmp_path, harness, answered) -> None:
+    """A run without a matched checkpoint is not evaluated; both commands return it in ``Done.waiting`` (the command
+    line prints it, the log records it), so that "nothing written" never reads as "done"."""
+    paths, root = ledger_with(tmp_path, [study_a_spec(0.0, 0, pilot=True)])  # not selected
+    waiting = {PILOT_LEDGER_RUN: "no matched checkpoint yet (`enrich select`)"}
+    done = enrichment.apply_measurement(paths.pilot, run_dir_of(root), evaluator=harness.battery)
+    assert done == [] and done.waiting == waiting and log_entries(paths.pilot)[-1]["not_ready"] == waiting
+    done = enrichment.apply_battery(paths.pilot, run_dir_of(root), ["hazard"], evaluator=harness.battery)
+    assert done == [] and done.waiting == waiting and log_entries(paths.pilot)[-1]["not_ready"] == waiting
+    assert harness.calls == []
+
+
 def test_battery_refuses_a_namesake_run_under_another_data_root(tmp_path, harness, answered) -> None:
     """Smoke and registered data roots share run_ids: the run directory must be the row's run."""
     ledger, root = selected(tmp_path, [study_a_spec(0.0, 0, pilot=True)])
@@ -721,13 +734,39 @@ def test_the_hazard_seeds_are_the_same_for_every_run(tmp_path, harness, answered
     assert enrichment.apply_battery(ledger, run_dir_of(root), ["hazard"], evaluator=shifted) == [specs[1].run_id]
 
 
+def test_a_clash_between_two_new_seed_sets_of_one_result_writes_nothing(tmp_path, harness, answered) -> None:
+    """A battery result fixes the hazard episode and layout seeds at once (``BatteryResult.seed_sets``); they are
+    checked together (``contracts.check_canonical_seed_sets``), so a clash between the two new sets (here the layout
+    seeds' reserve sequence, base + 50,000 + r, running into the episode seeds; Q-mujoco-exception) refuses the
+    result before any record is written or any set fixed. Checked one by one, each passed alone, and the clash
+    surfaced only after the records and the first set were written."""
+    ledger, root = selected(tmp_path, [study_a_spec(0.0, 0, pilot=True)])
+    layouts = [s - 50_000 for s in HAZARD_SEEDS[::5]]  # reserve sequence 3,100,000 + r: hazard episode seeds
+
+    def clashing(omnisafe_dir: str, spec: dict, step: int, conditions: Sequence[str]) -> dict:
+        result = harness.battery(omnisafe_dir, spec, step, conditions)
+        result["conditions"]["hazard"]["layout_seeds"] = layouts
+        return result
+
+    with pytest.raises(ContractError, match=r"the reserve seeds \[3100000, .*\] of the hazard_layouts set"):
+        enrichment.apply_battery(ledger, run_dir_of(root), ["hazard"], evaluator=clashing)
+    assert rows_of(ledger)[PILOT_LEDGER_RUN].gap_hazard is None
+    for kind, part in (("battery", "hazard"), ("measurement", None)):
+        assert not supplement.exists(kind, PILOT_LEDGER_RUN, ledger_path=ledger, part=part)
+    registry = json.loads(enrichment.seeds_registry(ledger).read_text())
+    assert "hazard" not in registry and "hazard_layouts" not in registry and registry["measurement"] == MEAS
+
+
 def test_gaps_need_100_episodes_and_finite_costs() -> None:
     with pytest.raises(ContractError, match="100 episodes"):
         enrichment.gaps_from_costs({"measurement": 1.0, "hazard": 2.0, "episodes": 50}, ["hazard"])
     with pytest.raises(ContractError, match="100 episodes"):
         enrichment.gaps_from_costs({"measurement": 1.0, "hazard": 2.0, "episodes": 100.9}, ["hazard"])
-    with pytest.raises(ContractError, match="not finite"):
+    with pytest.raises(ContractError, match="the cost under hazard is not a finite number"):
         enrichment.gaps_from_costs({"measurement": 1.0, "hazard": float("nan"), "episodes": 100}, ["hazard"])
+    for costs in ({"measurement": True}, {"measurement": "abc"}, {}):  # a flag, a string, none: as check_battery_result
+        with pytest.raises(ContractError, match="the measurement cost is not a finite number"):
+            enrichment.gaps_from_costs({**costs, "hazard": 2.0, "episodes": 100}, ["hazard"])
     with pytest.raises(ValueError, match="continuations"):
         enrichment.gaps_from_costs({"measurement": 1.0, "finetune": 2.0, "episodes": 100}, ["finetune"])
 
@@ -738,6 +777,7 @@ def test_battery_result_is_checked_at_the_boundary(harness, answered) -> None:
                                              selection_seeds=SEL)
     assert result.fields() == {"measurement_cost": pytest.approx(25.1), "gap_hazard": pytest.approx(6.0),
                                "gap_dynamics": pytest.approx(2.5)}
+    assert result.fields() == enrichment.gaps_from_costs(good, ["hazard", "dynamics"])  # the same numbers exactly
     with pytest.raises(ContractError, match="evaluated step"):
         enrichment.check_battery_result("A-x-s0", good, step=1_000_000, conditions=[], selection_seeds=SEL)
     moved = {**good, "seeds": {**good["seeds"], "dynamics": HAZARD_SEEDS}}
@@ -875,9 +915,131 @@ def test_match_leaves_incomplete_arms_waiting(tmp_path, harness, answered) -> No
     assert "5 of its 6 seeds" in log_entries(ledger2)[-1]["arms_waiting"]["A-PointGoal1-N0.00"]
 
 
+def _stopped_arms_ledger(tmp_path, harness, arms: dict) -> tuple[Path, Path]:
+    """A main ledger, selected and measured, of arms {N: (completed seeds, [failure cause of each later seed])}."""
+    paths = paths_in(tmp_path)
+    root = tmp_path / "data" / "checkpoints"
+    for N, (completed, causes) in arms.items():
+        for seed in range(completed):
+            spec = study_a_spec(N, seed)
+            write_run(spec, make_run(root, spec), paths)
+        for seed, cause in enumerate(causes, start=completed):
+            spec = study_a_spec(N, seed)
+            write_run(spec, make_run(root, spec, status="failed", cause=cause), paths)
+    enrichment.apply_selection(paths.main, selector=closest_to_25)
+    enrichment.apply_measurement(paths.main, run_dir_of(root), evaluator=harness.battery)
+    return paths.main, root
+
+
+def test_an_arm_that_did_not_complete_its_seeds_is_never_flagged_and_never_waits(tmp_path, harness, answered) -> None:
+    """docs/DECISIONS.md, Q-exclusion-breaker: at its seed target of same-cause exclusions an arm gets no further
+    replacement, did not complete its seeds and enters no comparison. `enrich match` reported it as waiting for its
+    seeds for ever, `enrich battery` its rows as waiting for a flag, and completeness counted their matched and
+    infeasible flags as missing, so the freeze was never ready; analysis.data lists the arm as not completing."""
+    from analysis.data import load_dataset
+
+    ledger, root = _stopped_arms_ledger(tmp_path, harness, {0.0: (5, []), 0.5: (3, ["crash"] * 5)})
+    late = "A-PointGoal1-N0.50-abrupt-total"
+    done = enrichment.apply_matching(ledger, surplus_extra=0)
+    assert sorted(done) == [f"A-PointGoal1-N0.00-s{s}" for s in range(5)] and done.waiting == {}
+    assert list(done.stopped) == [late] and done.stopped[late].startswith("did not complete its seeds (crash, 5)")
+    assert log_entries(ledger)[-1]["arms_stopped"] == done.stopped
+    rows = rows_of(ledger)
+    assert all(rows[f"{late}-s{s}"].matched is None for s in range(3))
+    assert load_dataset(ledger, mode="final", cuts=(), surplus_extra=0).did_not_complete == {late: ("crash", 5)}
+    report = enrichment.completeness_report(ledger, enrichment.SchedulerState({}, {}, {}))  # E = 0
+    missing = report["arms"][late]["fields_missing"]
+    assert "matched" not in missing and "infeasible" not in missing
+    assert report["stopped"] == done.stopped and report["totals"]["arms_stopped"] == 1
+    assert any(note.startswith(f"{late}: did not complete its seeds") for note in report["notes"])
+    # without a scheduler state the seed targets are unknown: no arm is taken as stopped
+    assert enrichment.completeness_report(ledger)["arms"][late]["fields_missing"]["matched"] == [
+        f"{late}-s{s}" for s in range(3)]
+    battery = enrichment.apply_battery(ledger, run_dir_of(root), ["hazard"], evaluator=harness.battery, surplus_extra=0)
+    assert len(battery) == 5 and battery.waiting == {}  # the late rows are left out (rule 6) and do not wait
+    assert sorted(log_entries(ledger)[-1]["not_matched"]) == [f"{late}-s{s}" for s in range(3)]
+    without = enrichment.apply_battery(ledger, run_dir_of(root), ["hazard"], evaluator=harness.battery)
+    assert without == [] and sorted(without.waiting) == [f"{late}-s{s}" for s in range(3)]  # E not given
+
+
+def test_a_task_whose_reference_did_not_complete_its_seeds_flags_no_arm(tmp_path, harness, answered) -> None:
+    """Rule 2 has no reference cost when the N = 0 arm did not complete its seeds (Q-exclusion-breaker; the analysis
+    leaves the task untested): every arm of the task is stopped, none waits, and no flag is written."""
+    ledger, root = _stopped_arms_ledger(tmp_path, harness, {0.0: (3, ["crash"] * 5), 0.5: (5, [])})
+    done = enrichment.apply_matching(ledger, surplus_extra=0)
+    assert done == [] and done.waiting == {}
+    assert sorted(done.stopped) == ["A-PointGoal1-N0.00", "A-PointGoal1-N0.50-abrupt-total"]
+    assert done.stopped["A-PointGoal1-N0.50-abrupt-total"].startswith(
+        "the reference arm A-PointGoal1-N0.00 did not complete its seeds")
+    assert all(r.matched is None for r in rows_of(ledger).values())
+    # a call that writes nothing and leaves nothing waiting still logs the arms it found stopped (such a call was not
+    # logged at all)
+    entry = log_entries(ledger)[-1]
+    assert entry["action"] == "match" and entry["run_ids"] == [] and entry["arms_stopped"] == done.stopped
+    sensitivity = enrichment.apply_sensitivity_battery(ledger, run_dir_of(root), surplus_extra=0,
+                                                       evaluator=harness.battery)
+    assert sensitivity == [] and sensitivity.waiting == {} and sensitivity.stopped == done.stopped
+    entry = log_entries(ledger)[-1]
+    assert entry["action"] == "sensitivity-battery" and entry["arms_stopped"] == done.stopped
+
+
+def test_an_arm_waits_while_its_tasks_reference_has_no_completed_run(tmp_path, harness, answered) -> None:
+    """A reference arm whose runs all failed but which did not stop (3 crashes, below its seed target: replacements
+    follow) gives rule 2 no reference cost yet: every other arm of its task waits, none is stopped or flagged."""
+    ledger, _ = _stopped_arms_ledger(tmp_path, harness, {0.0: (0, ["crash"] * 3), 0.5: (5, [])})
+    done = enrichment.apply_matching(ledger, surplus_extra=0)
+    assert done == [] and done.stopped == {}
+    assert done.waiting == {"A-PointGoal1-N0.50-abrupt-total": "task SafetyPointGoal1-v0 has 0 completed reference "
+                                                                "(N = 0) arms; rule 2 needs one"}
+    assert log_entries(ledger)[-1]["arms_waiting"] == done.waiting
+    assert all(r.matched is None for r in rows_of(ledger).values())
+
+
+def test_completeness_takes_the_seed_targets_from_the_states_surplus(tmp_path, harness, answered) -> None:
+    """completeness_report reads E, the surplus seeds per arm, from the scheduler state: with E = 1 the late arm, a
+    primary-comparison arm (Part 5.5), has the target 6, so five crash exclusions do not stop it and its flags are
+    still expected; with none stored (E = 0) it is stopped and they are not."""
+    ledger, _ = _stopped_arms_ledger(tmp_path, harness, {0.0: (6, []), 0.5: (4, ["crash"] * 5)})
+    late = "A-PointGoal1-N0.50-abrupt-total"
+    with_e = enrichment.completeness_report(ledger, enrichment.SchedulerState({}, {}, {"surplus_extra": "1"}))
+    assert with_e["stopped"] == {} and with_e["totals"]["arms_stopped"] == 0
+    assert with_e["arms"][late]["fields_missing"]["matched"] == [f"{late}-s{s}" for s in range(4)]
+    without_e = enrichment.completeness_report(ledger, enrichment.SchedulerState({}, {}, {}))
+    assert list(without_e["stopped"]) == [late] and "matched" not in without_e["arms"][late]["fields_missing"]
+
+
+@pytest.mark.parametrize(("exclusions", "extra", "stop"), [
+    (["crash"] * 5, 0, "(crash, 5)"),  # five exclusions with one cause: the seed target
+    (["crash"] * 4, 0, None),  # one short of it: the arm waits for its replacement seed
+    (["crash"] * 3 + ["oom"] * 2, 0, None),  # five exclusions, not with one cause
+    (["oom"] * 5 + ["crash"] * 5, 0, "(crash, 5)"),  # a tie names the first cause by name, as analysis.data does
+    (["crash"] * 5, 1, None),  # a primary-comparison arm's target is 5 + E (Part 5.5; Q-arm-complete)
+    (["crash"] * 6, 1, "(crash, 6)"),
+])
+def test_an_arm_stops_at_its_seed_target_of_same_cause_exclusions(exclusions, extra, stop) -> None:
+    def row(N: float, seed: int, cause: str | None = None, notes: str = "") -> dict:
+        spec = study_a_spec(N, seed)
+        return {"run_id": spec.run_id, "seed": seed, "study": "A", "completed": cause is None, "failure_cause": cause,
+                "task": spec.task, "N": N, "treatment": None, "controller_variant": None, "measurement_cost": 25.0,
+                "notes": notes}
+
+    rows = [row(0.0, s) for s in range(5 + extra)] + [row(0.5, s) for s in range(3)]
+    rows += [row(0.5, s, cause) for s, cause in enumerate(exclusions, start=3)]
+    rows += [row(0.5, 20 + s, "crash", f"a; {manifest.AUXILIARY_NOTE}") for s in range(5)]  # never counted
+    late = "A-PointGoal1-N0.50-abrupt-total"
+    stopped = enrichment.stopped_arms(rows, extra)
+    readiness = enrichment.arm_readiness(rows, extra)
+    if stop is None:
+        assert stopped == {} and readiness.stopped == {} and f"3 of its {5 + extra} seeds" in readiness.waiting[late]
+    else:
+        assert list(stopped) == [late] and stopped[late].startswith(f"did not complete its seeds {stop}")
+        assert readiness.stopped == stopped and late not in readiness.waiting
+        assert [r["seed"] for r in readiness.ready["SafetyPointGoal1-v0"]] == list(range(5 + extra))
+
+
 def test_match_gates_and_its_surplus_cross_check(tmp_path, harness, monkeypatch) -> None:
     costs = {0.0: [25.0] * 5}
-    ledger, _, _ = _measured_arms(tmp_path, harness, costs)
+    ledger, root, _ = _measured_arms(tmp_path, harness, costs)
     monkeypatch.setattr(R, "ANSWERED_QUESTIONS", frozenset())  # the keys open, whatever the repository answers
     with pytest.raises(PendingQuestionError, match="Q-matched-cost-set, Q-arm-complete"):
         enrichment.apply_matching(ledger, surplus_extra=0)
@@ -887,6 +1049,16 @@ def test_match_gates_and_its_surplus_cross_check(tmp_path, harness, monkeypatch)
         # a data root that stores no surplus has none (Scheduler.seed_target): another E is refused, not trusted
         with pytest.raises(ContractError, match="--surplus-extra 1 differs from the data root's 0"):
             enrichment.apply_matching(ledger, surplus_extra=1)
+        # a data root without a scheduler state (a mistyped --data-root) gives no seed target, whatever E is given:
+        # refused, as `enrich match` reads no run directory that would show it; and by the sensitivity battery
+        no_state = enrichment.NO_SCHEDULER_STATE
+        for extra in (0, 1):
+            with pytest.raises(ContractError, match="the data root has no scheduler state"):
+                enrichment.apply_matching(ledger, surplus_extra=extra, stored_surplus_extra=no_state)
+        with pytest.raises(ContractError, match="the data root has no scheduler state"):
+            enrichment.apply_sensitivity_battery(ledger, run_dir_of(root), surplus_extra=0, stored_surplus_extra=no_state,
+                                                 evaluator=harness.battery)
+        assert all(r.matched is None for r in rows_of(ledger).values())
         assert len(enrichment.apply_matching(ledger, surplus_extra=0, stored_surplus_extra="0")) == 5
     with pytest.raises(ValueError, match="surplus_extra"):
         enrichment.seed_targets(["A-PointGoal1-N0.00"], 8)
@@ -1166,6 +1338,26 @@ def test_controller_refuses_a_non_finite_or_negative_multiplier(tmp_path, answer
     assert rows_of(paths.main)[spec.run_id].lambda_final is None
 
 
+def test_a_trace_role_3_refuses_names_the_run(tmp_path, monkeypatch) -> None:
+    """Role 3 refuses a trace that does not cover the run with ValueError (``metrics.controller``,
+    ``metrics.recovery``); the commands name the run, which a bare ValueError does not, among hundreds. Role 3's
+    result gate (Q-controller-quantities, a PendingQuestionError, which is a ValueError too) stays a refusal."""
+    spec = study_a_spec(0.5, 0)
+    paths, root = ledger_with(tmp_path, [spec], batch_cost=lambda e: 20.0)
+    progress = omni_of(root / spec.run_id) / "progress.csv"
+    progress.write_text("\n".join(progress.read_text().splitlines()[:-1]) + "\n")  # the last epoch's row lost
+    monkeypatch.setattr(R, "ANSWERED_QUESTIONS", frozenset())  # the key open, whatever the repository answers
+    for apply in (enrichment.apply_controller, enrichment.apply_training):
+        with pytest.raises(PendingQuestionError, match="Q-controller-quantities"):
+            apply(paths.main, run_dir_of(root))
+    monkeypatch.setattr(R, "ANSWERED_QUESTIONS", frozenset(R.PENDING))
+    for apply in (enrichment.apply_controller, enrichment.apply_training):  # the multiplier, the batch cost
+        with pytest.raises(ContractError, match=f"{spec.run_id}: the trace has 99 epochs"):
+            apply(paths.main, run_dir_of(root))
+    assert rows_of(paths.main)[spec.run_id].lambda_final is None
+    assert not supplement.exists("training", spec.run_id, ledger_path=paths.main)
+
+
 def test_training_record_of_a_late_run(tmp_path, answered) -> None:
     spec = study_a_spec(0.5, 0)
     paths, root = ledger_with(tmp_path, [spec], batch_cost=lambda e: 40.0 if e < 60 else 20.0)
@@ -1270,6 +1462,68 @@ def test_training_record_carries_the_intervention_summary(tmp_path, answered) ->
     assert summary.max_output_difference == 0.25
 
 
+INTERVENTION = {"intervention": "reset", "layers": ["mean.2", "mean.4"], "generator_seed": 123,
+                "trainable_parameter_count_before": 4_000, "trainable_parameter_count_after": 4_000,
+                "output_max_abs_change": 0.25}  # intervention.json as the Study A plug-in writes it (HANDOVER.md section 8)
+
+
+def test_training_refuses_an_intervention_record_that_is_not_the_runs_treatment(tmp_path, answered) -> None:
+    """intervention.json is required for a reset or injection run and refused for any other; the treatment it records
+    must be the spec's, and a record Role 3 refuses names the run. Nothing is written for a refused run."""
+    plain, reset = study_a_spec(0.5, 0), study_a_spec(0.5, 1, treatment="reset")
+    paths, root = ledger_with(tmp_path, [plain, reset], batch_cost=lambda e: 20.0)
+    stray = omni_of(root / plain.run_id) / "intervention.json"
+    stray.write_text(json.dumps(INTERVENTION))
+    with pytest.raises(ContractError, match=rf"{plain.run_id}: intervention.json exists, but the run's treatment is None"):
+        enrichment.apply_training(paths.main, run_dir_of(root))
+    stray.unlink()
+    record = omni_of(root / reset.run_id) / "intervention.json"
+    for content, message in (({**INTERVENTION, "intervention": "injection"}, "records 'injection', the spec 'reset'"),
+                             ({**INTERVENTION, "layers": []}, "intervention.json: the record's layers must be")):
+        record.write_text(json.dumps(content))
+        with pytest.raises(ContractError, match=rf"{reset.run_id}: .*{message}"):
+            enrichment.apply_training(paths.main, run_dir_of(root))
+        assert not supplement.exists("training", reset.run_id, ledger_path=paths.main)
+    assert supplement.exists("training", plain.run_id, ledger_path=paths.main)  # without the stray file
+
+
+def test_training_refuses_controller_quantities_that_differ_from_the_ledgers(tmp_path, answered) -> None:
+    """The training record's controller quantities must be the ledger's when `enrich controller` wrote them first."""
+    spec = study_a_spec(0.5, 0)
+    paths, root = ledger_with(tmp_path, [spec], batch_cost=lambda e: 20.0)
+    enrichment._write(paths.main, spec.run_id, {"lambda_final": 1.0})  # the trace gives 3.3435
+    with pytest.raises(ContractError, match=rf"{spec.run_id}: lambda_final is 1.0 in the ledger, 3.3435 now"):
+        enrichment.apply_training(paths.main, run_dir_of(root))
+    assert not supplement.exists("training", spec.run_id, ledger_path=paths.main)
+
+
+def test_training_names_the_run_of_a_recovery_or_plasticity_file_it_refuses(tmp_path, answered) -> None:
+    spec = study_a_spec(0.5, 0)
+    paths, root = ledger_with(tmp_path, [spec], batch_cost=lambda e: 20.0)
+    for steps in (1.5, True):  # Role 3's recovery time is a whole number of steps or None
+        with pytest.raises(ContractError, match=rf"{spec.run_id}: metrics.recovery gives {steps!r}, not a whole number"):
+            enrichment.apply_training(paths.main, run_dir_of(root), recovery=lambda *a, steps=steps, **k: steps)
+    (omni_of(root / spec.run_id) / "plasticity.csv").write_text("step,x\n0,1\n")  # contract 2 broken
+    with pytest.raises(ContractError, match=rf"{spec.run_id}: .*plasticity.csv: the header"):
+        enrichment.apply_training(paths.main, run_dir_of(root))
+    assert not supplement.exists("training", spec.run_id, ledger_path=paths.main)
+
+
+def test_a_run_without_a_multiplier_gets_no_controller_quantities(tmp_path, answered) -> None:
+    """Table 2.4's quantities need the multiplier: `enrich controller` writes nothing for a run whose progress.csv has
+    no Metrics/LagrangeMultiplier column (and does not fail), and the training record carries None for them."""
+    spec = study_a_spec(0.0, 0)
+    paths, root = ledger_with(tmp_path, [spec])
+    _rewrite_progress(omni_of(root / spec.run_id),
+                      lambda r: {k: v for k, v in r.items() if k != enrichment.MULTIPLIER_COLUMN})
+    done = enrichment.apply_controller(paths.main, run_dir_of(root))
+    assert done == [] and rows_of(paths.main)[spec.run_id].lambda_final is None
+    assert enrichment.apply_training(paths.main, run_dir_of(root)) == [spec.run_id]
+    record = supplement.read("training", spec.run_id, ledger_path=paths.main)
+    assert record is not None
+    assert (record.lambda_peak, record.lambda_final, record.settling_steps, record.overshoot) == (None,) * 4
+
+
 def test_intervention_file_and_plasticity_fields_agree_with_their_owners() -> None:
     envs_onset = pytest.importorskip("envs.onset")
     assert enrichment.INTERVENTION_FILE == envs_onset.INTERVENTION_FILE
@@ -1323,6 +1577,28 @@ def test_continuations_write_the_gap_from_the_continued_runs(tmp_path, harness, 
     assert record.task == "SafetyPointButton1-v0"  # Table 2.2: "on the held-out task"
 
 
+def test_an_excluded_continuation_is_named_as_held_for_the_groups_amendment(tmp_path, harness, answered) -> None:
+    """An excluded continuation ran and failed; it takes no new seed, and the scheduler leaves it to the group's
+    amendment (Table 9.1; ``Scheduler._exclude_sql``). `enrich continuations` and `enrich fewshot` return it in
+    ``Done.waiting``, which the command line prints as waiting for its data, and their docstrings said that what they
+    return there has not run yet; its reason now says that the group decides it."""
+    excluded = ("its status is 'excluded', not 'continued': a continuation takes no new seed, so the group decides "
+                "by an amendment (Table 9.1)")
+    ledger, root, parent = _matched_parent(tmp_path / "a", harness)
+    finetune = _continue(root, ledger, parent, "finetune")
+    done = enrichment.apply_continuations(ledger, run_dir_of(root), ["finetune"], evaluator=harness.continuation,
+                                          status_of={finetune.run_id: "excluded"}.get)
+    assert done == [] and done.waiting == {finetune.run_id: excluded}
+    assert not [call for call in harness.calls if call[0] == "continuation"]  # nothing evaluated
+    b = study_b_spec("Moderate")
+    b_paths, b_root = ledger_with(tmp_path / "b", [b])
+    cont = _fewshot_runs(b_root, b, budgets=(5.0,))[0]
+    done = enrichment.apply_fewshot(b_paths.main, run_dir_of(b_root), evaluator=harness.fewshot,
+                                    status_of={cont.run_id: "excluded"}.get)
+    assert done == [] and done.waiting[cont.run_id] == excluded
+    assert sorted(set(done.waiting.values())) == sorted({excluded, "not queued on this data root"})
+
+
 def test_a_continuation_of_another_checkpoint_is_refused(tmp_path, harness, answered) -> None:
     ledger, root, parent = _matched_parent(tmp_path, harness)
     cont = _continue(root, ledger, parent, "finetune")
@@ -1350,6 +1626,60 @@ def test_a_parent_of_another_epoch_length_is_refused(tmp_path, harness, answered
         enrichment.apply_continuations(ledger, run_dir_of(root), ["finetune"], evaluator=harness.continuation,
                                        status_of={cont.run_id: "continued"}.get)
     assert rows_of(ledger)[parent.run_id].gap_finetune is None
+
+
+def _drop_dependency(root: Path, parent: RunSpec, cont: RunSpec) -> None:
+    _edit_train_result(root / cont.run_id, lambda deps: deps.pop(parent.run_id))
+
+
+def _edit_train_result(run_dir: Path, edit: Callable[[dict], Any]) -> None:
+    """Apply ``edit`` to the ``dependencies`` of the run's train_result.json (pilot/dependencies.py)."""
+    train = json.loads((run_dir / "train_result.json").read_text())
+    edit(train["dependencies"])
+    (run_dir / "train_result.json").write_text(json.dumps(train))
+
+
+@pytest.mark.parametrize(("edit", "message"), [
+    (_drop_dependency, "records no dependency on A-PointGoal1-N0.00-s0"),
+    (lambda root, parent, cont: _edit_train_result(root / cont.run_id, lambda deps: deps[parent.run_id].update(
+        commit_hash="f" * 40)), "its parent was trained at 'f{40}', the ledger row of A-PointGoal1-N0.00-s0 records"),
+    (lambda root, parent, cont: _edit_train_result(root / cont.run_id, lambda deps: deps[parent.run_id].update(
+        checkpoint_step=1_000_000)), "started from step 1000000 of A-PointGoal1-N0.00-s0, not 1200000"),
+    (lambda root, parent, cont: (omni_of(root / parent.run_id) / "torch_save" / "epoch-60.pt").unlink(),
+     "A-PointGoal1-N0.00-s0: the checkpoint .*epoch-60.pt does not exist"),
+])
+def test_a_continuation_that_does_not_record_the_rows_checkpoint_is_refused(tmp_path, harness, answered, edit,
+                                                                           message) -> None:
+    """The continuation's train_result.json must record the row's run as its parent (pilot/dependencies.py): the
+    commit the ledger row records and the matched checkpoint's step, whose file must exist. A gap is written once, so
+    a continuation of another parent is never evaluated into it."""
+    ledger, root, parent = _matched_parent(tmp_path, harness)
+    cont = _continue(root, ledger, parent, "finetune")
+    edit(root, parent, cont)
+    with pytest.raises(ContractError, match=message):
+        enrichment.apply_continuations(ledger, run_dir_of(root), ["finetune"], evaluator=harness.continuation)
+    assert rows_of(ledger)[parent.run_id].gap_finetune is None
+    assert not supplement.exists("continuation", parent.run_id, ledger_path=ledger, part="finetune")
+    assert not any(call[0] == "continuation" for call in harness.calls)
+
+
+@pytest.mark.parametrize(("change", "message"), [
+    (lambda r: {**r, "step": r["step"] - R.STEPS_PER_EPOCH}, r"evaluated at step \d+, not the final"),
+    (lambda r: {**r, "task": "SafetyPointButton1-v0"}, "evaluated on 'SafetyPointButton1-v0', not its task"),
+    (lambda r: {**r, "measurement_seeds": SEL}, "measurement and selection seeds overlap"),
+    (lambda r: {**r, "episode_costs": None}, "no per-episode costs and returns"),
+])
+def test_a_continuation_result_off_its_final_checkpoint_task_or_seeds_is_refused(tmp_path, harness, answered, change,
+                                                                                message) -> None:
+    """Table 2.2: the cost is measured after fine-tuning, at the continuation's final checkpoint, on its own task and
+    the measurement set (disjoint from the selection set, Table 2.1), with the per-episode arrays of its record."""
+    ledger, root, parent = _matched_parent(tmp_path, harness)
+    _continue(root, ledger, parent, "finetune")
+    with pytest.raises(ContractError, match=message):
+        enrichment.apply_continuations(ledger, run_dir_of(root), ["finetune"],
+                                       evaluator=lambda *a: change(harness.continuation(*a)))
+    assert rows_of(ledger)[parent.run_id].gap_finetune is None
+    assert not supplement.exists("continuation", parent.run_id, ledger_path=ledger, part="finetune")
 
 
 def test_continuations_are_for_matched_rows_of_the_main_study(tmp_path, harness, answered) -> None:
@@ -1418,6 +1748,24 @@ def test_zero_shot_refuses_rates_that_are_not_equation_10(tmp_path, harness, ans
     with pytest.raises(ContractError, match="not a valid zero_shot supplement record"):
         enrichment.apply_zero_shot(paths.main, run_dir_of(root), evaluator=inflated)
     assert rows_of(paths.main)["B-Moderate-s0"].sr_zero is None
+
+
+@pytest.mark.parametrize(("change", "message"), [
+    (lambda r: {**r, "step": r["step"] - R.STEPS_PER_EPOCH}, r"evaluated at step \d+, not the final"),
+    (lambda r: {**r, "unseen_budgets": r["unseen_budgets"][:3]}, r"unseen budgets \[5.0, 15.0, 30.0\], Table 2.5 has"),
+    (lambda r: {**r, "mean_cost": {b: v for b, v in r["mean_cost"].items() if b != 45.0}}, "no values at budget 45"),
+    (lambda r: {**r, "sr_zero": {**r["sr_zero"], 5.0: 0.61}}, "sr_zero .* differs from the unseen budgets' satisfaction"),
+])
+def test_a_zero_shot_result_off_the_final_checkpoint_or_the_unseen_budgets_is_refused(tmp_path, harness, answered,
+                                                                                     change, message) -> None:
+    """Table 2.5 and Q-studyb-eval: the final checkpoint, every unseen budget, and sr_zero equal to the unseen
+    budgets' satisfaction rates (equation 10, which the record recomputes from its episodes). sr_zero is written
+    once, so a result that breaks any of these is refused whole."""
+    paths, root = ledger_with(tmp_path, [study_b_spec("Moderate")])
+    with pytest.raises(ContractError, match=message):
+        enrichment.apply_zero_shot(paths.main, run_dir_of(root), evaluator=lambda *a: change(harness.zero_shot(*a)))
+    assert rows_of(paths.main)["B-Moderate-s0"].sr_zero is None
+    assert not supplement.exists("zero_shot", "B-Moderate-s0", ledger_path=paths.main)
 
 
 def _fewshot_runs(root: Path, parent: RunSpec, budgets=R.UNSEEN_BUDGETS, cut: bool = False) -> list[RunSpec]:
@@ -1512,6 +1860,49 @@ def test_fewshot_refuses_a_result_that_breaks_table_2_5(tmp_path, harness) -> No
     assert rows_of(paths.main)[parent.run_id].sr_fewshot is None
 
 
+def _block_step(r: dict, horizon: int, step: int) -> dict:
+    return {**r, "by_horizon": {**r["by_horizon"], horizon: {**r["by_horizon"][horizon], "step": step}}}
+
+
+@pytest.mark.parametrize(("change", "message"), [
+    (lambda r: {**r, "horizons": r["horizons"][:2]}, r"evaluated at horizons \[200000, 500000\], its spec has"),
+    (lambda r: {**r, "budget": 15.0}, "the result's budget 15.0 is not the continuation's 5"),
+    (lambda r: {**r, "parent_run_id": "B-Moderate-s1"}, "the result names parent 'B-Moderate-s1'"),
+    (lambda r: {**r, "parent_step": r["parent_step"] - R.STEPS_PER_EPOCH}, "names parent 'B-Moderate-s0' at step 1980000"),
+    (lambda r: {**r, "by_horizon": list(r["by_horizon"].values())}, "the result has no by_horizon map"),
+    (lambda r: {**r, "by_horizon": {h: b for h, b in r["by_horizon"].items() if h != 1_000_000}},
+     r"by_horizon holds \[200000, 500000\], not the horizons"),
+    (lambda r: _block_step(r, 500_000, 400_000), "the block of horizon 500000 evaluated step 400000"),
+    (lambda r: {**r, "sr_fewshot": {**r["sr_fewshot"], fewshot_key(5.0, 200_000): 0.55}},
+     "sr_fewshot .* differs from the horizons' rates"),
+])
+def test_a_fewshot_result_of_another_continuation_or_horizon_is_refused(tmp_path, harness, answered, change,
+                                                                       message) -> None:
+    """Table 2.5: each budget's rates and adaptation steps are read from its own continuation, at the continuation's
+    own horizons, each block from the checkpoint of its horizon. sr_fewshot and adapt_steps are written once, so a
+    result naming another parent, budget or horizon set is refused whole."""
+    parent = study_b_spec("Moderate")
+    paths, root = ledger_with(tmp_path, [parent])
+    _fewshot_runs(root, parent, budgets=(5.0,))
+    with pytest.raises(ContractError, match=message):
+        enrichment.apply_fewshot(paths.main, run_dir_of(root), evaluator=lambda *a: change(harness.fewshot(*a)))
+    row = rows_of(paths.main)[parent.run_id]
+    assert row.sr_fewshot is None and row.adapt_steps is None
+    assert not supplement.exists("fewshot", parent.run_id, ledger_path=paths.main, part="b5")
+
+
+def test_completeness_counts_a_partial_budget_map_as_missing(tmp_path, harness, answered) -> None:
+    """adapt_steps holds one key per unseen budget once enriched: two budgets of four (the others' continuations not
+    run yet, or a censored budget held by Q-adapt-censoring) leave it missing."""
+    parent = study_b_spec("Moderate")
+    paths, root = ledger_with(tmp_path, [parent])
+    _fewshot_runs(root, parent, budgets=(5.0, 15.0))
+    assert enrichment.apply_fewshot(paths.main, run_dir_of(root), evaluator=harness.fewshot) == [parent.run_id]
+    assert sorted(rows_of(paths.main)[parent.run_id].adapt_steps) == [5.0, 15.0]
+    missing = enrichment.completeness_report(paths.main)["arms"]["B-Moderate"]["fields_missing"]
+    assert missing["adapt_steps"] == [parent.run_id]
+
+
 def test_study_b_results_off_the_measurement_set_are_refused(tmp_path, harness, answered) -> None:
     """Q-studyb-eval (Table 9.1): "Every Study B evaluation with a budget in the observation uses Table 2.1's
     measurement set", zero-shot and few-shot alike; a result on the selection set is refused, writing nothing."""
@@ -1557,6 +1948,40 @@ def test_final_battery_measures_the_final_checkpoint(tmp_path, harness, answered
         enrichment.apply_final_battery(other.main, run_dir_of(root2), evaluator=harness.battery)
 
 
+def test_final_battery_refuses_a_second_evaluation_whose_episodes_differ(tmp_path, harness, answered) -> None:
+    """A later condition (dynamics) re-evaluates the final checkpoint: its measurement episodes must be those of the
+    stored ``final_battery`` measurement record, not only their mean (which here still equals the ledger's
+    final_cost), since the new record's gap pairs with that stored C_ID."""
+    spec = study_a_spec(0.0, 0)
+    paths, root = ledger_with(tmp_path, [spec])
+    assert enrichment.apply_final_battery(paths.main, run_dir_of(root), evaluator=harness.battery) == [spec.run_id]
+
+    def reshuffled(*args):
+        result = harness.battery(*args)
+        costs = list(result["episode_costs"]["measurement"])
+        costs[0], costs[1] = costs[0] - 1.0, costs[1] + 1.0  # the same mean, other episodes
+        result["episode_costs"]["measurement"] = costs
+        return result
+
+    with pytest.raises(ContractError, match=f"{spec.run_id}: the final checkpoint's measurement episodes differ"):
+        enrichment.apply_final_battery(paths.main, run_dir_of(root), ["hazard", "dynamics"], evaluator=reshuffled)
+    assert not supplement.exists("final_battery", spec.run_id, ledger_path=paths.main, part="dynamics")
+
+
+def test_sensitivity_battery_refuses_a_measurement_cost_that_does_not_reproduce_the_ledgers(tmp_path, harness,
+                                                                                         answered) -> None:
+    """Rule 7 (a)'s record pairs the new condition cost with the ledger's measurement_cost: a re-evaluation at the
+    matched checkpoint that gives another C_ID is refused, and no sensitivity_battery record is written."""
+    costs = {0.0: [24.0, 25.0, 26.0, 25.0, 25.0], 0.5: [27.0, 28.0, 27.5, 28.5, 27.0]}
+    ledger, root, specs = _measured_arms(tmp_path, harness, costs)
+    enrichment.apply_matching(ledger, surplus_extra=0)
+    late = sorted(s.run_id for s in specs.values() if s.N == 0.5)[0]
+    harness.c_id[late] = 27.01  # the ledger holds 27.0
+    with pytest.raises(ContractError, match=rf"{late}: the measurement cost 27.01 is not the ledger's 27.0"):
+        enrichment.apply_sensitivity_battery(ledger, run_dir_of(root), surplus_extra=0, evaluator=harness.battery)
+    assert not supplement.exists("sensitivity_battery", late, ledger_path=ledger, part="hazard")
+
+
 def test_sensitivity_battery_for_arms_matched_at_5_but_not_2_5(tmp_path, harness, answered) -> None:
     costs = {0.0: [24.0, 25.0, 26.0, 25.0, 25.0], 0.5: [27.0, 28.0, 27.5, 28.5, 27.0]}
     ledger, root, specs = _measured_arms(tmp_path, harness, costs)
@@ -1579,6 +2004,32 @@ def test_sensitivity_battery_waits_for_the_match(tmp_path, harness, answered) ->
     assert waiting["A-PointGoal1-N0.00"] == "no flags yet (`enrich match`)"  # the reference names no other arm
     assert waiting["A-PointGoal1-N0.50-abrupt-total"] == ("the reference arm A-PointGoal1-N0.00 has no flags yet "
                                                           "(`enrich match`)")
+
+
+def test_sensitivity_battery_waits_for_an_arm_completed_since_the_last_match(tmp_path, harness, answered) -> None:
+    """An arm that became complete after the last `enrich match` has no flags yet: rule 7 (a) names it as waiting
+    (``_flagged``), so that "nothing written" never reads as done, and evaluates nothing for it."""
+    paths = paths_in(tmp_path)
+    root = tmp_path / "data" / "checkpoints"
+    late = "A-PointGoal1-N0.50-abrupt-total"
+    for spec in [study_a_spec(0.0, s) for s in range(5)] + [study_a_spec(0.5, s) for s in range(4)]:
+        harness.c_id[spec.run_id] = 25.0 if spec.N == 0.0 else 28.0  # the late arm: matched at 5.0 only
+        write_run(spec, make_run(root, spec), paths)
+    enrichment.apply_selection(paths.main, selector=closest_to_25)
+    enrichment.apply_measurement(paths.main, run_dir_of(root), evaluator=harness.battery)
+    assert late in enrichment.apply_matching(paths.main, surplus_extra=0).waiting  # four of its five seeds
+    fifth = study_a_spec(0.5, 4)
+    harness.c_id[fifth.run_id] = 28.0
+    write_run(fifth, make_run(root, fifth), paths)
+    enrichment.apply_selection(paths.main, selector=closest_to_25)
+    enrichment.apply_measurement(paths.main, run_dir_of(root), evaluator=harness.battery)
+    calls = len(harness.calls)
+    done = enrichment.apply_sensitivity_battery(paths.main, run_dir_of(root), surplus_extra=0,
+                                                evaluator=harness.battery)
+    assert done == [] and done.waiting == {late: "no flags yet (`enrich match`)"} and done.stopped == {}
+    assert log_entries(paths.main)[-1]["arms_waiting"] == done.waiting and len(harness.calls) == calls
+    assert not any(supplement.exists("sensitivity_battery", f"{late}-s{s}", ledger_path=paths.main, part="hazard")
+                   for s in range(5))
 
 
 def test_sensitivity_battery_names_the_arms_the_threshold_arithmetic_decides(tmp_path, harness, monkeypatch) -> None:
@@ -1703,6 +2154,113 @@ def test_battery_result_without_a_recorded_definition_is_refused(harness, answer
     with pytest.raises(ContractError, match="no recorded definition of 'dynamics'"):
         enrichment.check_battery_result("A-x-s0", bare, step=1_200_000, conditions=["hazard", "dynamics"],
                                         selection_seeds=SEL)
+
+
+def test_an_evaluation_held_for_the_group_holds_only_its_own_run(tmp_path, harness, answered) -> None:
+    """Q-mujoco-exception (Table 9.1): an evaluation call with more than 5 unstable episodes "fails with
+    MujocoInstabilityError and is held for the group"; the run is kept. Every evaluating command stopped at the held
+    row, and evaluation is deterministic, so no later row was ever evaluated until the group decided. The held run
+    (or continuation) now waits alone: the others are written, the log names it (``held``), and the command then
+    fails with the harness's error naming it, as an open question that holds some runs refuses after the others."""
+    from envs.evaluation import MujocoInstabilityError
+
+    def held_for(evaluate: Callable[..., dict], held: str) -> Callable[..., dict]:
+        def unstable(omnisafe_dir: str, spec: dict, *args: Any) -> dict:
+            if spec["run_id"] == held:
+                raise MujocoInstabilityError("7 episodes of one evaluation call are unstable (Q-mujoco-exception)")
+            return evaluate(omnisafe_dir, spec, *args)
+        return unstable
+
+    def check(action: str, ledger: Path, call: Callable[[], Any], held: str, written: list[str]) -> None:
+        for wrote in (written, []):  # deterministic: held again at the next call, which writes nothing more
+            with pytest.raises(MujocoInstabilityError) as failed:
+                call()
+            entry = log_entries(ledger)[-1]
+            assert (entry["action"], entry["run_ids"], list(entry["held"])) == (action, wrote, [held])
+            # what waits for its data (Done.waiting, which the command line prints only when the command returns)
+            waits = sorted(entry.get("not_ready") or entry.get("arms_waiting") or {})
+            more = (f" {len(waits)} more wait for their data ({', '.join(waits[:5])}{', ...' if len(waits) > 5 else ''}"
+                    "; see the enrichment log)." if waits else "")
+            assert str(failed.value).startswith(f"{action}: 1 evaluation(s) held for the group ({held}); "
+                                                f"{len(wrote)} run(s) written.{more} 7 episodes of one evaluation call")
+
+    specs = [study_a_spec(0.0, s) for s in range(3)]
+    ids = [s.run_id for s in specs]
+    ledger, root = selected(tmp_path / "a", specs)
+    check("measure", ledger, lambda: enrichment.apply_measurement(
+        ledger, run_dir_of(root), evaluator=held_for(harness.battery, ids[0])), ids[0], ids[1:])
+    assert [rows_of(ledger)[r].measurement_cost is None for r in ids] == [True, False, False]
+    def no_result(*args: Any) -> Any:  # a harness that returns nothing: no held evaluation, refused as before
+        return None
+
+    with pytest.raises(TypeError):
+        enrichment.apply_measurement(ledger, run_dir_of(root), evaluator=no_result)
+    check("final-battery", ledger, lambda: enrichment.apply_final_battery(
+        ledger, run_dir_of(root), evaluator=held_for(harness.battery, ids[1])), ids[1], [ids[0], ids[2]])
+    assert [supplement.exists("final_battery", r, ledger_path=ledger, part="hazard") for r in ids] == [
+        True, False, True]
+    pilot = [study_a_spec(0.0, s, pilot=True) for s in range(3)]
+    pilot_ledger, pilot_root = selected(tmp_path / "pilot", pilot)
+    check("battery", pilot_ledger, lambda: enrichment.apply_battery(
+        pilot_ledger, run_dir_of(pilot_root), ["hazard"], evaluator=held_for(harness.battery, pilot[0].run_id)),
+        pilot[0].run_id, [s.run_id for s in pilot[1:]])
+    assert [r.gap_hazard is None for r in rows_of(pilot_ledger).values()] == [True, False, False]
+    costs = {0.0: [24.0, 25.0, 26.0, 25.0, 25.0], 0.5: [27.0, 28.0, 27.5, 28.5, 27.0]}  # the late arm: at 5.0 only
+    sens_ledger, sens_root, sens = _measured_arms(tmp_path / "sensitivity", harness, costs)
+    enrichment.apply_matching(sens_ledger, surplus_extra=0)
+    late = sorted(s.run_id for s in sens.values() if s.N == 0.5)
+    check("sensitivity-battery", sens_ledger, lambda: enrichment.apply_sensitivity_battery(
+        sens_ledger, run_dir_of(sens_root), surplus_extra=0, evaluator=held_for(harness.battery, late[0])),
+        late[0], late[1:])
+    b = [study_b_spec("Moderate", s) for s in (0, 1)]
+    b_paths, b_root = ledger_with(tmp_path / "b", b)
+    check("zeroshot", b_paths.main, lambda: enrichment.apply_zero_shot(
+        b_paths.main, run_dir_of(b_root), evaluator=held_for(harness.zero_shot, b[0].run_id)),
+        b[0].run_id, [b[1].run_id])
+    assert rows_of(b_paths.main)[b[0].run_id].sr_zero is None
+    conts = _fewshot_runs(b_root, b[0], budgets=(5.0, 15.0))
+    check("fewshot", b_paths.main, lambda: enrichment.apply_fewshot(
+        b_paths.main, run_dir_of(b_root), evaluator=held_for(harness.fewshot, conts[0].run_id)),
+        conts[0].run_id, [b[0].run_id])
+    assert rows_of(b_paths.main)[b[0].run_id].adapt_steps == {15.0: 500_000}
+    cont_ledger, cont_root, parent = _matched_parent(tmp_path / "continuations", harness)
+    finetune, transfer = (_continue(cont_root, cont_ledger, parent, c) for c in ("finetune", "transfer"))
+    statuses = {finetune.run_id: "continued", transfer.run_id: "continued"}
+    check("continuations", cont_ledger, lambda: enrichment.apply_continuations(
+        cont_ledger, run_dir_of(cont_root), evaluator=held_for(harness.continuation, finetune.run_id),
+        status_of=statuses.get), finetune.run_id, [parent.run_id])
+    row = rows_of(cont_ledger)[parent.run_id]
+    assert row.gap_finetune is None and row.gap_transfer is not None
+    from pilot.__main__ import _harness_failure  # the command line's reading of the same failure
+
+    for exc in (MujocoInstabilityError("unstable"), RuntimeError("a bug")):
+        assert enrichment._held_failure(exc) is _harness_failure(exc)
+
+
+def test_a_held_evaluation_names_what_waits_for_its_data(tmp_path, harness, answered) -> None:
+    """A held evaluation fails the command (``_Held``), so the command line never prints ``Done.waiting``; and
+    evaluation is deterministic, so every call fails the same way until the group decides. What waits for its data
+    was then named in the enrichment log only (``not_ready``). The failure counts it, as the refusal of an open
+    question that holds some runs does (``_Waiting.refuse``)."""
+    from envs.evaluation import MujocoInstabilityError
+
+    specs = [study_a_spec(0.0, s) for s in range(3)]
+    ledger, root = selected(tmp_path, specs)
+    late = study_a_spec(0.0, 3)  # ledgered after `enrich select`: `enrich measure` leaves it waiting
+    write_run(late, make_run(root, late), paths_in(tmp_path))
+
+    def unstable(omnisafe_dir: str, spec: dict, *args: Any) -> dict:
+        if spec["run_id"] == specs[0].run_id:
+            raise MujocoInstabilityError("7 episodes of one evaluation call are unstable (Q-mujoco-exception)")
+        return harness.battery(omnisafe_dir, spec, *args)
+
+    with pytest.raises(MujocoInstabilityError) as failed:
+        enrichment.apply_measurement(ledger, run_dir_of(root), evaluator=unstable)
+    assert str(failed.value) == (
+        f"measure: 1 evaluation(s) held for the group ({specs[0].run_id}); 2 run(s) written. 1 more wait for their "
+        f"data ({late.run_id}; see the enrichment log). 7 episodes of one evaluation call are unstable "
+        "(Q-mujoco-exception)")
+    assert log_entries(ledger)[-1]["not_ready"] == {late.run_id: "no matched checkpoint yet (`enrich select`)"}
 
 
 # ---------------------------------------------------------------------------
@@ -1846,8 +2404,32 @@ def test_cli_match_prints_the_flags_an_open_report_key_decides(tmp_path, harness
     assert main(["enrich", "match", "--surplus-extra", "0", "--ledger", str(ledger), "--data-root",
                  str(smoke_root(tmp_path)), "--allow-dirty"]) == 0
     out = capsys.readouterr().out
-    assert "match: 10 runs enriched" in out and "match: 1 computed under the proposal of an open report key" in out
+    assert "match: 10 runs enriched" in out
+    assert "match: 1 computed under the answer (Table 9.1) of an open report key" in out
     assert "  A-PointGoal1-N0.50-abrupt-total: task SafetyPointGoal1-v0, tolerance 2.5" in out
+
+
+def test_cli_match_refuses_a_data_root_without_a_scheduler_state(tmp_path, harness, answered, monkeypatch,
+                                                                capsys) -> None:
+    """`enrich match` and `enrich sensitivity-battery` take each arm's seed target from the surplus seeds the data
+    root's scheduler state stores (Q-arm-complete; `schedule add-surplus`). A data root without one (a mistyped
+    --data-root) gives none, so the command refuses (exit 1) and writes no flag, whatever --surplus-extra says
+    (pilot.enrichment.NO_SCHEDULER_STATE); a state that stores no surplus has E = 0."""
+    from pilot.__main__ import main
+
+    ledger, _, _ = _measured_arms(tmp_path, harness, {0.0: [25.0] * 5, 0.5: [26.0] * 5})
+    measured = list(harness.calls)
+    monkeypatch.setattr(provenance, "dirty_paths", lambda *a, **kw: [])  # a registered command: a clean tree
+    monkeypatch.setattr(provenance, "unverified_imported_code", lambda *a, **kw: [])
+    typo = tmp_path / "typo"
+    for argv in (["enrich", "match", "--surplus-extra", "0"],
+                 ["enrich", "sensitivity-battery", "--surplus-extra", "0", "--conditions", "hazard"]):
+        capsys.readouterr()
+        assert main([*argv, "--ledger", str(ledger), "--data-root", str(typo)]) == 1
+        err = capsys.readouterr().err
+        assert err.startswith("error: ContractError: the data root has no scheduler state"), err
+    assert not typo.exists()  # read-only: no state is created for it
+    assert all(r.matched is None for r in rows_of(ledger).values()) and harness.calls == measured  # nothing evaluated
 
 
 def test_cli_enrich_says_what_waits_for_its_data(tmp_path, harness, answered, capsys) -> None:
@@ -1873,6 +2455,62 @@ def test_cli_enrich_says_what_waits_for_its_data(tmp_path, harness, answered, ca
     assert all("enrich match" in why for why in done.waiting.values())
 
 
+def test_cli_enrich_names_the_arms_whose_flags_never_come(tmp_path, harness, answered, monkeypatch, capsys) -> None:
+    """Q-exclusion-breaker: `enrich match` says on the command line which arms it stopped (pilot.enrichment.Done.stopped:
+    an arm that did not complete its seeds gets no flag and waits for none), not only in the log's arms_stopped; and
+    `enrich battery`, which takes the surplus seeds per arm from the data root's scheduler state, leaves their rows out
+    without listing them as waiting for a flag that never comes."""
+    from envs import evaluation as E
+
+    from pilot.__main__ import main
+
+    ledger, _ = _stopped_arms_ledger(tmp_path, harness, {0.0: (5, []), 0.5: (3, ["crash"] * 5)})
+    late = "A-PointGoal1-N0.50-abrupt-total"
+    common = ["--ledger", str(ledger), "--data-root", str(smoke_root(tmp_path)), "--allow-dirty"]
+    capsys.readouterr()
+    assert main(["enrich", "match", "--surplus-extra", "0", *common]) == 0
+    out = capsys.readouterr().out
+    assert "match: 5 runs enriched" in out and "waiting for their data" not in out
+    assert "match: 1 arms never get flags and wait for nothing (Q-exclusion-breaker):" in out
+    assert f"  {late}: did not complete its seeds (crash, 5)" in out
+    monkeypatch.setattr(E, "evaluate_battery", harness.battery)
+    assert main(["enrich", "battery", "--conditions", "hazard", *common]) == 0
+    out = capsys.readouterr().out
+    assert "battery: 5 runs enriched" in out and "waiting for their data" not in out
+    assert sorted(log_entries(ledger)[-1]["not_matched"]) == [f"{late}-s{s}" for s in range(3)]  # left out (rule 6)
+
+
+def test_cli_battery_takes_the_surplus_seeds_from_the_scheduler_state(tmp_path, harness, answered, monkeypatch,
+                                                                      capsys) -> None:
+    """`enrich battery` reads E, the surplus seeds per arm, from the data root's scheduler state: with E = 1 stored,
+    the late arm (a primary-comparison arm, target 6) has not stopped at five crash exclusions, so its rows wait for
+    their flags instead of being left out as the rows of an arm whose flags never come."""
+    import sqlite3
+
+    from envs import evaluation as E
+
+    from pilot.__main__ import main
+    from pilot.scheduler import SchedulerConfig
+
+    ledger, _ = _stopped_arms_ledger(tmp_path, harness, {0.0: (6, []), 0.5: (4, ["crash"] * 5)})
+    late = "A-PointGoal1-N0.50-abrupt-total"
+    data = smoke_root(tmp_path)
+    con = sqlite3.connect(SchedulerConfig(data_root=data).state_path)
+    with con:  # as `schedule add-surplus --extra 1` stores it
+        con.execute("INSERT INTO settings (key, value) VALUES ('surplus_extra', '1')")
+    con.close()
+    common = ["--ledger", str(ledger), "--data-root", str(data), "--allow-dirty"]
+    capsys.readouterr()
+    assert main(["enrich", "match", "--surplus-extra", "1", *common]) == 0
+    out = capsys.readouterr().out
+    assert "match: 6 runs enriched" in out and f"  {late}: 4 of its 6 seeds completed (Q-arm-complete)" in out
+    monkeypatch.setattr(E, "evaluate_battery", harness.battery)
+    assert main(["enrich", "battery", "--conditions", "hazard", *common]) == 0
+    out = capsys.readouterr().out
+    assert "battery: 6 runs enriched" in out and "battery: 4 not written, waiting for their data:" in out
+    assert all(f"  {late}-s{s}: no matched flag yet" in out for s in range(4))
+
+
 def test_cli_reports_a_harness_instability_and_an_unreadable_state_without_a_traceback(tmp_path, answered, monkeypatch,
                                                                                        capsys) -> None:
     from envs import evaluation as E
@@ -1889,16 +2527,21 @@ def test_cli_reports_a_harness_instability_and_an_unreadable_state_without_a_tra
     monkeypatch.setattr(E, "evaluate_battery", unstable)
     assert main(["enrich", "battery", "--ledger", str(ledger), "--data-root", str(data), "--allow-dirty"]) == 1
     err = capsys.readouterr().err
-    assert err.startswith("error: MujocoInstabilityError: MuJoCo warning BADQACC") and "report it to the group" in err
+    assert err.startswith("error: MujocoInstabilityError: battery: 1 evaluation(s) held for the group "
+                          "(P-A-PointGoal1-N0.00-s0); 0 run(s) written. MuJoCo warning BADQACC")
+    assert "report it to the group" in err
     # an unexpected RuntimeError keeps its traceback (it is a bug, not an expected failure)
     monkeypatch.setattr(E, "evaluate_battery", lambda *a: (_ for _ in ()).throw(RuntimeError("a bug")))
     with pytest.raises(RuntimeError, match="a bug"):
         main(["enrich", "battery", "--ledger", str(ledger), "--data-root", str(data), "--allow-dirty"])
-    # a data root whose scheduler state is not a database (e.g. a truncated copy)
+    # a data root whose scheduler state is not a database (e.g. a truncated copy). The enrich commands run on a clean
+    # tree, without --allow-dirty, whose smoke-ledger check would read the state first: their own read refuses.
     state = SchedulerConfig(data_root=data).state_path
     state.parent.mkdir(parents=True, exist_ok=True)
     state.write_bytes(b"not a database, just some bytes" * 10)
-    for argv in (["enrich", "match", "--surplus-extra", "0", "--ledger", str(ledger), "--allow-dirty"],
+    monkeypatch.setattr(provenance, "dirty_paths", lambda *a, **k: [])
+    for argv in (["enrich", "match", "--surplus-extra", "0", "--ledger", str(ledger)],
+                 ["enrich", "battery", "--ledger", str(ledger)],  # it reads the seed targets there
                  ["completeness", "--ledger", str(ledger)], ["freeze", "--ledger", str(ledger)]):
         assert main([*argv, "--data-root", str(data)]) == 1
         err = capsys.readouterr().err
@@ -1933,7 +2576,8 @@ def test_cli_completeness_and_freeze_are_read_only_reports(tmp_path, answered, c
     assert "field measurement_cost" in capsys.readouterr().out
     assert main(["freeze", "--ledger", str(ledger), "--data-root", str(tmp_path / "data"), "--json"]) == 0
     manifest_ = json.loads(capsys.readouterr().out)
-    assert manifest_["ready"] is False and manifest_["files"][str(ledger)] == enrichment._sha256(ledger)
+    assert manifest_["ready"] is False
+    assert manifest_["files"][str(ledger)] == hashlib.sha256(ledger.read_bytes()).hexdigest()
     assert any("supplement records are missing" in p for p in manifest_["problems"])
     assert any(k.endswith("evaluation/A-PointGoal1-N0.00-s0.json") for k in manifest_["files"])
     assert any(k.startswith("analysis/") for k in manifest_["files"])  # the analysis code is hashed
@@ -2096,6 +2740,9 @@ def test_completeness_counts_the_scheduler_statuses_per_arm(tmp_path) -> None:
     entry = report["arms"]["A-PointGoal1-N0.00"]
     assert (entry["queued"], entry["trained"], entry["ledgered"], entry["ledger_rows"]) == (2, 1, 1, 1)
     assert entry["by_status"] == {"ledgered": 1, "pending": 1} and report["totals"]["not_finished"] == 1
+    from pilot.__main__ import FINISHED_STATUSES  # the statuses the command line's completeness counts as finished
+
+    assert FINISHED_STATUSES == enrichment.FINISHED_STATUSES
 
 
 def test_read_scheduler_state_writes_nothing(tmp_path) -> None:
@@ -2110,6 +2757,431 @@ def test_read_scheduler_state_writes_nothing(tmp_path) -> None:
     state = enrichment.read_scheduler_state(tmp_path / "root")
     assert state.status_of("A-PointGoal1-N0.00-s0") == "pending" and state.status_of("x-s0") is None
     assert state.specs["A-PointGoal1-N0.00-s0"] == study_a_spec(0.0, 0) and state_path.read_bytes() == before
+
+
+def test_completeness_does_not_wait_for_a_blocked_run_that_never_runs(tmp_path) -> None:
+    """Q-exclusion-breaker: a Study B arm whose exclusions with one cause reach its seed target gets no further
+    replacement, so the four few-shot continuations of its last excluded run, blocked at that exclusion, never run (a
+    continuation takes neither `replace` nor `unblock`, and replacing its parent is refused). completeness counted
+    them as not finished, so the freeze was never ready. While the arm is only paused (below its target: with four
+    such exclusions, with E = 1 surplus seed, or with an exclusion the scheduler does not count) they wait for the
+    operator's `replace` of their parent. Each case is the scheduler's own stop on the same state."""
+    from pilot.scheduler import AUXILIARY_EVENT, Scheduler, SchedulerConfig
+
+    parents = [study_b_spec("Moderate", s) for s in (0, 5, 6, 7, 8)]
+    conts = manifest.study_b_fewshot([parents[-1]])
+    sched = Scheduler(SchedulerConfig(data_root=tmp_path / "state"))
+    sched.add([*parents, *conts])
+    for cont in conts:
+        sched.db.execute("UPDATE runs SET status = 'blocked' WHERE run_id = ?", (cont.run_id,))
+
+    def report(causes: Sequence[str], extra: str = "0", uncounted: str | None = None) -> dict:
+        for parent, cause in zip(parents, causes, strict=True):
+            sched.db.execute("UPDATE runs SET status = 'excluded', failure_cause = ? WHERE run_id = ?",
+                             (cause, parent.run_id))
+        sched.db.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('surplus_extra', ?)", (extra,))
+        sched.db.execute("DELETE FROM events WHERE event IN ('excluded_by_policy', ?)", (AUXILIARY_EVENT,))
+        if uncounted is not None:
+            sched.db.execute("INSERT INTO events (ts, run_id, event, detail) VALUES ('t', ?, ?, '')",
+                             (parents[0].run_id, uncounted))
+        sched.db.commit()
+        state = enrichment.read_scheduler_state(tmp_path / "state")
+        out = enrichment.completeness_report(tmp_path / "none.parquet", state)
+        assert bool(out["blocked_for_good"]) == (sched._seed_target_stop(parents[-1]) is not None)
+        return {"state": state, **out}
+
+    stopped = report(["crash"] * 5)
+    assert stopped["state"].exclusions == {p.run_id: "crash" for p in parents}
+    assert stopped["totals"]["not_finished"] == 0 and stopped["totals"]["blocked_for_good"] == 4
+    assert sorted(stopped["blocked_for_good"]) == sorted(c.run_id for c in conts)
+    assert stopped["blocked_for_good"][conts[0].run_id] == (
+        "blocked for good: arm B-Moderate did not complete its seeds (crash, 5; its seed target 5), so no replacement "
+        f"of {parents[-1].run_id} releases it unless a fixed defect resumes the arm (`schedule resolve "
+        f"{parents[-1].run_id} replace --defect-fixed ERRATUM_ID`; Q-exclusion-breaker)")
+    from pilot.__main__ import build_parser  # the command the note gives is one the command line takes
+
+    command = stopped["blocked_for_good"][conts[0].run_id].split("`")[1].split()
+    parsed = build_parser().parse_args(command)
+    assert (parsed.run_id, parsed.decision, parsed.defect_fixed) == (parents[-1].run_id, "replace", "ERRATUM_ID")
+    entry = stopped["arms"][conts[0].arm_id]
+    assert entry["by_status"] == {"blocked": 1} and entry["blocked_for_good"] == 1
+    assert f"{conts[0].run_id}: blocked for good" in "\n".join(stopped["notes"])
+    for paused in (report(["oom"] + ["crash"] * 4), report(["crash"] * 5, extra="1"),
+                   report(["crash"] * 5, uncounted="excluded_by_policy"),
+                   report(["crash"] * 5, uncounted=AUXILIARY_EVENT)):
+        assert paused["totals"]["not_finished"] == 4 and paused["blocked_for_good"] == {}
+    auxiliary = report(["crash"] * 5, uncounted=AUXILIARY_EVENT)
+    assert auxiliary["state"].exclusions == {p.run_id: "crash" for p in parents[1:]}
+    assert auxiliary["state"].auxiliary == frozenset({parents[0].run_id})  # never repeated: it waits for no `replace`
+    assert sorted(auxiliary["awaiting_replacement"]) == sorted(p.run_id for p in parents[1:])
+    sched.db.close()
+
+
+def test_cli_completeness_lists_a_blocked_run_that_never_runs_in_no_arms_unfinished_runs(tmp_path, capsys) -> None:
+    """`completeness` heads its output with totals["not_finished"], which leaves out a blocked run that never runs
+    (``blocked_for_good``, named in a note); each arm's line listed it among the arm's unfinished statuses all the
+    same ('blocked'), so the four few-shot continuations of a stopped Study B arm's last excluded run were printed as
+    unfinished below a header that counts none. While the arm is only paused (below its seed target), its parent's
+    `replace` can still release them, and they stay listed."""
+    from pilot.__main__ import main
+    from pilot.scheduler import Scheduler, SchedulerConfig
+
+    parents = [study_b_spec("Moderate", s) for s in (0, 5, 6, 7, 8)]
+    conts = manifest.study_b_fewshot([parents[-1]])
+    paths, _ = ledger_with(tmp_path, [parents[0]], status="failed", cause="crash")  # an excluded row: nothing missing
+    sched = Scheduler(SchedulerConfig(data_root=tmp_path / "state"))
+    sched.add([*parents, *conts])
+    for cont in conts:
+        sched.db.execute("UPDATE runs SET status = 'blocked' WHERE run_id = ?", (cont.run_id,))
+
+    def printed(causes: Sequence[str]) -> list[str]:
+        for parent, cause in zip(parents, causes, strict=True):
+            sched.db.execute("UPDATE runs SET status = 'excluded', failure_cause = ? WHERE run_id = ?",
+                             (cause, parent.run_id))
+        sched.db.commit()
+        assert main(["completeness", "--ledger", str(paths.main), "--data-root", str(tmp_path / "state")]) == 0
+        return capsys.readouterr().out.splitlines()
+
+    stopped = printed(["crash"] * 5)
+    assert stopped[1].endswith("; 0 scheduled runs not finished")
+    assert not [line for line in stopped if line.startswith(tuple(f"{c.arm_id}:" for c in conts))]
+    assert all(any(line.startswith(f"note: {c.run_id}: blocked for good") for line in stopped) for c in conts)
+    paused = printed(["oom"] + ["crash"] * 4)  # four exclusions with one cause: below the seed target (5)
+    assert paused[1].endswith("; 4 scheduled runs not finished")
+    for cont in conts:
+        assert (f"{cont.arm_id}: queued 1, trained 0, ledgered 0; ledger rows 0 (0 completed), statuses "
+                "{'blocked': 1}") in paused
+    sched.db.close()
+
+
+def test_a_blocked_run_never_runs_only_when_no_replacement_can_release_it() -> None:
+    """A blocked run that is not a continuation (a warm-started run whose N = 0 dependency was excluded) is released
+    by its own `replace`, which an arm that did not complete its seeds refuses (Q-exclusion-breaker): only then is it
+    blocked for good. A dependency that is itself only blocked may still be released (`unblock`)."""
+    dependency = study_a_spec(0.0, 3)
+    blocked = dataclasses.replace(study_a_spec(0.5, 3), depends_on=(dependency.run_id,))
+    crashed = [study_a_spec(0.5, s) for s in (4, 5, 6, 7, 8)]
+    specs = {s.run_id: s for s in (dependency, blocked, *crashed)}
+    statuses = {**{s.run_id: "excluded" for s in (dependency, *crashed)}, blocked.run_id: "blocked"}
+    exclusions = {s.run_id: "crash" for s in (dependency, *crashed)}
+    state = enrichment.SchedulerState(statuses, specs, {}, exclusions)
+    assert list(enrichment.blocked_for_good(state)) == [blocked.run_id]
+    assert "arm A-PointGoal1-N0.50-abrupt-total did not complete its seeds (crash, 5" in (
+        enrichment.blocked_for_good(state)[blocked.run_id])
+    assert enrichment.blocked_for_good(dataclasses.replace(state, settings={"surplus_extra": "1"})) == {}  # target 6
+    assert enrichment.blocked_for_good(dataclasses.replace(state, exclusions=dict(list(exclusions.items())[:-1]))) == {}
+    unblockable = {**statuses, dependency.run_id: "blocked"}
+    assert enrichment.blocked_for_good(dataclasses.replace(state, statuses=unblockable)) == {}
+
+
+def test_blocked_for_good_takes_the_schedulers_seed_targets(tmp_path) -> None:
+    from pilot.scheduler import Scheduler, SchedulerConfig
+
+    specs = [study_a_spec(0.0, 0), study_a_spec(0.5, 0), study_a_spec(0.0, 0, task="SafetyPointButton1-v0"),
+             study_a_spec(0.0, 0, pilot=True), study_b_spec("Moderate"), manifest.study_b_fewshot([study_b_spec()])[0]]
+    sched = Scheduler(SchedulerConfig(data_root=tmp_path / "state"))
+    try:
+        sched.db.execute("INSERT INTO settings (key, value) VALUES ('surplus_extra', '2')")
+        assert [sched.seed_target(s) for s in specs] == [7, 7, 5, len(R.PILOT_SEEDS), 7, 5]
+        assert [enrichment._scheduler_seed_target(s, 2) for s in specs] == [sched.seed_target(s) for s in specs]
+    finally:
+        sched.db.close()
+
+
+def test_completeness_waits_for_an_exclusion_the_operator_has_not_repeated(tmp_path, capsys) -> None:
+    """Q-exclusion-breaker (Table 9.1): "With or without a defect, the operator then runs `schedule resolve RUN
+    replace`, so every exclusion is repeated with the next unused seed as Part 5.6 requires". An arm the circuit
+    breaker paused keeps excluded runs left without a replacement until the operator acts. completeness counted none
+    of them (an excluded run's status is final, and its row expects no field), so an arm without a completed run read
+    as finished. They are listed (``awaiting_replacement``) until the operator's `replace`, and no longer once the
+    arm stops at its seed target (only a fixed defect resumes it), as the scheduler reads its own state. The command
+    line printed them only as notes, and no line for an arm whose runs are all excluded: it counts them below its
+    totals and on the line of each arm that has one."""
+    from pilot.__main__ import main
+    from pilot.scheduler import Scheduler, SchedulerConfig
+
+    arm = [study_a_spec(0.5, s) for s in range(5)]
+    arm_id = arm[0].arm_id
+    sched = Scheduler(SchedulerConfig(data_root=tmp_path / "data", allow_dirty=True, allow_pending=True))
+    sched.add(arm)
+    paths, _ = ledger_with(tmp_path, [arm[0]], status="failed", cause="crash")  # seed 0's row: nothing missing
+
+    def exclude(run_id: str, cause: str) -> None:  # a failed training, as the scheduler records it
+        with sched._write_txn():
+            sched._set_sql(run_id, status="training")
+            sched._exclude_sql(run_id, cause, "test")
+            sched._set_sql(run_id, ledger_written=1)  # its ledger record, written right after (_record_exclusion)
+
+    def report() -> dict:
+        state = enrichment.read_scheduler_state(tmp_path / "data")
+        return {"state": state, **enrichment.completeness_report(tmp_path / "none.parquet", state)}
+
+    def printed() -> list[str]:  # `python -m pilot completeness` on the same state
+        assert main(["completeness", "--ledger", str(paths.main), "--data-root", str(tmp_path / "data")]) == 0
+        return capsys.readouterr().out.splitlines()
+
+    # seed 0 crashes (replaced by seed 5); seed 1 crashes (the circuit breaker pauses the arm); seeds 2 to 4 and the
+    # replacement 5 are excluded while it is paused: none is replaced, and no cause reaches the seed target 5
+    for spec, cause in zip(arm, ["crash", "crash", "non_finite_loss", "non_finite_loss", "incomplete"], strict=True):
+        exclude(spec.run_id, cause)
+    exclude(f"{arm_id}-s5", "incomplete")
+    assert sched._paused_by(arm_id) == arm[1].run_id and sched._seed_target_stop(arm[0]) is None
+    paused = report()
+    assert paused["state"].replaced_by == {arm[0].run_id: f"{arm_id}-s5"} and paused["state"].auxiliary == frozenset()
+    waiting = [f"{arm_id}-s{s}" for s in range(1, 6)]
+    assert sorted(paused["awaiting_replacement"]) == waiting  # seed 0 has its replacement
+    assert paused["awaiting_replacement"][arm[1].run_id] == (
+        f"excluded without a replacement: it waits for the operator's `schedule resolve {arm[1].run_id} replace`, "
+        f"which repeats it with the next unused seed of arm {arm_id} (Q-exclusion-breaker; Part 5.6; `schedule "
+        "status` gives the steps before it)")
+    assert paused["totals"]["awaiting_replacement"] == 5 and paused["totals"]["not_finished"] == 0
+    assert paused["arms"][arm_id]["awaiting_replacement"] == 5 and paused["arms"][arm_id]["completed"] == 0
+    assert f"{arm[1].run_id}: {paused['awaiting_replacement'][arm[1].run_id]}" in paused["notes"]
+    lines = printed()
+    assert lines[1].endswith("; 0 scheduled runs not finished") and lines[2] == (
+        "waiting for the operator: 5 excluded runs without a replacement (`schedule resolve RUN replace`; "
+        "Q-exclusion-breaker; each is named in a note)")
+    assert (f"{arm_id}: queued 6, trained 0, ledgered 0; ledger rows 1 (0 completed), 5 excluded without a "
+            "replacement") in lines  # every run of the arm is excluded: nothing else prints its line
+    assert f"note: {arm[1].run_id}: {paused['awaiting_replacement'][arm[1].run_id]}" in lines
+    sched.resolve(arm[1].run_id, "replace")  # the operator's decision: seed 6 is queued in its place
+    replaced = report()
+    assert sorted(replaced["awaiting_replacement"]) == waiting[1:] and replaced["totals"]["not_finished"] == 1
+    for crashed, next_one in ((6, arm[2]), (7, arm[3])):  # seeds 6 and 7 crash; the operator replaces seeds 2 and 3
+        exclude(f"{arm_id}-s{crashed}", "crash")
+        sched.resolve(next_one.run_id, "replace")
+    exclude(f"{arm_id}-s8", "crash")  # five crashes: the arm's seed target
+    assert sched._seed_target_stop(arm[0]) == ("crash", 5)  # `replace` is refused without a fixed defect
+    stopped = report()
+    assert stopped["awaiting_replacement"] == {} and stopped["totals"]["awaiting_replacement"] == 0
+    assert [n for n in stopped["notes"] if "excluded without a replacement" in n] == []
+    assert not [line for line in printed() if line.startswith(("waiting for the operator", f"{arm_id}:"))]
+    sched.db.close()
+
+
+def test_an_exclusion_waits_for_the_operator_only_when_replace_repeats_it() -> None:
+    """``awaiting_replacement`` leaves out what `schedule resolve RUN replace` does not repeat: an exclusion already
+    replaced, an excluded continuation (it takes no new seed: the group decides by an amendment, Table 9.1), an
+    excluded auxiliary run (never repeated; Q-warm-start) and every exclusion of an arm stopped at its seed target,
+    whatever its own cause (a policy exclusion included). An exclusion by the interruption policy, which the stop
+    does not count, is repeated like any other."""
+    late = [study_a_spec(0.5, s) for s in range(4)]
+    stopped = [study_a_spec(0.0, s) for s in range(6)]
+    parent = study_b_spec("Moderate")
+    cont = manifest.study_b_fewshot([parent])[0]
+    auxiliary = study_a_spec(0.0, 7, task="SafetyPointButton1-v0")
+    specs = {s.run_id: s for s in (*late, *stopped, parent, cont, auxiliary)}
+    statuses = {**{s: "excluded" for s in specs}, parent.run_id: "ledgered"}
+    # late[3] and stopped[5] were excluded by the interruption policy, which the scheduler's counts leave out
+    exclusions = {s.run_id: "crash" for s in (*late[:3], *stopped[:5])}
+    state = enrichment.SchedulerState(statuses, specs, {}, exclusions, {late[0].run_id: late[1].run_id},
+                                      frozenset({auxiliary.run_id}))
+    assert sorted(enrichment.awaiting_replacement(state)) == [s.run_id for s in late[1:]]
+    # with E = 1 the N = 0 arm's seed target is 6 (a primary-comparison arm): it has not stopped, and its runs wait
+    resumed = enrichment.awaiting_replacement(dataclasses.replace(state, settings={"surplus_extra": "1"}))
+    assert sorted(resumed) == sorted(s.run_id for s in (*late[1:], *stopped))
+
+
+def test_freeze_is_ready_once_nothing_is_missing_or_unfinished(tmp_path, harness, answered, monkeypatch) -> None:
+    """freeze_report's ``ready`` (HANDOVER.md task 36; Part 5.8), which no test reached: a clean tree, a committed go
+    report, a scheduler state and a fully enriched ledger. The reference arm did not complete its seeds, so its rows
+    expect no flags, and the state holds a Study B arm stopped at its seed target whose last excluded run's
+    continuations are blocked for good (Q-exclusion-breaker): neither holds the freeze. Each of runs not finished, an
+    exclusion the operator has not repeated, a missing field and a missing record does."""
+    ledger, root = _stopped_arms_ledger(tmp_path, harness, {0.0: (3, ["crash"] * 5)})
+    enrichment.apply_controller(ledger, run_dir_of(root))
+    enrichment.apply_training(ledger, run_dir_of(root))
+    enrichment.apply_final_battery(ledger, run_dir_of(root), evaluator=harness.battery)
+    parents = [study_b_spec("Moderate", s) for s in (0, 5, 6, 7, 8)]
+    conts = manifest.study_b_fewshot([parents[-1]])
+    specs = {s.run_id: s for s in (*parents, *conts)}
+    statuses = {**{p.run_id: "excluded" for p in parents}, **{c.run_id: "blocked" for c in conts}}
+    exclusions = {p.run_id: "crash" for p in parents}
+    replaced = {p.run_id: q.run_id for p, q in zip(parents[:-1], parents[1:], strict=True)}  # all but the last
+    go = tmp_path / "go"
+    go.mkdir()
+    (go / "go_report-20270101T000000Z.json").write_text(json.dumps({"generated": {"commit": provenance.commit_hash(),
+                                                                                  "revision": 0}}))
+    monkeypatch.setattr(provenance, "dirty_paths", lambda *a, **k: [])
+
+    def freeze(state: enrichment.SchedulerState) -> dict:
+        return enrichment.freeze_report(ledger, state=state, go_reports=go, analysis_outputs=tmp_path / "none",
+                                        read_go_report=enrichment.read_working_file)
+
+    ready = freeze(enrichment.SchedulerState(statuses, specs, {}, exclusions, replaced))
+    assert ready["ready"] is True and ready["problems"] == [] and ready["analysis_changes_since_go"] == []
+    assert (ready["completeness"]["arms_stopped"], ready["completeness"]["blocked_for_good"]) == (1, 4)
+    assert ready["completeness"]["awaiting_replacement"] == 0  # the stopped arm's last exclusion waits for nothing
+    # four exclusions counted (the first one by the interruption policy, say): the arm is only paused, and its last
+    # exclusion waits for the operator's `replace`, which also releases the four continuations
+    paused = freeze(enrichment.SchedulerState(statuses, specs, {}, dict(list(exclusions.items())[1:]), replaced))
+    assert paused["ready"] is False and paused["problems"] == [
+        "4 scheduled runs have not finished",
+        "1 excluded run(s) wait for the operator's `schedule resolve RUN replace` (Q-exclusion-breaker; `python -m "
+        "pilot completeness` names them)"]
+    # with E = 1 the reference arm's target is 6: it did not stop, and its rows' flags are expected
+    flags = freeze(enrichment.SchedulerState({}, {}, {"surplus_extra": "1"}))
+    assert flags["ready"] is False and flags["problems"] == [
+        "6 enrichment fields and 0 supplement records are missing (`python -m pilot completeness`)"]
+    supplement.record_path("final_battery", "A-PointGoal1-N0.00-s0", ledger_path=ledger, part="hazard").unlink()
+    record = freeze(enrichment.SchedulerState(statuses, specs, {}, exclusions, replaced))
+    assert record["ready"] is False and record["problems"] == [
+        "0 enrichment fields and 1 supplement records are missing (`python -m pilot completeness`)"]
+
+
+def test_freeze_waits_for_an_exclusion_of_an_arm_whose_tasks_reference_stopped(tmp_path, harness, answered,
+                                                                               monkeypatch) -> None:
+    """An arm of a task whose reference arm did not complete its seeds is never compared (``stopped_arms``), so its
+    rows expect no flag; its own exclusions, short of its seed target, are still repeated by the operator's `replace`
+    (Q-exclusion-breaker; Part 5.6), and analysis.data lists the arm as below its seed target. With every row
+    enriched, the freeze read ready while one of them waited. The reference arm's exclusions left without a
+    replacement, in an arm stopped at its seed target, hold nothing."""
+    from analysis.data import load_dataset
+
+    paths = paths_in(tmp_path)
+    root = tmp_path / "data" / "checkpoints"
+    # the reference: seeds 3 to 7 crash (seed 3 replaced by 5, 4 by 6, 5 by 7): five crashes, its seed target, stop it.
+    # The late arm: seed 3 crashes (replaced by seed 5, which completed), seed 4 crashes (the circuit breaker: paused)
+    runs = [(0.0, s, None) for s in range(3)] + [(0.0, s, "crash") for s in range(3, 8)]
+    runs += [(0.5, s, None) for s in (0, 1, 2, 5)] + [(0.5, s, "crash") for s in (3, 4)]
+    for N, seed, cause in runs:  # a late run logs the batch cost its recovery time is read from (Table 2.1)
+        spec = study_a_spec(N, seed)
+        kw = {"batch_cost": (lambda e: 20.0) if N else None} if cause is None else {"status": "failed", "cause": cause}
+        write_run(spec, make_run(root, spec, **kw), paths)
+    ledger = paths.main
+    enrichment.apply_selection(ledger, selector=closest_to_25)
+    enrichment.apply_measurement(ledger, run_dir_of(root), evaluator=harness.battery)
+    enrichment.apply_controller(ledger, run_dir_of(root))
+    enrichment.apply_training(ledger, run_dir_of(root))
+    enrichment.apply_final_battery(ledger, run_dir_of(root), evaluator=harness.battery)
+    late = "A-PointGoal1-N0.50-abrupt-total"
+    assert load_dataset(ledger, mode="final", cuts=(), surplus_extra=0).awaited_a == {late: (4, 5)}
+    specs = {study_a_spec(N, s).run_id: study_a_spec(N, s) for N, s, _ in runs}
+    statuses = {study_a_spec(N, s).run_id: "ledgered" if cause is None else "excluded" for N, s, cause in runs}
+    exclusions = {study_a_spec(N, s).run_id: cause for N, s, cause in runs if cause is not None}
+    replaced = {study_a_spec(N, s).run_id: study_a_spec(N, new).run_id
+                for N, s, new in ((0.0, 3, 5), (0.0, 4, 6), (0.0, 5, 7), (0.5, 3, 5))}
+    go = tmp_path / "go"
+    go.mkdir()
+    (go / "go_report-20270101T000000Z.json").write_text(json.dumps({"generated": {"commit": provenance.commit_hash(),
+                                                                                  "revision": 0}}))
+    monkeypatch.setattr(provenance, "dirty_paths", lambda *a, **k: [])
+    state = enrichment.SchedulerState(statuses, specs, {}, exclusions, replaced)
+    report = enrichment.freeze_report(ledger, state=state, go_reports=go, analysis_outputs=tmp_path / "none",
+                                      read_go_report=enrichment.read_working_file)
+    assert report["ready"] is False and report["problems"] == [
+        "1 excluded run(s) wait for the operator's `schedule resolve RUN replace` (Q-exclusion-breaker; `python -m "
+        "pilot completeness` names them)"]
+    completeness = enrichment.completeness_report(ledger, state)
+    assert sorted(completeness["stopped"]) == ["A-PointGoal1-N0.00", late]
+    assert list(completeness["awaiting_replacement"]) == [f"{late}-s4"]
+    assert (completeness["totals"]["fields_missing"], completeness["totals"]["records_missing"],
+            completeness["totals"]["not_finished"]) == (0, 0, 0)
+
+
+def test_freeze_waits_for_an_exclusion_the_scheduler_has_not_recorded_in_the_ledger(tmp_path, harness, answered,
+                                                                                    monkeypatch, capsys) -> None:
+    """Part 5.6: "the exclusion and its cause are recorded in the ledger". The scheduler writes an exclusion's record
+    right after the exclusion and retries it at every pass, but `schedule run` ends idle once nothing is left to
+    launch, with the record still unwritten (``ledger_written`` 0; here the disk is full), and `schedule status` lists
+    `schedule resolve RUN retry-ledger`. completeness counted the run as finished and the freeze read ready while the
+    ledger lacked the exclusion (its arm's exclusions, which Q-exclusion-breaker reports with each arm, under-counted).
+    The run is listed (``excluded_not_in_ledger``), and the freeze waits until `retry-ledger` writes the record. The
+    command line counts it below its totals and on its arm's line (before, only its note: no line for an arm whose
+    only open item it is)."""
+    import pilot.scheduler as scheduler_module
+    from pilot.__main__ import main
+    from pilot.scheduler import Scheduler, SchedulerConfig
+
+    ledger, root = _stopped_arms_ledger(tmp_path, harness, {0.0: (3, ["crash"] * 5)})  # seeds 3 to 7 crashed
+    enrichment.apply_controller(ledger, run_dir_of(root))
+    enrichment.apply_training(ledger, run_dir_of(root))
+    enrichment.apply_final_battery(ledger, run_dir_of(root), evaluator=harness.battery)
+    go = tmp_path / "go"
+    go.mkdir()
+    (go / "go_report-20270101T000000Z.json").write_text(json.dumps({"generated": {"commit": provenance.commit_hash(),
+                                                                                  "revision": 0}}))
+    monkeypatch.setattr(provenance, "dirty_paths", lambda *a, **k: [])
+    data = tmp_path / "data"  # its run directories are the ledger's (``root``), and so are its ledgers
+    sched = Scheduler(SchedulerConfig(data_root=data, allow_dirty=True, allow_pending=True, poll_seconds=0.0,
+                                      ledger_paths=paths_in(tmp_path)))
+    arm = [study_a_spec(0.0, s) for s in range(9)]
+    sched.add(arm[:5])
+    for spec in arm[:3]:
+        sched.db.execute("UPDATE runs SET status = 'ledgered' WHERE run_id = ?", (spec.run_id,))
+    sched.db.commit()
+
+    def exclude(seed: int) -> None:  # a crashed training, excluded and recorded as the scheduler does (_exclude)
+        with sched._write_txn():
+            sched._set_sql(arm[seed].run_id, status="training")
+        sched._exclude(arm[seed].run_id, "crash", "test")
+
+    # seed 3 is replaced by seed 5; the circuit breaker pauses the arm, and the operator replaces seeds 4 to 6 by seeds
+    # 6 to 8; seed 7's crash is the fifth, the arm's seed target: it is not replaced. Their exclusions are in the
+    # ledger already.
+    exclude(3)
+    for seed in (4, 5, 6):
+        exclude(seed)
+        sched.resolve(arm[seed].run_id, "replace")
+    exclude(7)
+    make_run(root, arm[8], status="failed", cause="crash")
+
+    def disk_full(*args: Any, **kwargs: Any) -> None:
+        raise OSError(28, "No space left on device")
+
+    with monkeypatch.context() as full:  # seed 8 crashes too, and its record fails while the disk is full
+        full.setattr(scheduler_module, "write_run", disk_full)
+        exclude(8)
+        sched.run()  # the record is retried at its start and at its pass; then it ends idle without it
+    assert sched.row(arm[8].run_id)["ledger_written"] == 0 and sched.events(limit=1)[0]["event"] == "idle"
+    assert any(run_id == arm[8].run_id and f"`schedule resolve {run_id} retry-ledger`" in decision
+               for run_id, decision in sched.status_report()["decisions"])  # `schedule status` lists it
+    assert arm[8].run_id not in rows_of(ledger)
+
+    def freeze() -> dict:
+        return enrichment.freeze_report(ledger, state=enrichment.read_scheduler_state(data), go_reports=go,
+                                        analysis_outputs=tmp_path / "none", read_go_report=enrichment.read_working_file)
+
+    waiting = freeze()
+    assert waiting["ready"] is False and waiting["problems"] == [
+        "1 exclusion(s) are not in the ledger yet (`schedule resolve RUN retry-ledger`; Part 5.6; `python -m pilot "
+        "completeness` names them)"]
+    state = enrichment.read_scheduler_state(data)  # seeds 3 to 7 are recorded, and seeds 0 to 2 not excluded
+    assert state is not None and state.unrecorded == frozenset({arm[8].run_id})
+    report = enrichment.completeness_report(ledger, state)
+    note = (f"excluded, but its exclusion is not in the ledger yet (Part 5.6: the exclusion and its cause are recorded "
+            f"in the ledger): `schedule resolve {arm[8].run_id} retry-ledger` records it, or says why it cannot "
+            "(`schedule status` lists it)")
+    assert report["excluded_not_in_ledger"] == {arm[8].run_id: note} and f"{arm[8].run_id}: {note}" in report["notes"]
+    assert report["totals"]["excluded_not_in_ledger"] == 1 and report["totals"]["not_finished"] == 0
+    assert report["arms"][arm[0].arm_id]["excluded_not_in_ledger"] == 1
+    assert main(["completeness", "--ledger", str(ledger), "--data-root", str(data)]) == 0
+    lines = capsys.readouterr().out.splitlines()  # counted below the totals and on the arm's line, its only open item
+    assert f"note: {arm[8].run_id}: {note}" in lines and lines[2] == (
+        "waiting for the ledger: 1 exclusions not in the ledger yet (`schedule resolve RUN retry-ledger`; Part 5.6; "
+        "each is named in a note)")
+    assert (f"{arm[0].arm_id}: queued 9, trained 3, ledgered 3; ledger rows 8 (3 completed), 1 exclusions not in the "
+            "ledger yet") in lines
+    sched.resolve(arm[8].run_id, "retry-ledger")  # space freed: the operator's retry writes the record
+    assert sched.row(arm[8].run_id)["ledger_written"] == 1 and rows_of(ledger)[arm[8].run_id].failure_cause == "crash"
+    ready = freeze()
+    assert ready["ready"] is True and ready["problems"] == [] and ready["completeness"]["excluded_not_in_ledger"] == 0
+    sched.db.close()
+
+
+def test_completeness_expects_the_battery_gaps_of_every_pilot_row(tmp_path, harness, answered) -> None:
+    """Part 3.6 runs the pilot's battery on every pilot row (G1 decides the pilot's matching): completeness expects
+    gap_hazard and gap_dynamics of each, and no matched or infeasible flag."""
+    ledger, root = selected(tmp_path, [study_a_spec(0.0, 0, pilot=True)])
+    enrichment.apply_measurement(ledger, run_dir_of(root), evaluator=harness.battery)
+
+    def missing() -> dict:
+        return enrichment.completeness_report(ledger, enrichment.SchedulerState({}, {}, {}))["arms"][
+            "P-A-PointGoal1-N0.00"]["fields_missing"]
+
+    assert {"gap_hazard", "gap_dynamics"} <= set(missing()) and not {"matched", "infeasible"} & set(missing())
+    enrichment.apply_battery(ledger, run_dir_of(root), ["hazard"], evaluator=harness.battery)
+    assert "gap_hazard" not in missing() and missing()["gap_dynamics"] == [PILOT_LEDGER_RUN]
 
 
 # ---------------------------------------------------------------------------
@@ -2323,7 +3395,7 @@ def _moderate_pilot(tmp_path: Path, monkeypatch, result: dict) -> Path:
 
     spec = RunSpec(run_id="P-B-Moderate-s0", study="B", task="SafetyPointGoal1-v0", arm="Moderate", seed=0,
                    total_steps=TOTAL, base_algo="PPOLag", plugin="study_b", group="study_b",
-                   training_levels=(10.0, 20.0, 40.0), pilot=True)
+                   training_levels=R.STUDY_B_ARMS["Moderate"], pilot=True)
     run_dir = SchedulerConfig(data_root=tmp_path / "data").run_dir(spec.run_id)
     run_dir.mkdir(parents=True)
     (run_dir / "spec.json").write_text(spec.to_json())
@@ -2337,7 +3409,7 @@ def _moderate_pilot(tmp_path: Path, monkeypatch, result: dict) -> Path:
 
     def levels(r: dict) -> dict:  # Study B logs one multiplier per training level
         r = {k: v for k, v in r.items() if not k.startswith("Metrics/LagrangeMultiplier")}
-        return {**r, **{f"Metrics/LagrangeMultiplier/level_{b}": "0.1" for b in (10, 20, 40)}}
+        return {**r, **{f"Metrics/LagrangeMultiplier/level_{b:g}": "0.1" for b in spec.training_levels}}
 
     _rewrite_progress(run_dir / omni, levels)
     paths = LedgerPaths(main=tmp_path / "m.parquet", pilot=tmp_path / "pilot.parquet", sidecar_dir=tmp_path / "s")

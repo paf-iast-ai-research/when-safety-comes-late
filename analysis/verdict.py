@@ -1,4 +1,4 @@
-"""Verdicts, their labels and the readings of open questions (analysis/__main__.py; Part 1.2; Part 8.2).
+"""Verdicts, their labels and the readings of the analysis questions (analysis/__main__.py; Part 1.2; Part 8.2).
 
 Owner: Role 4, Analysis and results (Muhammad Abdullah).
 
@@ -9,15 +9,17 @@ sample size, with its interval, and is never rounded up to support." Box H0: H3 
 reported as not tested, not as falsified" when H0 is supported.
 
 Statuses: SUPPORTED, FALSIFIED, INCONCLUSIVE, NOT_TESTED, NOT_COMPUTABLE (with its reason), and
-UNDECIDED(key) when the verdict under the proposal of an open question differs from its verdict
-under one of that question's other readings (``READINGS``), even when one of the two is
+UNDECIDED(key) when the verdict under the proposals (the readings the code implements, below) differs
+from its verdict under one of an open question's other readings (``READINGS``), even when one of the two is
 NOT_COMPUTABLE or NOT_TESTED (the status under the proposals stays in ``proposal_status`` with its
 reason). ``provisional_on`` lists every open key the verdict depends on (analysis.questions). Every
 key is answered: in docs/DECISIONS.md (2026-10-02), draft rows that become amendments in Table 9.1
 only when the group ratifies them, and listed in ``configs.registered.ANSWERED_QUESTIONS``
 ("answered" below means so). The verdicts are decided by the answers (``PROPOSED``, a name kept from
 when they were proposals, "the proposals" below), and a key reopens only when the group changes its
-answer, until the code follows; only then are its other readings computed. Labels (Part 5.2; Table
+answer, until the code follows; only then are its other readings computed to decide. ``READINGS`` also
+gives the sensitivity readings that the answers of three keys report beside the Study B verdicts, which
+never decide (``analysis.study_b.SENSITIVITY_KEYS``). Labels (Part 5.2; Table
 3.3; Part 8.2): confirmatory (H1 on the primary outcome; G1 and G2), secondary (every other
 registered reading), exploratory (rule 7, anything unregistered, and anything an amendment made
 after data were seen affects).
@@ -46,6 +48,7 @@ confirm the falsification. Whether the box conditions alone were met stays in th
 
 from __future__ import annotations
 
+import itertools
 import math
 from dataclasses import dataclass, field, replace
 from types import MappingProxyType
@@ -67,14 +70,14 @@ STATUSES = (SUPPORTED, FALSIFIED, INCONCLUSIVE, NOT_TESTED, NOT_COMPUTABLE, UNDE
 CONFIRMATORY = "confirmatory"
 SECONDARY = "secondary"
 EXPLORATORY = "exploratory"
-LABELS = (CONFIRMATORY, SECONDARY, EXPLORATORY)
 
 
 @dataclass(frozen=True)
 class Reading:
-    """One reading of every analysis question; the defaults are the readings the verdicts are decided by (an open
-    key's PENDING proposal; an answered key's answer in docs/DECISIONS.md, the code having been changed to it where
-    it differed). ``READINGS`` lists the other readings computed while a key is open."""
+    """One reading of every analysis question; the defaults are the readings the verdicts are decided by (the answer
+    the code implements in docs/DECISIONS.md; a key the group reopens keeps it until the code follows). ``READINGS``
+    lists the other readings: computed while a key is open, and as the Study B sensitivity readings of three answered
+    keys (``analysis.study_b.SENSITIVITY_KEYS``)."""
 
     interval: str = "welch"  # Q-interval: the primary (Welch) interval decides | "percentile"
     shape: str = "abrupt"  # Q-h1-shape: H1 on the abrupt arms | "ramp"
@@ -105,14 +108,16 @@ class Reading:
 
     @property
     def matching_arithmetic(self) -> matching.Arithmetic:
+        """The comparisons of rules 3 and 5 under this reading of Q-threshold-arithmetic (analysis.matching)."""
         return matching.PROPOSED_ARITHMETIC if self.arithmetic == "proposed" else matching.ALTERNATIVE_ARITHMETIC
 
 
 PROPOSED = Reading()
 
-# The other readings of each open question that the analysis can compute (each differs from the
-# proposals in that question only, and answers the question the key asks: never "the registered rule
-# is not applied"). A question with independent sub-readings lists each alone, so that a verdict
+# The other readings of each question that the analysis can compute, read while the key is open (and, for the keys
+# of analysis.study_b.SENSITIVITY_KEYS, reported beside the Study B verdicts as sensitivity readings that never
+# decide). Each differs from the proposals in that question only, and answers the question the key asks: never "the
+# registered rule is not applied". A question with independent sub-readings lists each alone, so that a verdict
 # reading both (box H3 reads (a) and (b)) cannot hide one sub-reading's disagreement behind the joint
 # change agreeing by chance.
 # * Q-g4-reading has three: 'within one horizon' as a spread of at most one (the decided reading: below
@@ -209,6 +214,7 @@ class Verdict:
 
     @property
     def display_status(self) -> str:
+        """The status as reported: UNDECIDED(key, ...) names the open keys whose other readings disagree."""
         if self.status == UNDECIDED:
             return f"UNDECIDED({', '.join(self.undecided_by)})"
         return self.status
@@ -240,14 +246,11 @@ def decide(
     compute: Callable[[Reading], Outcome],
     conditions: Iterable[str] = (),
     group: str = "",
-    extra_readings: Optional[Mapping[str, str]] = None,
 ) -> Verdict:
     """The verdict under the proposals, UNDECIDED(key) where an open key's other reading disagrees.
 
     ``compute`` is called once with ``PROPOSED`` and once per other reading of each open key of the
-    verdict's table entry (``READINGS``). ``extra_readings`` adds statuses of other readings computed
-    elsewhere (for example H0 from the readings of H1 and H2); each key must be one the verdict depends
-    on (its table entry or its conditions' keys). Any disagreement across an open key gives
+    verdict's table entry (``READINGS``). Any disagreement across an open key gives
     UNDECIDED(key), in both directions: a verdict NOT_COMPUTABLE under the proposals (the data do not
     give it: an arm unmatched under the measurement-set cost, say) that another reading decides turns
     on that key as much as the reverse does; ``proposal_status`` and ``reason`` keep what the
@@ -261,7 +264,6 @@ def decide(
     base = compute(PROPOSED)
     if base.status not in STATUSES or base.status == UNDECIDED:
         raise ValueError(f"{id}: compute returned status {base.status!r}")
-    own_keys = set(questions.keys_for(table_key, conditions=conditions))
     readings: dict[str, str] = {}
     several: list[str] = []
     for key in computable_keys(table_key):
@@ -270,12 +272,6 @@ def decide(
         readings[key] = differing[0] if differing else base.status
         if len(statuses) > 1 and differing:
             several.append(f"{key}: " + "; ".join(f"{_describe(o)} gives {st}" for o, st in zip(READINGS[key], statuses)))
-    for key, status in (extra_readings or {}).items():
-        if key not in own_keys:
-            raise ValueError(f"{id}: reading of {key} given, but {table_key} does not depend on it")
-        # keep a computed reading that already disagrees; otherwise take the one given
-        if R.is_open(key) and (key not in readings or readings[key] == base.status):
-            readings[key] = status
     disagreeing = tuple(k for k, s in readings.items() if s != base.status)
     verdict = Verdict(
         id=id, title=title, statement=statement, label=label, status=base.status, reason=base.reason,
@@ -299,11 +295,6 @@ def decide(
     return verdict
 
 
-def status_for_reading(verdict: Verdict, key: str) -> str:
-    """The verdict's status under the other reading of ``key`` (its proposal status if that reading agrees)."""
-    return verdict.readings.get(key, verdict.proposal_status)
-
-
 def claim_status(excludes_zero: Optional[bool], survives_holm: Optional[bool] = True) -> str:
     """A secondary claim "the difference is not zero": SUPPORTED, INCONCLUSIVE, or NOT_COMPUTABLE."""
     if excludes_zero is None or survives_holm is None:
@@ -311,32 +302,46 @@ def claim_status(excludes_zero: Optional[bool], survives_holm: Optional[bool] = 
     return SUPPORTED if excludes_zero and survives_holm else INCONCLUSIVE
 
 
-def combine_controls(statuses: Mapping[str, str], reading: Reading) -> str:
-    """Q-controls-reading: supported only if supported under both controls; falsified only if falsified
-    under both (the other reading: under either); otherwise inconclusive.
-
-    A control whose box is NOT_COMPUTABLE could turn out any status, so the box is decided only where the
-    known controls decide it whatever the missing one gives (as inside a control: box_status). Under
-    "both", a known INCONCLUSIVE control, or one SUPPORTED and one FALSIFIED, already rule out both
-    "supported under both" and "falsified under both": the box is INCONCLUSIVE (Part 1.2: "An outcome
-    that meets neither the supporting nor the falsifying condition is reported as inconclusive"). Under
-    "either", the missing control could be FALSIFIED, so only a known FALSIFIED decides.
-    """
-    values = list(statuses.values())
-    if not values:
-        return NOT_COMPUTABLE
+def _combine_known(values: Iterable[str], reading: Reading) -> str:
+    """Q-controls-reading on controls whose statuses are all known."""
+    values = list(values)
     if reading.controls == "either" and FALSIFIED in values:
         return FALSIFIED
-    known = [v for v in values if v != NOT_COMPUTABLE]
-    if reading.controls == "both" and (INCONCLUSIVE in known or (SUPPORTED in known and FALSIFIED in known)):
-        return INCONCLUSIVE
-    if len(known) < len(values):
-        return NOT_COMPUTABLE
     if all(v == SUPPORTED for v in values):
         return SUPPORTED
     if all(v == FALSIFIED for v in values):
         return FALSIFIED
     return INCONCLUSIVE
+
+
+def combine_controls(statuses: Mapping[str, str], reading: Reading,
+                     reachable: Optional[Mapping[str, Iterable[str]]] = None) -> str:
+    """Q-controls-reading: supported only if supported under both controls; falsified only if falsified
+    under both (the other reading: under either); otherwise inconclusive.
+
+    A control whose box is NOT_COMPUTABLE could turn out SUPPORTED, FALSIFIED or INCONCLUSIVE, unless its own
+    numbers already rule some out (``reachable``: the statuses it can still take, say no SUPPORTED once its support
+    condition is known to fail), so the box is decided wherever every status the missing controls can still take
+    gives the same combined status (as inside a control: box_status), and is NOT_COMPUTABLE otherwise
+    (Q-controls-reading: "NOT_COMPUTABLE only while a control that cannot be evaluated ... could still change the
+    combined status"). Under "both", a known INCONCLUSIVE control, or one SUPPORTED and one FALSIFIED, already rule
+    out both "supported under both" and "falsified under both": the box is INCONCLUSIVE (Part 1.2: "An outcome
+    that meets neither the supporting nor the falsifying condition is reported as inconclusive"), and so does a
+    SUPPORTED control beside one that can no longer be SUPPORTED. Under "either", a known FALSIFIED decides, and
+    a missing control that could still be FALSIFIED leaves the box open.
+    """
+    if not statuses:
+        return NOT_COMPUTABLE
+    known = (SUPPORTED, FALSIFIED, INCONCLUSIVE)
+    options: list[tuple[str, ...]] = []
+    for control, status in statuses.items():
+        if status != NOT_COMPUTABLE:
+            options.append((status,))
+            continue
+        can = set(known) if reachable is None or control not in reachable else set(reachable[control])
+        options.append(tuple(s for s in known if s in can))
+    combined = {_combine_known(values, reading) for values in itertools.product(*options)}
+    return combined.pop() if len(combined) == 1 else NOT_COMPUTABLE
 
 
 def box_status(supported: Optional[bool], falsified: Optional[bool], reading: Reading, notes: list[str]) -> str:

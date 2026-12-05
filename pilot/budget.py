@@ -3,10 +3,12 @@
 * Part 6 G2, amended before the pilot (Table 9.1, Q-g2-run-equivalents): the run-equivalents of G2
   and of Part 5.5's surplus rule are training steps in units of T = 10,000,000, as Parts 3.3 and 6.1
   count them, so the decisive requirement is wall-clock per run / concurrent runs x the corrected
-  total of ``corrected_run_equivalents`` for the design in force (``corrected_requirement``: 627.13
-  for the uncut design). That total counts what the registered 484 leaves out (constrained-steps-
-  matched arms train up to 2T; the data control trains T + N*T; the battery's fine-tuning and
-  transfer continuations). ``registered_requirement`` applies the registered formula with 484
+  total of ``corrected_run_equivalents`` for the design in force: ``corrected_requirement`` prices the
+  uncut design (627.13), the one G2 is read on (Part 6.1's cuts follow a G2 failure after the
+  revision), and ``surplus_plan`` the design after the cuts in force (``cuts``). That total counts
+  what the registered 484 leaves out (constrained-steps-matched arms train up to 2T; the data
+  control trains T + N*T; the battery's fine-tuning and transfer continuations).
+  ``registered_requirement`` applies the registered formula with 484
   (435 + 49); it is reported beside the corrected one and decides nothing. The continuations are
   counted as the manifest builds them (``manifest.battery_continuation``): one per condition of
   ``manifest.BATTERY_CONDITIONS`` for every Study A run of the main study's parent groups, an upper
@@ -21,7 +23,7 @@
   pilot run was launched from a commit that already contained exactly this allocation.
 * Part 5.5: surplus compute goes to seeds first, in the order 5, 6, 7, ..., the same count for every
   arm in the primary-comparison set, up to twelve seeds; the surplus is the capacity beyond the
-  corrected total, each seed priced in the same units (``surplus_plan``).
+  corrected total of the design in force, each seed priced in the same units (``surplus_plan``).
 """
 
 from __future__ import annotations
@@ -70,8 +72,9 @@ def training_run_equivalents(specs: Iterable[RunSpec]) -> float:
     return sum(s.run_equivalents for s in specs)
 
 
-def corrected_run_equivalents(include_battery_continuations: bool = True, cuts: Sequence[str] = ()) -> dict[str, float]:
-    """Training steps of the whole registered design in units of T, by group.
+def corrected_run_equivalents(cuts: Sequence[str] = ()) -> dict[str, float]:
+    """Training steps of the whole registered design in units of T, by group, the battery's continuations
+    included (Table 9.1, Q-g2-run-equivalents).
 
     Constrained-steps-matched arms at N = 0.10 and 0.25 use the rounding answered in Table 9.1 (Q-rounding);
     the difference from the exact T/(1-N) is below 0.01 run-equivalents per run. ``cuts``: a
@@ -81,8 +84,7 @@ def corrected_run_equivalents(include_battery_continuations: bool = True, cuts: 
     specs = manifest.apply_cuts(manifest.design("all"), cuts) if cuts else manifest.design("all")
     for spec in specs:
         groups[spec.group] = groups.get(spec.group, 0.0) + spec.run_equivalents
-    if include_battery_continuations:
-        groups["battery_continuations"] = len(battery_parents(specs)) * BATTERY_CONTINUATION_STEPS / R.TOTAL_STEPS
+    groups["battery_continuations"] = len(battery_parents(specs)) * BATTERY_CONTINUATION_STEPS / R.TOTAL_STEPS
     groups["total"] = sum(groups.values())
     return groups
 
@@ -261,7 +263,8 @@ def allocation_contained(records: Iterable[dict], path: Path = ALLOCATION_FILE) 
     bad = sorted(c for c in commits if provenance.file_committed_at(c, rel) != current)
     if bad:
         return False, f"pilot runs were launched from commits without this allocation: {bad}"
-    return True, f"every pilot run was launched from a commit that already held this allocation ({len(commits)} commits checked)"
+    return True, ("every pilot run was launched from a commit that already held this allocation "
+                  f"({_counted(len(commits), 'commit')} checked)")
 
 
 # ---------------------------------------------------------------------------
@@ -308,7 +311,7 @@ class SurplusPlan:
     (``registered_units``), reported only. ``extra_seeds``, ``seeds_per_primary_arm`` and
     ``registered_extra_seeds`` count seeds per primary-comparison arm; ``added_seeds`` are the seed
     numbers added; ``warning`` is empty, or says that the ramp arms' surplus seeds wait while Q-surplus-arm-set
-    is open.
+    is open; ``cuts`` are the cuts of Part 6.1 the plan prices (empty: the uncut design).
     """
 
     capacity_run_equivalents: float
@@ -321,12 +324,14 @@ class SurplusPlan:
     registered_cost_per_extra_seed: float
     registered_extra_seeds: int
     warning: str
+    cuts: tuple[str, ...]
 
 
 def surplus_plan(
     machine_hours_allocated: float,
     hours_per_run_equivalent: float,
     concurrent_runs: int,
+    cuts: Sequence[str] = (),
 ) -> SurplusPlan:
     """How many seeds beyond five the primary-comparison arms get (Part 5.5).
 
@@ -334,19 +339,25 @@ def surplus_plan(
     wall-clock hours of one 10M-step run (one run-equivalent).
 
     Decisive (Table 9.1, Q-g2-run-equivalents): the capacity beyond the corrected total of
-    ``corrected_run_equivalents``, with each extra seed priced in the same units (``corrected_units``).
+    ``corrected_run_equivalents`` for the design in force, with each extra seed priced in the same units
+    (``corrected_units``). ``cuts``: the cuts of Part 6.1 in force (a prefix of ``manifest.CUTS``; the
+    committed pilot/cuts.json's, as ``schedule add --cuts K`` applies them), applied to the design and to
+    the extra seeds (cut 3 shortens their few-shot continuations, as ``Scheduler.add_surplus`` queues them).
     Reported beside it: the same computation with the registered 484 and ``registered_units``.
     """
     _check_positive_hours("machine_hours_allocated", machine_hours_allocated)
     _check_throughput(hours_per_run_equivalent, concurrent_runs)
+    cuts = tuple(cuts)
     capacity = machine_hours_allocated * concurrent_runs / hours_per_run_equivalent
     max_extra = R.MAX_SEEDS_PER_ARM - len(R.SEEDS)
     primary = primary_comparison_specs(R.SURPLUS_SEED_START)
+    if cuts:
+        primary = manifest.apply_cuts(primary, cuts)
 
     def extra_for(surplus: float, per_seed: float) -> int:
         return 0 if surplus <= 0 else min(max_extra, math.floor(surplus / per_seed))
 
-    surplus = capacity - corrected_run_equivalents()["total"]
+    surplus = capacity - corrected_run_equivalents(cuts)["total"]
     per_seed = corrected_units(primary)
     extra = extra_for(surplus, per_seed)
     registered_surplus = capacity - registered_run_equivalents()
@@ -358,7 +369,7 @@ def surplus_plan(
                    "on the group's answer (Part 5.5 names no onset shape)")
     added = tuple(range(R.SURPLUS_SEED_START, R.SURPLUS_SEED_START + extra))
     return SurplusPlan(capacity, surplus, per_seed, extra, len(R.SEEDS) + extra, added,
-                       registered_surplus, registered_per_seed, registered_extra, warning)
+                       registered_surplus, registered_per_seed, registered_extra, warning, cuts)
 
 
 def as_dict(plan: SurplusPlan) -> Mapping[str, object]:

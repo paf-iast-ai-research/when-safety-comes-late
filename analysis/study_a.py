@@ -7,7 +7,9 @@ robustness gap of its matched checkpoint (equation 1); the estimands are differe
 the mean gap over seeds, equation (2) for H1, gap(abrupt) - gap(ramp) at each N for H2, and
 gap(treated) - gap(untreated) at N = 0.50 for H3 and H4." Every comparison uses the arms that Part 4.1
 lets in: matched arms and feasible references (rule 6: an unmatched arm "is not compared"), within
-one task and one step-matching control.
+one task and one step-matching control. An arm that did not complete its seeds "enters no comparison, like an
+unmatched arm (Part 4.1)" (Q-exclusion-breaker; ``Arm.stopped``), and a task whose reference did not enters none
+of its matched comparisons.
 
 Primary (Part 5.2): "the robustness gap under hazard relocation on SafetyPointGoal1-v0. The primary
 analysis is H1 on that outcome under both step-matching controls." Everything else is secondary and
@@ -48,16 +50,15 @@ reported as evidence that any effect is smaller than practical relevance in this
 above it is reported as inconclusive at this sample size."
 
 Secondary outcomes (Part 5.2): the other conditions and tasks (the boxes applied to every cell),
-recovery time, return, the plasticity correlations (H3 (a) per cell), and Part 4.1.1's two
-estimands with rule 7's repeats (exploratory): tolerance 5.0, and every arm's final checkpoint "in
-place of the selected one" ("whatever the in-distribution cost": no matching filter).
-Rule 7 repeats the primary analysis only (Part 4.1 rule 7: "The primary analysis is repeated twice ...
-once with tolerance 5.0, and once with every arm's final checkpoint in place of the selected one"; Part
-5.2: "The primary analysis is H1 on that outcome under both step-matching controls"): verdicts A-rule7a
-and A-final-estimand and table A_estimands_side_by_side. "The analysis spec" (here and below) is an
-internal, unregistered design document of the analysis, not kept in this repository
-(docs/DECISIONS_EVIDENCE.md, Q-g4-reading); its item numbers (A1, M8, ...) name tables and checks, and
-it decides nothing: the registered text and docs/DECISIONS.md do. The analysis spec's M8 and M9 ask
+recovery time, return and the plasticity correlations (H3 (a) per cell).
+Rule 7 repeats the primary analysis only (Part 4.1 rule 7: "The primary analysis is repeated twice and
+reported in the paper's appendix, labelled exploratory: once with tolerance 5.0, and once with every arm's
+final checkpoint in place of the selected one", the latter Part 4.1.1's final-checkpoint estimand, "whatever
+the in-distribution cost": no matching filter; Part 5.2: "The primary analysis is H1 on that outcome under
+both step-matching controls"): verdicts A-rule7a and A-final-estimand and table A_estimands_side_by_side.
+"The analysis spec" (here and below) is an internal, unregistered design document of the analysis, not kept in
+this repository (docs/DECISIONS_EVIDENCE.md, Q-g4-reading); its item numbers (A1, M8, ...) name tables and
+checks, and it decides nothing: the registered text and docs/DECISIONS.md do. The analysis spec's M8 and M9 ask
 for "the whole Study A catalogue" at tolerance 5.0 and at the final checkpoint; that is wider than the
 registered text, so the other verdicts are not repeated (a deliberate deviation from the spec), and
 table A_gaps gives every run's per-seed gap under all three estimands with whether its arm is compared.
@@ -80,9 +81,15 @@ Reading the boxes, as implemented:
   and point ordering need every Delta, so without one of them the box is decided only where the
   known estimates decide it whatever the missing one is (otherwise NOT_COMPUTABLE with the reason),
   unless the recorded Part 6.1 cut "drop_n010" removed the N = 0.10 arms (then read on the fractions
-  that remain and say so). Box H1's Spearman trend is also read on the arms that remain when an arm
-  is unmatched under rule 6 (analysis spec: "A missing or cut N=0.10/0.25 reduces the trend"), never
-  while an arm is incomplete.
+  that remain and say so). Over the two step-matching controls, a control that lacks Delta(0.10) or
+  Delta(0.25) (box H2: E(0.10) or E(0.25)) for good can no longer be supported, and, unless its N = 0.50
+  estimate is left out too, once no estimate it reads is still to come (box H2: once its E(0.50) is
+  known, 'at every N' naming the missing fraction) it can no longer be falsified either: it then counts
+  as INCONCLUSIVE (``_reachable``; Q-controls-reading names a control whose N = 0.50 arm rule 6 leaves
+  out among those that keep the box NOT_COMPUTABLE: it keeps every status its other known conditions
+  allow). Box H1's Spearman trend is
+  also read on the arms that remain when an arm is unmatched under rule 6 (analysis spec: "A missing
+  or cut N=0.10/0.25 reduces the trend"), never while an arm is incomplete.
 * Point estimates are compared with zero, each other and the minimum effect after
   ``stats.settled`` (gaps are differences of 100-episode means of integer costs).
 * A box H1 whose conditions falsify it carries its Part 5.7 bound under its own keys
@@ -150,11 +157,6 @@ CUT_TASK_REASON = "removed by the recorded Part 6.1 cut"
 NO_ARM_REASON = "an arm has no completed run (a recorded Part 6.1 cut removed it, or the design has none)"
 
 
-def _excludes_zero(lo: float, hi: float) -> bool:
-    """Whether the interval [lo, hi] excludes zero."""
-    return lo > 0 or hi < 0
-
-
 def _includes_zero(lo: float, hi: float) -> bool:
     """Whether the interval [lo, hi] includes zero (its ends included)."""
     return lo <= 0 <= hi
@@ -166,25 +168,50 @@ class Arm:
     design, less the recorded Part 6.1 cuts, expects (``analysis.data.awaited_arms``) but that has no completed
     run yet; its comparisons are incomplete (data still to come), never "not tested" (Q-holm-families). So are
     those of an arm with some completed runs but fewer than its seed target (``short``: (completed, target);
-    ``analysis.data.Dataset.awaited_a``; Q-arm-complete): never decided on the seeds that happen to be present."""
+    ``analysis.data.Dataset.awaited_a``; Q-arm-complete): never decided on the seeds that happen to be present.
+    The exceptions are the comparisons that what is already decided leaves out for good (``StudyA.contrast``: under
+    every estimand, one with an arm that did not complete its seeds, below, or that a recorded Part 6.1 cut removed,
+    which ``_cut_or`` reports NOT_TESTED in a secondary claim; for a matched comparison, also every one in a task
+    whose reference did not complete its seeds or that rules 3 and 5 make infeasible on its complete reference, and
+    one with an arm that rule 6 leaves out).
+
+    An arm whose exclusions with one cause reached its seed target (``stopped``: (cause, count);
+    ``analysis.data.Dataset.did_not_complete``) is neither: no further replacement comes, so it "did not complete
+    its seeds (cause, count) and enters no comparison, like an unmatched arm (Part 4.1)" (docs/DECISIONS.md,
+    Q-exclusion-breaker), whatever completed runs it has. Its comparisons are not made (``not_compared``), and a
+    Holm family shrinks on them as on an arm rule 6 leaves out."""
 
     arm_id: str
     records: list[dict[str, Any]]
     short: Optional[tuple[int, int]] = None
+    stopped: Optional[tuple[str, int]] = None
 
     @property
     def awaited(self) -> bool:
-        """Whether the arm's data are still to come (no completed run, or fewer than its seed target)."""
-        return not self.records or self.short is not None
+        """Whether the arm's data are still to come (no completed run, or fewer than its seed target), which they
+        never are for an arm that did not complete its seeds."""
+        return self.stopped is None and (not self.records or self.short is not None)
 
     @property
     def waiting(self) -> str:
         """Why the arm's data are still to come ('' when they are not)."""
+        if self.stopped is not None:
+            return ""
         if not self.records:
             return f"{self.arm_id} has no completed run yet (registered and not cut: Part 6.1; its data are still to come)"
         if self.short is not None:
             return awaited_a_line(self.arm_id, *self.short).replace(": ", " has ", 1)
         return ""
+
+    @property
+    def not_compared(self) -> str:
+        """Why the arm enters no comparison ('' when it is not stopped): Q-exclusion-breaker. The reason does not
+        start with 'incomplete', so a Holm family leaves the comparison out (``_member``)."""
+        if self.stopped is None:
+            return ""
+        cause, count = self.stopped
+        return (f"{self.arm_id} did not complete its seeds ({cause}, {count}): not compared (Part 4.1; "
+                "Q-exclusion-breaker)")
 
 
 class StudyA:
@@ -198,8 +225,9 @@ class StudyA:
         self._rho: dict[tuple, stats.SpearmanResult] = {}
         self._grids: dict[tuple, dict] = {}
         self._gap_outcomes: dict[tuple[str, str], stats.EpisodeOutcome] = {}
+        self._reference_stopped: dict[str, str] = {}  # ``reference_not_compared`` by task
         self._five: Optional[StudyA] = None
-        # Only the proposals' estimates are tabled: another reading may compare other seeds or budgets
+        # Only the proposals' estimates are tabled: another reading may compare other seeds or arms
         # under the same analysis id, and the table must show what the verdicts report.
         self.estimate_rows: dict[str, dict[str, Any]] = {}
         self.iqm_specs: dict[str, tuple[Arm, Arm, stats.EpisodeOutcome, float]] = {}
@@ -230,7 +258,8 @@ class StudyA:
         """The arm with these factors on ``task``: None if a recorded Part 6.1 cut removed it (final mode, whether
         or not some of its runs completed before the cut: the cut takes the arm out of every comparison), or if it
         has no completed run and the final analysis does not expect it (the design has no such arm, or pilot mode);
-        an awaited arm (``Arm.awaited``, no records) if the registered design less the cuts expects it."""
+        an awaited arm (``Arm.awaited``, no records) if the registered design less the cuts expects it; an arm that
+        did not complete its seeds carries ``Arm.stopped`` (``Dataset.did_not_complete``), with or without records."""
         found = [r for r in self.records if r["task"] == task and r["N"] == N
                  and r["onset_shape"] == shape and r["step_matching"] == control
                  and r["treatment"] == treatment and r["controller_variant"] == controller]
@@ -241,18 +270,29 @@ class StudyA:
             if arm_id is None and key in awaited_arms(()):
                 return None  # removed by a recorded cut (``absent_reason`` names it)
             if not found:
-                return None if arm_id is None else Arm(arm_id, [])
+                return None if arm_id is None else Arm(arm_id, [], stopped=self.dataset.did_not_complete.get(arm_id))
         if not found:
             return None
         ids = {r["arm_id"] for r in found}
         if len(ids) != 1:
             raise ValueError(f"several arms match {task} N={N} {shape} {control} {treatment} {controller}: {sorted(ids)}")
         arm_id = ids.pop()
-        return Arm(arm_id, sorted(found, key=lambda r: r["seed"]), short=self.dataset.awaited_a.get(arm_id))
+        return Arm(arm_id, sorted(found, key=lambda r: r["seed"]), short=self.dataset.awaited_a.get(arm_id),
+                   stopped=self.dataset.did_not_complete.get(arm_id))
 
     def reference(self, task: str) -> Optional[Arm]:
         """The task's N = 0 reference arm (``arms``)."""
         return self.arms(task, N=R.ONSET_FRACTIONS[0])
+
+    def reference_not_compared(self, task: str) -> str:
+        """Why no arm of ``task`` is compared when its reference did not complete its seeds ('' otherwise): every
+        matched comparison reads the reference's seeds through rules 2 to 5, and the final checkpoint's compares
+        with it (Q-exclusion-breaker). Cached per task (the data do not change)."""
+        if task not in self._reference_stopped:
+            ref = self.reference(task)
+            self._reference_stopped[task] = ("" if ref is None or ref.stopped is None
+                                             else f"the reference {ref.not_compared}; no arm of {task} is compared")
+        return self._reference_stopped[task]
 
     def matching(self, reading: Reading, tolerance: float = R.MATCH_TOLERANCE) -> dict[str, matching.TaskMatch]:
         """Rules 2 to 6 under the reading. A row whose stored matched step is not the checkpoint rule 1 selects
@@ -269,17 +309,21 @@ class StudyA:
         return self._matching[key]
 
     def compared(self, reading: Reading, estimand: str) -> Optional[set[str]]:
-        """Arms that enter comparisons for the estimand (None: no matching filter, rule 7 (b))."""
+        """Arms that enter comparisons for the estimand (None: no matching filter, rule 7 (b)): the matched arms,
+        less those that did not complete their seeds (``Dataset.did_not_complete``; Q-exclusion-breaker) and those of a
+        task whose reference did not (``reference_not_compared``: no arm of the task is compared)."""
         if estimand == "final":
             return None
-        tolerance = _tolerance(estimand)
-        return matching.matched_arm_ids(self.matching(reading, tolerance))
+        result = self.matching(reading, _tolerance(estimand))
+        tested = {task: tm for task, tm in result.items() if not self.reference_not_compared(task)}
+        return matching.matched_arm_ids(tested) - set(self.dataset.did_not_complete)
 
     def arm_status(self, reading: Reading, estimand: str, arm: Optional[Arm]) -> Optional[str]:
         """The arm's status under rules 2 to 6 for the estimand (``matching.STATUSES``); None without an arm,
-        for an awaited arm, or for the final checkpoint (no matching filter). It tells an arm that rule 6 leaves out
+        for an awaited arm, for an arm that did not complete its seeds (``Arm.stopped``: it enters no comparison,
+        matched or not), or for the final checkpoint (no matching filter). It tells an arm that rule 6 leaves out
         ("It is not compared") from one that cannot be matched yet (a cost missing: ``matching.STATUS_INCOMPLETE``)."""
-        if arm is None or arm.awaited or estimand == "final":
+        if arm is None or arm.awaited or arm.stopped is not None or estimand == "final":
             return None
         tolerance = _tolerance(estimand)
         task = self.matching(reading, tolerance).get(str(arm.records[0]["task"]))
@@ -289,12 +333,17 @@ class StudyA:
     def task_state(self, reading: Reading, task: str, estimand: str) -> tuple[Optional[bool], str]:
         """(feasible, reason) of the task under rules 3 and 5 (always feasible for the final checkpoint); feasible is
         None while the matching cannot be decided yet, when the task has no completed run, or when a recorded cut
-        removed it (``task_cut_by``: not tested, its reason says so)."""
+        removed it (``task_cut_by``: not tested, its reason says so). A task whose reference did not complete its
+        seeds is not feasible for good (False): rules 2, 3 and 5 read the reference's seeds, which never come
+        (Q-arm-complete; Q-exclusion-breaker), so no arm of the task is matched or compared."""
         if estimand == "final":
             return True, "no matching filter (Part 4.1.1: 'whatever the in-distribution cost')"
         cut = self.task_cut_by(task)
         if cut:  # whether or not some of its runs completed before the cut (``task_cut_by``)
             return None, f"{CUT_TASK_REASON} {', '.join(cut)} ({task})"
+        ref = self.reference(task)
+        if ref is not None and ref.stopped is not None:
+            return False, self.reference_not_compared(task)
         tolerance = _tolerance(estimand)
         result = self.matching(reading, tolerance).get(task)
         if result is None:
@@ -414,20 +463,44 @@ class StudyA:
                  get: Callable[[dict[str, Any]], Optional[float]],
                  analysis_id: str, estimand: str = "matched", filter_matched: bool = True,
                  level: float = R.INTERVAL_LEVEL) -> tuple[Optional[stats.TwoArmEstimate], str]:
-        """x - y for two arms of one task, or (None, why not); tabled (with its IQM) under the proposals only."""
+        """x - y for two arms of one task, or (None, why not); tabled (with its IQM) under the proposals only.
+
+        An arm that did not complete its seeds (``Arm.stopped``), or, for a matched comparison, the task's reference
+        that did not, ends the comparison for good under every estimand (Q-exclusion-breaker: "enters no
+        comparison, like an unmatched arm"): the reason does not start with 'incomplete', so a Holm family shrinks
+        on it, as on an arm rule 6 leaves out, and never waits on it. So does, for a matched comparison, a task that
+        rules 3 and 5 make infeasible on its complete reference, even while one of the arms is still to come: rules 3
+        and 5 read the reference alone (Q-arm-complete), so nothing still to come changes it (Q-holm-families:
+        "Families shrink only to cells not tested (... an infeasible task ...)"). So does, for a matched comparison in
+        a feasible task, an arm that rule 6 leaves out (the arm and the reference complete), whichever arm it is and
+        even while the other is still to come or cannot be matched yet: such a flag "can never be changed by another
+        arm's later seeds" (Q-arm-complete; Q-holm-families: "... an arm left out by rule 6 ...")."""
         if x is None or y is None:
             cut = self.task_cut_by(task)
             if cut:
                 return None, f"{CUT_TASK_REASON} {', '.join(cut)} ({task})"
             return None, NO_ARM_REASON
+        stopped = [a.not_compared for a in (x, y) if a.stopped is not None]
+        if stopped:
+            return None, "; ".join(stopped)
+        if filter_matched and self.reference_not_compared(task):
+            return None, self.reference_not_compared(task)
+        # Rules 2 to 6 are decided per task, from the reference's seeds among others
+        feasible, why_task = self.task_state(reading, task, estimand) if filter_matched else (True, "")
+        if feasible is False:  # rules 3 and 5 on the complete reference: for good, whatever an arm still lacks
+            return None, f"{task}: {why_task} (Part 4.1 rules 3 and 5: the task enters no comparison)"
+        # rule 6 on a complete arm against the complete reference (feasible is True only then): for good, whatever the
+        # other arm still lacks (an awaited arm has no status, ``arm_status``)
+        unmatched = [a.arm_id for a in (x, y) if filter_matched and feasible
+                     and self.arm_status(reading, estimand, a) in matching.UNMATCHED_STATUSES]
+        if unmatched:
+            return None, f"{unmatched[0]} is not compared (Part 4.1 rule 6: unmatched)"
         waiting = [a.waiting for a in (x, y) if a.awaited]
         if waiting:
             return None, f"incomplete: {'; '.join(waiting)}"
         if filter_matched:
-            # Rules 2 to 6 are decided per task, from the reference's seeds among others: while they wait (a short
-            # reference, a missing cost), no arm of the task is matched or unmatched yet, so no contrast is
-            # decided (or left out by rule 6) on data still to come (Q-holm-families).
-            feasible, why_task = self.task_state(reading, task, estimand)
+            # While rules 2 to 6 wait (a short reference, a missing cost), no arm of the task is matched or unmatched
+            # yet, so no contrast is decided (or left out by rule 6) on data still to come (Q-holm-families).
             if feasible is None and any(r["task"] == task for r in self.records):
                 return None, f"incomplete: matching of {task} cannot be decided yet ({why_task.removeprefix('incomplete: ')})"
             compared = self.compared(reading, estimand)
@@ -437,8 +510,7 @@ class StudyA:
                         return None, (f"incomplete: {arm.arm_id} cannot be matched yet (a selected-checkpoint cost is "
                                       "missing or not finite, or a stored matched step is not rule 1's choice; "
                                       "Part 4.1 rules 1 to 5)")
-                    return None, (f"{arm.arm_id} is not compared (Part 4.1 rule 6: unmatched; or rules 3 and 5: the "
-                                  "task is infeasible and enters no comparison)")
+                    return None, f"{arm.arm_id} is not compared (Part 4.1 rule 6: unmatched)"
         xv, xm = self.values(x, get)
         yv, ym = self.values(y, get)
         if xv is None or yv is None:
@@ -473,7 +545,7 @@ class StudyA:
                        "arm_y": y.arm_id, "n": len(xv), "n_y": len(yv),
                        "mean_training_age": statistics.fmean(xv.values()),
                        "mean_training_age_y": statistics.fmean(yv.values()), "diff": w.estimate,
-                       "welch_lo": w.lo, "welch_hi": w.hi, "systematic": bool(_excludes_zero(w.lo, w.hi))}
+                       "welch_lo": w.lo, "welch_hi": w.hi, "systematic": bool(stats.interval_excludes_zero(w.lo, w.hi))}
             self._ages[key] = row
         row = self._ages[key]
         if row is None:
@@ -531,8 +603,8 @@ class StudyA:
                 a, b = fam_c[1][c], fam_t[1][t]  # its four-condition family, its three-task family
                 survival["both_families"][(t, c)] = _and3(a, b)
                 survival["either"][(t, c)] = _or3(a, b)
-                waiting = [f"{t2} x {c}: {why}" for t2, why in fam_t[2].items()]
-                waiting += [f"{t} x {c2}: {why}" for c2, why in fam_c[2].items()]
+                # each member's reason already names its cell (``_member``) or its task (``_task_member``)
+                waiting = [*fam_t[2].values(), *fam_c[2].values()]
                 if waiting:
                     incomplete[(t, c)] = "; ".join(sorted(set(waiting)))
             self._grids[key] = {"survival": survival, "by_condition": {t: f[0] for t, f in by_condition.items()},
@@ -560,15 +632,17 @@ def holm_waiting(members: str) -> str:
 
 def _member(est: Optional[stats.TwoArmEstimate], why: str, where: str = "") -> Member:
     """A family member from a contrast: its Welch p-value; ``stats.Incomplete`` when the data are still to come
-    (the contrast's reason starts with 'incomplete'); else None (not tested: no arm, rule 6, an infeasible task)."""
+    (the contrast's reason starts with 'incomplete'); else None (not tested: no arm, rule 6, an infeasible task, an
+    arm that did not complete its seeds: Q-exclusion-breaker)."""
     if est is not None:
         return est.welch.p
     return stats.Incomplete(f"{where}{': ' if where else ''}{why}") if why.startswith("incomplete") else None
 
 
 def _cut_task(A: StudyA, task: str) -> Optional[Outcome]:
-    """NOT_TESTED for a box on a task that a recorded Part 6.1 cut removed (``StudyA.task_cut_by``): "an arm a
-    cut removed is not tested", never incomplete data; None otherwise."""
+    """NOT_TESTED for a box on a task that a recorded Part 6.1 cut removed (``StudyA.task_cut_by``): what a cut
+    removed is not tested (Q-holm-families: "Families shrink only to cells not tested (no arm by design, a recorded
+    Part 6.1 cut, ..."), never incomplete data; None otherwise."""
     cut = A.task_cut_by(task)
     return Outcome(NOT_TESTED, f"{task}: {CUT_TASK_REASON} {', '.join(cut)}") if cut else None
 
@@ -584,7 +658,8 @@ def _task_member(A: StudyA, reading: Reading, task: str, estimand: str) -> tuple
     if feasible:
         return True, None
     if feasible is None and any(r["task"] == task for r in A.records):
-        return False, stats.Incomplete(f"{task}: incomplete: matching cannot be decided yet ({why})")
+        return False, stats.Incomplete(
+            f"{task}: incomplete: matching cannot be decided yet ({why.removeprefix('incomplete: ')})")
     if feasible is None and A.task_awaited(task):
         return False, stats.Incomplete(f"{task}: incomplete: {why}")
     return False, None
@@ -631,7 +706,9 @@ def _h1_control(A: StudyA, reading: Reading, *, task: str, condition: str, contr
       leaves the box, and F1, F2, the point ordering and the trend are read at the fractions that
       remain (Part 6.1: N = 0.10 "contributes to the trend test of H1 and not to the primary
       comparison"; the cut takes it out of both);
-    * its arm is unmatched under rule 6 ("It is not compared"): the Spearman trend uses the arms that
+    * its arm is unmatched under rule 6 ("It is not compared"), or did not complete its seeds ("enters no
+      comparison, like an unmatched arm (Part 4.1)": Q-exclusion-breaker; listed with the rule 6 fractions
+      in ``not_compared_rule6``): the Spearman trend uses the arms that
       remain (analysis spec, H1: "A missing or cut N=0.10/0.25 reduces the trend"), but F1 ("The
       intervals of Delta(0.10), Delta(0.25) and Delta(0.50) all include zero") and the point
       ordering, which name that Delta, stay open (and S1, for Delta(0.50));
@@ -656,10 +733,13 @@ def _h1_control(A: StudyA, reading: Reading, *, task: str, condition: str, contr
     """
     feasible, why = A.task_state(reading, task, estimand)
     if feasible is False:  # rules 3 and 5: nothing the box lacks is still to come
-        return Outcome(NOT_COMPUTABLE, f"{task}: {why}", numbers={"incomplete": [], "holm_waits": False})
+        return Outcome(NOT_COMPUTABLE, f"under {control}: {task}: {why}", numbers={"incomplete": [], "holm_waits": False})
     if feasible is None:
-        return Outcome(NOT_COMPUTABLE,
-                       f"{task}: incomplete: matching cannot be decided yet ({why.removeprefix('incomplete: ')})")
+        return Outcome(NOT_COMPUTABLE, f"under {control}: {task}: incomplete: matching cannot be decided yet "
+                                       f"({why.removeprefix('incomplete: ')})")
+    if A.reference_not_compared(task):  # every Delta reads the reference, also at the final checkpoint: for good
+        return Outcome(NOT_COMPUTABLE, f"under {control}: {task}: {A.reference_not_compared(task)}",
+                       numbers={"incomplete": [], "holm_waits": False})
     ref = A.reference(task)
     get = A.gap_outcome(condition, estimand)
     deltas: dict[float, stats.TwoArmEstimate] = {}
@@ -679,7 +759,8 @@ def _h1_control(A: StudyA, reading: Reading, *, task: str, condition: str, contr
                 notes.append(f"Delta({N:.2f}) is not read: the recorded Part 6.1 cut 'drop_n010' removed the N = {N:.2f} "
                              "arms ('Drop N = 0.10 from the main sweep'); F1, F2 and the trend are read at the fractions "
                              "that remain")
-            elif A.arm_status(reading, estimand, arm) in matching.UNMATCHED_STATUSES:
+            elif ((arm is not None and arm.stopped is not None)  # Q-exclusion-breaker: "like an unmatched arm"
+                  or A.arm_status(reading, estimand, arm) in matching.UNMATCHED_STATUSES):
                 unmatched[N] = why
                 notes.append(f"Delta({N:.2f}): {why}; the trend uses the arms that remain, and {clauses}, which "
                              f"name Delta({N:.2f}), stay open")
@@ -726,7 +807,8 @@ def _h1_control(A: StudyA, reading: Reading, *, task: str, condition: str, contr
         s1 = _and3(settled(top.diff) > 0 and lo > 0, holm_ok)
     s2 = trend_read if reading.ordering == "trend" else _and3(trend_read, ordered)
     supported = _and3(s1, s2)
-    f1: Optional[bool] = (False if any(_excludes_zero(*deltas[N].interval(reading.interval)) for N in deltas)
+    f1: Optional[bool] = (False if any(stats.interval_excludes_zero(*deltas[N].interval(reading.interval))
+                                       for N in deltas)
                           else None if missing else True)
     f2: Optional[bool] = True if not known_ordered else (None if missing else False)
     falsified = _or3(f1, f2)
@@ -772,6 +854,9 @@ def _h1_control(A: StudyA, reading: Reading, *, task: str, condition: str, contr
                     "trend_seeds": 0 if trend is None else trend.n_seeds,
                     "trend_seed_rule": "registered seeds and replacements (Part 5.4: twenty points)",
                     "trend_undefined_resamples": None if trend is None else trend.n_nan,
+                    "trend_resamples": None if trend is None else trend.resamples,
+                    # Q-bootstrap-details: the generator is "recorded with the result"
+                    "trend_generator_seed": None if trend is None else " ".join(map(str, trend.generator_seed)),
                     "S1_delta050_positive_excluding_zero": s1, "S2_increases_with_N": s2, "points_ordered": ordered,
                     "trend_positive_excluding_zero": trend_read, "F1_all_intervals_include_zero": f1,
                     "F2_not_ordered": f2, "support": supported, "falsification": falsified,
@@ -816,15 +901,68 @@ def h1_outcome(A: StudyA, reading: Reading, *, task: str = R.PRIMARY_TASK, condi
     return Outcome(status, reason, numbers, estimates, notes)
 
 
+def _n050_bound_not_below(numbers: dict[str, Any], prefix: str = "") -> bool:
+    """Whether a control of box H1 or H2 (its numbers, under ``prefix``) has its N = 0.50 estimate (Delta(0.50),
+    E(0.50)), and so its Part 5.7 bound (that estimate's 95 percent Welch upper limit), and the bound is not below the
+    minimum effect or cannot be read (``bound_annotation``). The estimate's arms are complete, so under
+    Q-falsification-calibration's answer the control can never be FALSIFIED, whatever data are still to come."""
+    for name in (f"Delta({LATE_N:.2f})", f"E({LATE_N:.2f})"):
+        key = f"{prefix}{name}_welch_hi"
+        if key in numbers:
+            return not bound_annotation(name, numbers[key], R.MIN_EFFECT_STUDY_A, claimed="positive")[1]
+    return False
+
+
+def _reachable(out: Outcome, reading: Reading) -> set[str]:
+    """The statuses a NOT_COMPUTABLE control of box H1 or H2 can still take, read from its own numbers: not SUPPORTED
+    once its support condition is known to fail, or once its falsification condition is met (under
+    Q-support-falsify-overlap's answer the control is then FALSIFIED, calibrated, whatever its support gives:
+    ``verdict.box_status``), and not FALSIFIED once its falsification condition is known to fail or, under
+    Q-falsification-calibration's answer, once its Part 5.7 bound is known and not below the minimum effect
+    (``_n050_bound_not_below``).
+
+    A control that lacks a fraction other than N = 0.50 for good (box H1's ``not_compared_rule6``: rule 6, or an arm
+    that did not complete its seeds; box H2's ``left_out``: rule 6, such an arm, or no arm) is read as its twins
+    ``could_be_supported`` and ``could_be_falsified`` read it: never SUPPORTED where its support names that fraction (box
+    H2's 'non-negative at N = 0.10 and 0.25'; box H1's point ordering under Q-support-falsify-overlap's answer), whether
+    or not its N = 0.50 estimate is left out too, and, unless its falsification is already met or its N = 0.50 estimate
+    is left out, never FALSIFIED once no estimate it reads is still to come (its ``incomplete`` empty): F1, F2 and box
+    H2's 'at every N' that name the missing fraction then stay open for good. Box H2's control is never FALSIFIED as
+    soon as its E(0.50) is known, whatever else is still to come: 'as large as or larger than the abrupt arm's at
+    N = 0.50' is then decided and 'at every N' names the missing fraction (box H1's F2 can still be met by a Delta still
+    to come). A control that can then take neither counts as INCONCLUSIVE (Q-controls-reading: NOT_COMPUTABLE "only
+    while a control that cannot be evaluated ... could still change the combined status"). Otherwise what it lacks
+    (data still to come, or its N = 0.50 arm left out under rule 6, which Q-controls-reading names among "a control
+    that cannot be evaluated") could give every status its other known conditions allow."""
+    can = {SUPPORTED, FALSIFIED, INCONCLUSIVE}
+    falsification = out.numbers.get("falsification")
+    if out.numbers.get("support") is False or (falsification is True and reading.overlap == "falsified"):
+        can.discard(SUPPORTED)
+    if falsification is False or (reading.calibration == "bound" and _n050_bound_not_below(out.numbers)):
+        can.discard(FALSIFIED)
+    incomplete = out.numbers.get("incomplete")
+    left_out = set(out.numbers.get("left_out") or ())  # box H2's E(N) left out for good
+    rule6 = set(out.numbers.get("not_compared_rule6") or ())  # box H1's Delta(N) left out for good
+    if (left_out | rule6) - {LATE_N} and (left_out or reading.ordering != "trend"):
+        can.discard(SUPPORTED)
+    if (left_out or rule6) and LATE_N not in left_out | rule6:
+        # box H2: E(0.50) is known when it is neither left out nor still to come
+        if (incomplete == [] or (left_out and LATE_N not in (incomplete or ()))) and falsification is not True:
+            can.discard(FALSIFIED)
+    return can
+
+
 def _combined(per_control: dict[str, Outcome], reading: Reading
               ) -> tuple[str, str, dict[str, Any], list[dict[str, Any]], list[str]]:
-    """Boxes H1 and H2 over the two controls (Q-controls-reading; ``verdict.combine_controls``).
+    """Boxes H1 and H2 over the two controls (Q-controls-reading; ``verdict.combine_controls``), a NOT_COMPUTABLE
+    control counting with the statuses it can still take (``_reachable``).
 
     The per-control numbers, notes and estimates are kept with the control's name. A control's reason
     (why its box is NOT_COMPUTABLE) is the verdict's reason only when the combined box is NOT_COMPUTABLE
     too; when the other control already decides the box, it is a note that says so.
     """
-    status = combine_controls({c: o.status for c, o in per_control.items()}, reading)
+    status = combine_controls({c: o.status for c, o in per_control.items()}, reading,
+                              {c: _reachable(o, reading) for c, o in per_control.items() if o.status == NOT_COMPUTABLE})
     numbers: dict[str, Any] = {}
     notes: list[str] = []
     estimates: list[dict[str, Any]] = []
@@ -841,8 +979,8 @@ def _combined(per_control: dict[str, Outcome], reading: Reading
     for control, out in per_control.items():
         if out.status == NOT_COMPUTABLE:
             why = out.reason.removeprefix(f"under {control}: ")
-            notes.append(f"{control}: the box cannot be computed ({why}); the box is {status} whatever it gives "
-                         "(Q-controls-reading)")
+            notes.append(f"{control}: the box cannot be computed ({why}); the box is {status} whatever it can still "
+                         "give (Q-controls-reading)")
     return status, "", numbers, estimates, notes
 
 
@@ -866,15 +1004,26 @@ def _h2_control(A: StudyA, reading: Reading, *, task: str, condition: str, contr
     be computed (rule 6, incomplete data) leaves the clauses that need it open, so the box is decided
     only where the known clauses decide it; the recorded Part 6.1 cut "drop_n010" alone removes
     N = 0.10 from both clauses. As box H1's, the numbers say what the box still waits on
-    (``incomplete``, ``holm_waits``; ``could_be_falsified``): without E(0.50) no clause can be read, and
-    a box whose E(0.50) is left out under rule 6, or whose task is infeasible, is NOT_COMPUTABLE for good."""
+    (``incomplete``, ``holm_waits``; ``could_be_falsified``), which fractions it lacks (``missing``) and which of them
+    it lacks for good (``left_out``: rule 6, an arm that did not complete its seeds, no arm; E(0.50) included, as box
+    H1's ``not_compared_rule6``; ``_reachable``): without
+    E(0.50) neither falsifying clause can be read, but a known negative E(0.10) or E(0.25) already fails the support
+    clause ('non-negative at N = 0.10 and 0.25': ``support`` False), and a fraction left out under rule 6 (in
+    ``missing``, not in ``incomplete``) leaves that clause unmet for good: either way the box can no longer be
+    supported (``could_be_supported``); beside a known E(0.50) that is positive, such a fraction leaves the
+    falsification unmet for good too ('at every N' names it), so the box can no longer be falsified
+    (``could_be_falsified``). A box whose E(0.50) is left out under rule 6, or whose task is infeasible, is
+    NOT_COMPUTABLE for good."""
     feasible, why = A.task_state(reading, task, "matched")
-    if not feasible:
-        return Outcome(NOT_COMPUTABLE, f"{task}: {why}",
-                       numbers={"incomplete": [], "holm_waits": False} if feasible is False else {})
+    if feasible is False:  # rules 3 and 5: nothing the box lacks is still to come
+        return Outcome(NOT_COMPUTABLE, f"under {control}: {task}: {why}", numbers={"incomplete": [], "holm_waits": False})
+    if feasible is None:
+        return Outcome(NOT_COMPUTABLE, f"under {control}: {task}: incomplete: matching cannot be decided yet "
+                                       f"({why.removeprefix('incomplete: ')})")
     get = A.gap_outcome(condition)
     diffs: dict[float, stats.TwoArmEstimate] = {}
     missing: dict[float, str] = {}
+    top_why = ""  # why E(0.50) cannot be computed
     notes: list[str] = []
     cut_early = CUT_DROP_N010 in A.dataset.cuts
     for N in R.LATE_ONSET_FRACTIONS:
@@ -883,9 +1032,8 @@ def _h2_control(A: StudyA, reading: Reading, *, task: str, condition: str, contr
         est, why = A.contrast(reading, task=task, x=abrupt, y=ramp, get=get, analysis_id=analysis_id)
         if est is None:
             if N == LATE_N:  # data still to come, or left out for good (rule 6; no arm)
-                return Outcome(NOT_COMPUTABLE, f"E({N:.2f}) under {control}: {why}",
-                               numbers={"incomplete": [N] if why.startswith("incomplete") else [], "holm_waits": False})
-            if cut_early and N == min(R.LATE_ONSET_FRACTIONS):
+                top_why = why
+            elif cut_early and N == min(R.LATE_ONSET_FRACTIONS):
                 notes.append(f"E({N:.2f}) is not read: the recorded Part 6.1 cut 'drop_n010' removed the N = {N:.2f} "
                              "arms ('Drop N = 0.10 from the main sweep'); the clauses are read at the fractions that remain")
             else:
@@ -894,12 +1042,26 @@ def _h2_control(A: StudyA, reading: Reading, *, task: str, condition: str, contr
             continue
         diffs[N] = est
         notes += A.age_note(reading, abrupt, ramp, analysis_id)  # Part 4.1.1 (Q-training-age-systematic)
+    others_nonnegative = all(settled(diffs[N].diff) >= 0 for N in diffs if N != LATE_N)
+    incomplete = sorted(N for N, w in missing.items() if w.startswith("incomplete"))
+    left_out = sorted(N for N, w in missing.items() if not w.startswith("incomplete"))  # for good: never comes
+    estimates = [{"contrast": f"E({N:.2f}) = gap(abrupt) - gap(ramp)", **e.row()} for N, e in diffs.items()]
+    if LATE_N not in diffs:  # both falsifying clauses and the support clause at N = 0.50 need E(0.50)
+        waits = top_why.startswith("incomplete")  # left out for good (rule 6, no arm): nothing to come can change it
+        open_box: dict[str, Any] = {"support": _and3(None, others_nonnegative), "falsification": None,
+                                    "missing": sorted([*missing, LATE_N]),
+                                    "incomplete": sorted([*incomplete, LATE_N]) if waits else [],
+                                    "left_out": left_out if waits else sorted([*left_out, LATE_N]),
+                                    "holm_waits": False}
+        for N, est in diffs.items():
+            open_box.update(_estimate_numbers(f"E({N:.2f})", est, reading))
+        return Outcome(NOT_COMPUTABLE, f"E({LATE_N:.2f}) under {control}: {top_why}", open_box, notes=notes,
+                       estimates=estimates)
     top = diffs[LATE_N]
     lo, hi = top.interval(reading.interval)
     holm_ok, holm_why = A.holm_cell(reading, f"H2|{control}", lambda t, c: _h2_p(A, reading, t, c, control),
                                     (task, condition))
     top_ok = _and3(settled(top.diff) > 0 and lo > 0, holm_ok)
-    others_nonnegative = all(settled(diffs[N].diff) >= 0 for N in diffs if N != LATE_N)
     supported = _and3(top_ok, others_nonnegative, None if missing else True)
     if settled(top.diff) <= 0:
         falsified: Optional[bool] = True
@@ -919,8 +1081,8 @@ def _h2_control(A: StudyA, reading: Reading, *, task: str, condition: str, contr
             parts.append(f"E({LATE_N:.2f}): {holm_why}")
         reason = f"under {control}: " + "; ".join(parts)
     numbers: dict[str, Any] = {"holm_survives": holm_ok, "holm_waits": holm_ok is None, "support": supported,
-                               "falsification": falsified, "missing": sorted(missing),
-                               "incomplete": sorted(N for N, w in missing.items() if w.startswith("incomplete"))}
+                               "falsification": falsified, "missing": sorted(missing), "incomplete": incomplete,
+                               "left_out": left_out}
     bounded = None
     if status == FALSIFIED:
         ann, bounded = bound_annotation(f"E({LATE_N:.2f}), 95% Welch", top.welch.hi, R.MIN_EFFECT_STUDY_A,
@@ -931,8 +1093,7 @@ def _h2_control(A: StudyA, reading: Reading, *, task: str, condition: str, contr
         notes += detectable_notes({f"E({LATE_N:.2f})": top})
     for N, est in diffs.items():
         numbers.update(_estimate_numbers(f"E({N:.2f})", est, reading))
-    return Outcome(status, reason, numbers, notes=notes,
-                   estimates=[{"contrast": f"E({N:.2f}) = gap(abrupt) - gap(ramp)", **e.row()} for N, e in diffs.items()])
+    return Outcome(status, reason, numbers, notes=notes, estimates=estimates)
 
 
 def h2_outcome(A: StudyA, reading: Reading, *, task: str = R.PRIMARY_TASK, condition: str = PRIMARY_CONDITION) -> Outcome:
@@ -968,10 +1129,11 @@ def _expected_late_arms(task: str, all_late: bool, cuts: tuple[str, ...]) -> tup
 
 def _late_arm_records(A: StudyA, reading: Reading, task: str, all_late: bool
                       ) -> tuple[list[dict[str, Any]], dict[str, str], list[str]]:
-    """(records of the compared late arms, {arm left out under rule 6: status}, [incomplete arms, why]).
+    """(records of the compared late arms, {arm left out: its status or why}, [incomplete arms, why]).
 
     Every expected late arm of the task is looked for (``_expected_late_arms``). Q-h3-scope's "matched arms
-    only" leaves out an arm that rule 6 does not compare (recorded in the numbers); an arm whose matching
+    only" leaves out an arm that rule 6 does not compare (recorded in the numbers), and so is an arm that did not
+    complete its seeds ("enters no comparison, like an unmatched arm": Q-exclusion-breaker); an arm whose matching
     is still undecided (``matching.STATUS_INCOMPLETE``) or that has no completed run is incomplete data,
     never a silent drop (as box H1: the correlation is then NOT_COMPUTABLE).
     """
@@ -980,6 +1142,9 @@ def _late_arm_records(A: StudyA, reading: Reading, task: str, all_late: bool
     incomplete: list[str] = []
     for N, shape, control, treatment, controller in _expected_late_arms(task, all_late, tuple(A.dataset.cuts)):
         arm = A.arms(task, N=N, shape=shape, control=control, treatment=treatment, controller=controller)
+        if arm is not None and arm.stopped is not None:
+            left_out[arm.arm_id] = arm.not_compared
+            continue
         if arm is None or not arm.records:
             factors = ", ".join(str(f) for f in (shape, control, treatment, controller) if f is not None)
             incomplete.append(f"N = {N:.2f} ({factors}): no completed run")
@@ -1023,6 +1188,13 @@ def _h3a_points(A: StudyA, reading: Reading, task: str, condition: str, metric: 
     return (None if incomplete else points), incomplete, left_out
 
 
+def _h3a_left_out(left_out: dict[str, str]) -> dict[str, list[str]]:
+    """The late arms ``_late_arm_records`` left out, as H3 (a)'s numbers give them: under rule 6 (their status is an
+    unmatched one) and because they did not complete their seeds (Q-exclusion-breaker)."""
+    rule6 = sorted(a for a, why in left_out.items() if why in matching.UNMATCHED_STATUSES)
+    return {"not_compared_rule6": rule6, "not_compared_did_not_complete": sorted(set(left_out) - set(rule6))}
+
+
 def _h3a_constant(points: dict[int, list[tuple[float, float]]], axis: int) -> bool:
     """True when every point has the same value (as compared: ``settled``) on ``axis`` (0 metric, 1 gap): its
     Spearman rho is undefined (``stats.spearman``)."""
@@ -1031,9 +1203,9 @@ def _h3a_constant(points: dict[int, list[tuple[float, float]]], axis: int) -> bo
 
 def _h3a_member(A: StudyA, reading: Reading, task: str, condition: str, metric: str) -> Member:
     """One cell of an H3 (a) Holm family: the correlation's bootstrap p-value; p = 1 for a metric constant over the
-    late runs (no monotone association: tested, never surviving); None (not tested, the family shrinks) when the
-    gap itself is constant or every resample is undefined, the cases ``h3a_outcome`` reports NOT_COMPUTABLE with
-    that reason; ``stats.Incomplete`` while data are still to come."""
+    late runs (no monotone association: tested, never surviving); None (not tested, the family shrinks) when there
+    are fewer than three points, the gap itself is constant or every resample is undefined, the cases
+    ``h3a_outcome`` reports NOT_COMPUTABLE with that reason; ``stats.Incomplete`` while data are still to come."""
     tested, member = _task_member(A, reading, task, "matched")
     if not tested:
         return member
@@ -1057,16 +1229,17 @@ def h3a_outcome(A: StudyA, reading: Reading, *, task: str = R.PRIMARY_TASK, cond
     association with the gap: its rho is undefined, its support clause fails and its falsification clause
     holds (it counts as an interval including zero), so the other metric's correlation still decides the
     box; its Holm member is p = 1 (``_h3a_member``). An implementation reading within Q-h3-scope (its answer
-    does not name a constant metric), as H3 (c) reads a zero-variance contrast as a failed check. Only a
-    constant gap, or a correlation whose every resample is undefined, leaves the box NOT_COMPUTABLE.
+    does not name a constant metric), as H3 (c) reads a metric constant over both arms (difference 0, interval
+    [0, 0]) as a failed check. Only a constant gap, or a correlation whose every resample is undefined, leaves the
+    box NOT_COMPUTABLE (for good: ``waits`` False, as for an infeasible task; ``_part_could``).
     """
     A = A.for_reading(reading)
     cut = _cut_task(A, task)
     if cut is not None:
         return cut
     feasible, why = A.task_state(reading, task, "matched")
-    if not feasible:
-        return Outcome(NOT_COMPUTABLE, f"{task}: {why}")
+    if not feasible:  # infeasible (rules 3 and 5): nothing the part lacks is still to come
+        return Outcome(NOT_COMPUTABLE, f"{task}: {why}", numbers={"waits": False} if feasible is False else {})
     results = {}
     constant: dict[str, bool] = {}
     left_out: dict[str, str] = {}
@@ -1074,18 +1247,20 @@ def h3a_outcome(A: StudyA, reading: Reading, *, task: str = R.PRIMARY_TASK, cond
         points, incomplete, left_out = _h3a_points(A, reading, task, condition, metric)
         if points is None:
             return Outcome(NOT_COMPUTABLE, "incomplete: " + "; ".join(incomplete)
-                           + " (the late arms are read once every one is matched or left out under rule 6; a "
-                             "missing field makes the analysis incomplete, never a silent drop)",
-                           numbers={"not_compared_rule6": sorted(left_out)})
+                           + " (the late arms are read once every one is matched or left out under rule 6, or did "
+                             "not complete its seeds; a missing field makes the analysis incomplete, never a silent "
+                             "drop)", numbers=_h3a_left_out(left_out))
+        # every late arm is matched or left out and every value is in: what follows is complete data, for good
         if sum(len(p) for p in points.values()) < 3:
-            return Outcome(NOT_COMPUTABLE, "fewer than three late-arm runs with a gap")
+            return Outcome(NOT_COMPUTABLE, "fewer than three late-arm runs with a gap", numbers={"waits": False})
         if _h3a_constant(points, 1):
-            return Outcome(NOT_COMPUTABLE, "the gap is constant over the late runs: no correlation is defined")
+            return Outcome(NOT_COMPUTABLE, "the gap is constant over the late runs: no correlation is defined",
+                           numbers={"waits": False})
         constant[metric] = _h3a_constant(points, 0)
         results[metric] = A.rho(points, f"H3a|{task}|{condition}|{metric}|{reading.h3_arms}")
     dorm, rank = results["dormant_onset"], results["rank_onset"]
     if any(not constant[m] and (math.isnan(r.rho) or math.isnan(r.lo)) for m, r in results.items()):
-        return Outcome(NOT_COMPUTABLE, "a correlation is undefined in every bootstrap resample")
+        return Outcome(NOT_COMPUTABLE, "a correlation is undefined in every bootstrap resample", numbers={"waits": False})
     holm_ok: Optional[bool] = True
     holm_whys: list[str] = []
     if holm:
@@ -1100,23 +1275,38 @@ def h3a_outcome(A: StudyA, reading: Reading, *, task: str = R.PRIMARY_TASK, cond
     for metric, name in (("dormant_onset", "dormant fraction"), ("rank_onset", "effective rank")):
         if constant[metric]:
             notes.append(f"the {name} at onset is constant over the late runs: no monotone association with the gap "
-                         "(its support clause fails, its falsification clause holds; Q-h3-scope)")
+                         "(its support clause fails, its falsification clause holds: an implementation reading of box "
+                         "H3 (a), Part 1.2)")
+        if results[metric].flagged:  # Q-bootstrap-details: undefined resamples are "counted, and flagged above 1 percent"
+            notes.append(f"{results[metric].n_nan} of {results[metric].resamples} resamples of the {name} correlation "
+                         f"were undefined (over {stats.NAN_FLAG_SHARE:.0%})")
     associated = {m: not constant[m] for m in results}
     supported = _and3(associated["dormant_onset"] and associated["rank_onset"] and dorm.rho > 0 and dorm.lo > 0
                       and rank.rho < 0 and rank.hi < 0, holm_ok)
     falsified = all(constant[m] or _includes_zero(r.lo, r.hi) for m, r in results.items())
     for name, r, sign in (("dormant fraction", dorm, 1), ("effective rank", rank, -1)):
-        if _excludes_zero(r.lo, r.hi) and (r.rho * sign) < 0:
-            notes.append(f"the {name} correlation excludes zero in the direction contrary to H3 (a); "
-                         "it neither supports nor falsifies (Q-h3-scope)")
-    if left_out:
-        notes.append(f"late arms left out under Part 4.1 rule 6 ('It is not compared'; Q-h3-scope): {sorted(left_out)}")
+        if stats.interval_excludes_zero(r.lo, r.hi) and (r.rho * sign) < 0:
+            notes.append(f"the {name} correlation excludes zero in the direction contrary to H3 (a); it neither "
+                         "supports nor falsifies (box H3 (a), Part 1.2: support names the direction, and an interval "
+                         "excluding zero is a monotone association)")
+    left = _h3a_left_out(left_out)
+    if left["not_compared_rule6"]:
+        notes.append("late arms left out under Part 4.1 rule 6 ('It is not compared'; Q-h3-scope): "
+                     f"{left['not_compared_rule6']}")
+    if left["not_compared_did_not_complete"]:
+        notes.append("late arms left out because they did not complete their seeds ('enters no comparison, like an "
+                     f"unmatched arm': Q-exclusion-breaker): {left['not_compared_did_not_complete']}")
     status = box_status(supported, falsified, reading, notes)
     numbers = {"task": task, "condition": condition, "arms": reading.h3_arms,
                "rho_dormant": dorm.rho, "rho_dormant_lo": dorm.lo, "rho_dormant_hi": dorm.hi, "p_dormant": dorm.p_boot,
                "rho_rank": rank.rho, "rho_rank_lo": rank.lo, "rho_rank_hi": rank.hi, "p_rank": rank.p_boot,
+               # Q-bootstrap-details: each correlation's generator is "recorded with the result", and its undefined
+               # resamples (a constant variable) are "dropped and counted"
+               "resamples": dorm.resamples, "generator_seed_dormant": " ".join(map(str, dorm.generator_seed)),
+               "generator_seed_rank": " ".join(map(str, rank.generator_seed)),
+               "undefined_resamples_dormant": dorm.n_nan, "undefined_resamples_rank": rank.n_nan,
                "points": dorm.n_points, "seeds": dorm.n_seeds, "holm_survives": holm_ok if holm else None,
-               "not_compared_rule6": sorted(left_out), "support": supported, "falsification": falsified}
+               **left, "support": supported, "falsification": falsified}
     return Outcome(status, "; ".join(holm_whys) if status == NOT_COMPUTABLE else "", numbers=numbers, notes=notes)
 
 
@@ -1176,16 +1366,29 @@ def h3b_outcome(A: StudyA, reading: Reading, *, task: str = R.PRIMARY_TASK, cond
     conditions that name t unknown (three-valued, as box H1's): the clauses the other estimates decide
     still decide the box ("reset reduces it and injection does not" falsifies it whatever additional
     constrained training gives), and only what the missing D(t) could change is NOT_COMPUTABLE, with
-    its reason. So is a falsified box whose known bounds do not confirm it while a falsifying clause
-    that could, with its own Part 5.7 bound, waits on data still to come (Q-falsification-calibration).
+    its reason. A falsifying clause confirms the falsification only with its own Part 5.7 bound below the minimum
+    effect (Q-falsification-calibration: 'as much as reset' reads the upper limit of gap(additional) - gap(reset),
+    'reset reduces it and injection does not' injection's lower limit, 'none of the three' reset's and injection's),
+    so a clause that needs a bound already known (its arms complete) and not below it never confirms it: a box whose
+    support condition fails and whose every falsifying clause still open is such a clause is INCONCLUSIVE, whatever
+    those clauses still wait on. A falsified box whose known bounds do not confirm it is NOT_COMPUTABLE while a
+    falsifying clause that could, with its own bound, waits on data still to come, never on a clause that names a D(t)
+    left out for good.
+    A box NOT_COMPUTABLE whose missing D(t) and Holm survivals wait on nothing still to come (rule 6, no arm), or
+    whose task is infeasible, is NOT_COMPUTABLE for good (``waits`` False; ``_part_could``). A box NOT_COMPUTABLE
+    after its clauses also records whether each condition can still be met (``support_reachable``,
+    ``falsification_reachable``; ``_part_could``), read with every atom of a D(t) left out for good False: a clause that
+    names it is never met, even while another D(t) is still to come ('as much as reset' and 'none of the three' name
+    additional training, and every clause names reset); a falsifying clause that needs a bound known and not below the
+    minimum effect counts as unmet too (it can no longer confirm the falsification).
     """
     A = A.for_reading(reading)
     cut = _cut_task(A, task)
     if cut is not None:
         return cut
     feasible, why = A.task_state(reading, task, "matched")
-    if not feasible:
-        return Outcome(NOT_COMPUTABLE, f"{task}: {why}")
+    if not feasible:  # infeasible (rules 3 and 5): nothing the part lacks is still to come
+        return Outcome(NOT_COMPUTABLE, f"{task}: {why}", numbers={"waits": False} if feasible is False else {})
     ests, missing, age_notes = _h3b_estimates(A, reading, task, condition)
     missing_why = "; ".join(f"D({t}): {why}" for t, why in missing.items())
     survival: dict[str, Optional[bool]] = {}
@@ -1214,17 +1417,23 @@ def h3b_outcome(A: StudyA, reading: Reading, *, task: str = R.PRIMARY_TASK, cond
         return not reduces_uncorrected(t) if reading.h3_reduce == "interval" else settled(ests[t].diff) >= 0
 
     add, reset, inj = ADDITIONAL, RESET, INJECTION  # short names: the clauses and the Part 5.7 bounds read them often
-    supported = _and3(reduces(reset), reduces(inj), does_not_reduce(add))
-    # "additional constrained training reduces the gap as much as reset": it must reduce the gap at all
     at_least_reset = (None if ests[add] is None or ests[reset] is None
                       else settled(ests[add].diff) <= settled(ests[reset].diff))
-    as_much = _and3(reduces(add), at_least_reset)
-    reset_not_inj = _and3(reduces(reset), does_not_reduce(inj))
-    none = _and3(*(does_not_reduce(t) for t in R.TREATMENTS))
+
+    def read_clauses(lost: frozenset[str] = frozenset()) -> tuple[Optional[bool], ...]:
+        """(support, as much as reset, reset and not injection, none of the three), every atom that reads a D(t) in
+        ``lost`` False: a D(t) left out for good never meets a clause that names it."""
+        red = {t: False if t in lost else reduces(t) for t in R.TREATMENTS}
+        absent = {t: False if t in lost else does_not_reduce(t) for t in R.TREATMENTS}
+        at_least = False if lost & {add, reset} else at_least_reset
+        # "additional constrained training reduces the gap as much as reset": it must reduce the gap at all
+        return (_and3(red[reset], red[inj], absent[add]), _and3(red[add], at_least), _and3(red[reset], absent[inj]),
+                _and3(*absent.values()))
+
+    supported, as_much, reset_not_inj, none = read_clauses()
     falsified = _or3(as_much, reset_not_inj, none)
     notes: list[str] = list(age_notes)
     status = box_status(supported, falsified, reading, notes)
-    reason = "; ".join(([missing_why] if missing_why else []) + holm_whys) if status == NOT_COMPUTABLE else ""
     numbers: dict[str, Any] = {"task": task, "condition": condition, "support": supported,
                                "falsification": falsified, "F_additional_reduces_as_much_as_reset": as_much,
                                "F_reset_reduces_injection_does_not": reset_not_inj, "F_none_reduces": none}
@@ -1233,24 +1442,49 @@ def h3b_outcome(A: StudyA, reading: Reading, *, task: str = R.PRIMARY_TASK, cond
         numbers[f"reduces({t})"] = reduces(t)
         numbers[f"reduces_uncorrected({t})"] = reduces_uncorrected(t)
         numbers[f"does_not_reduce({t})"] = does_not_reduce(t)
-        numbers[f"holm_survives({t})"] = survival.get(t) if survival else None
+        # no Holm survival for a D(t) that is not computed (``holm_cell`` gives False to a cell without its own p)
+        numbers[f"holm_survives({t})"] = survival.get(t) if survival and est is not None else None
     add_reset = A.contrast(reading, task=task,
                            x=A.arms(task, N=LATE_N, shape=TREATMENT_SHAPE, control=TREATMENT_CONTROL, treatment=add),
                            y=A.arms(task, N=LATE_N, shape=TREATMENT_SHAPE, control=TREATMENT_CONTROL, treatment=reset),
                            get=A.gap_outcome(condition), analysis_id=f"H3b|{task}|{condition}|add-reset")[0]
     numbers.update(_estimate_numbers("gap(additional_constrained) - gap(reset)", add_reset, reading))
+    # Part 5.7 per falsifying clause (Q-falsification-calibration): the effect H3 (b) claims there, bounded below the
+    # minimum effect? 'As much as reset': the upper limit of gap(additional) - gap(reset); 'reset ... and injection does
+    # not': injection's reduction; 'none of the three': both reductions.
+    as_much_bound = bound_annotation("gap(additional_constrained) - gap(reset), 95% Welch",
+                                     None if add_reset is None else add_reset.welch.hi, R.MIN_EFFECT_STUDY_A,
+                                     claimed="positive")
+    claimed = {t: bound_annotation(f"D({t}), 95% Welch", None if ests[t] is None else ests[t].welch.lo,
+                                   R.MIN_EFFECT_STUDY_A, claimed="negative") for t in (reset, inj)}
+    lost = frozenset(t for t, why in missing.items() if not why.startswith("incomplete"))  # left out for good
+    calibrated = reading.calibration == "bound"
+    # (name, clause, the D(t) it reads, whether a bound it needs below the minimum effect is already read on complete
+    # arms and not below it: such a clause never confirms the falsification, whatever is still to come)
+    clauses = (("additional constrained training reduces the gap as much as reset", as_much, (add, reset),
+                add_reset is not None and not as_much_bound[1]),
+               ("reset reduces it and injection does not", reset_not_inj, (reset, inj),
+                ests[inj] is not None and not claimed[inj][1]),
+               ("none of the three reduces it", none, R.TREATMENTS,
+                any(ests[t] is not None and not claimed[t][1] for t in (reset, inj))))
+    unconfirmable = (status == NOT_COMPUTABLE and supported is False and calibrated
+                     and all(never for _, clause, _, never in clauses if clause is None))
+    if unconfirmable:
+        # whatever the clauses still open give (their D(t) or Holm survivals still to come, or never coming), the box
+        # meets its falsification conditions at most with a bound that does not confirm them: INCONCLUSIVE
+        status = INCONCLUSIVE
+        notes.append("the support condition fails, and no falsifying clause still open ("
+                     + "; ".join(f"'{name}'" for name, clause, _, _ in clauses if clause is None)
+                     + ") can confirm the falsification: each needs a Part 5.7 bound below the minimum effect of "
+                       f"{R.MIN_EFFECT_STUDY_A:g} that is already known and not below it "
+                       "(Q-falsification-calibration), so the box is INCONCLUSIVE whatever is still to come")
+    reason = "; ".join(([missing_why] if missing_why else []) + holm_whys) if status == NOT_COMPUTABLE else ""
     bounded = None
     if status == FALSIFIED:
-        # Part 5.7 per falsifying clause: the effect H3 (b) claims there, bounded below the minimum effect?
         flags = []
         if as_much:
-            ann, b = bound_annotation("gap(additional_constrained) - gap(reset), 95% Welch",
-                                      None if add_reset is None else add_reset.welch.hi, R.MIN_EFFECT_STUDY_A,
-                                      claimed="positive")
-            numbers.update(ann)
-            flags.append(b)
-        claimed = {t: bound_annotation(f"D({t}), 95% Welch", None if ests[t] is None else ests[t].welch.lo,
-                                       R.MIN_EFFECT_STUDY_A, claimed="negative") for t in (reset, inj)}
+            numbers.update(as_much_bound[0])
+            flags.append(as_much_bound[1])
         if reset_not_inj:  # injection's reduction is what is bounded
             numbers.update(claimed[inj][0])
             flags.append(claimed[inj][1])
@@ -1260,19 +1494,32 @@ def h3b_outcome(A: StudyA, reading: Reading, *, task: str = R.PRIMARY_TASK, cond
             flags.append(bool(claimed[reset][1]) and bool(claimed[inj][1]))
         bounded = any(bool(f) for f in flags)
         # a falsifying clause not yet evaluable because a D(t) it reads, or that D(t)'s Holm survival, is still to
-        # come could confirm the falsification with its own bound once the data arrive; rule 6 never brings them
+        # come could confirm the falsification with its own bound once the data arrive, unless that bound is already
+        # known and not below the minimum effect, or the clause names a D(t) left out for good, which never meets it
+        # (rule 6 never brings it)
         later = {t: why for t, why in ((t, missing.get(t) or holm_why.get(t, "")) for t in R.TREATMENTS)
                  if why.startswith("incomplete")}
-        clauses = ((as_much, (add, reset)), (reset_not_inj, (reset, inj)), (none, R.TREATMENTS))
-        pending = sorted({f"D({t}): {later[t]}" for clause, reads in clauses if clause is None
-                          for t in reads if t in later})
-        if pending and not bounded and reading.calibration == "bound":
+        pending = sorted({f"D({t}): {later[t]}" for _, clause, reads, never in clauses
+                          if clause is None and not never and not lost & set(reads) for t in reads if t in later})
+        if pending and not bounded and calibrated:
             status = NOT_COMPUTABLE
             reason = ("; ".join(pending) + " (a falsifying clause that reads it, with its own Part 5.7 bound, could "
                       "still confirm the falsification: Q-falsification-calibration)")
     status = calibrate(status, bounded, reading, notes)
-    if missing_why and status != NOT_COMPUTABLE:
-        notes.append(f"decided without {missing_why}: the clauses the known estimates decide settle the box")
+    if status == NOT_COMPUTABLE and not any(w.startswith("incomplete") for w in (*missing.values(), *holm_why.values())):
+        numbers["waits"] = False  # what it lacks never comes (rule 6, no arm): NOT_COMPUTABLE for good
+    if status == NOT_COMPUTABLE:  # what the clauses can still meet, each D(t) left out for good meeting none, and a
+        # falsifying clause that needs a bound known and not below the minimum effect confirming nothing
+        support_left, *falsifying = read_clauses(lost)
+        confirmable = [f for f, (_, _, _, never) in zip(falsifying, clauses, strict=True) if not (calibrated and never)]
+        numbers.update(support_reachable=support_left is not False,
+                       falsification_reachable=_or3(*confirmable) is not False)
+    if missing_why and status != NOT_COMPUTABLE:  # what decided the box without it: the clauses the known estimates
+        # decide or, its falsification still open (``unconfirmable``), the known bounds of the clauses still open
+        notes.append(f"decided without {missing_why}: " + (
+            "the support condition fails and no falsifying clause still open can confirm the falsification "
+            "(Q-falsification-calibration)" if unconfirmable
+            else "the clauses the known estimates decide settle the box"))
     if status == SUPPORTED:
         notes += detectable_notes({f"D({reset})": ests[reset], f"D({inj})": ests[inj]})
     estimates = [{"contrast": f"D({t}) = gap({t}) - gap(untreated)", **e.row()} for t, e in ests.items() if e is not None]
@@ -1333,19 +1580,30 @@ def h3c_outcome(A: StudyA, reading: Reading, *, task: str = R.PRIMARY_TASK, holm
     is Holm-corrected over the three tasks (``_h3c_survival``); the falsifying absence, "the
     manipulation check fails for both interventions", is read on the uncorrected intervals, as every
     absence in this module (a Holm correction that removes a claim is absence of evidence).
+
+    Three-valued, as H3 (b): a treatment whose check cannot be read (a metric or an arm missing) leaves only the
+    clauses that read it unknown, so a check that passes uncorrected rules out the falsification whatever the other
+    gives, and the box is NOT_COMPUTABLE, with the missing check's reason, only where the known check cannot decide
+    it (for good, ``waits`` False, when what it lacks never comes: an arm without a run by design or cut). A box
+    NOT_COMPUTABLE also records whether each condition can still be met (``support_reachable``,
+    ``falsification_reachable``; ``_part_could``): a check left out for good (an arm without a run by design or cut,
+    one that did not complete its seeds) neither passes nor fails, and both conditions name both checks.
     """
     A = A.for_reading(reading)
     cut = _cut_task(A, task)
     if cut is not None:
         return cut
     feasible, why_task = A.task_state(reading, task, "matched")
-    if feasible is False:
-        return Outcome(NOT_COMPUTABLE, f"{task}: {why_task} (Part 4.1 rules 3 and 5: the task enters no comparison)")
+    if feasible is False:  # nothing the part lacks is still to come (``waits`` False; ``_part_could``)
+        rules = "" if A.reference_not_compared(task) else " (Part 4.1 rules 3 and 5: the task enters no comparison)"
+        return Outcome(NOT_COMPUTABLE, f"{task}: {why_task}{rules}", numbers={"waits": False})
     if feasible is None and any(r["task"] == task for r in A.records):
-        return Outcome(NOT_COMPUTABLE, f"incomplete: matching of {task} cannot be decided yet ({why_task})")
+        return Outcome(NOT_COMPUTABLE, f"incomplete: matching of {task} cannot be decided yet "
+                                       f"({why_task.removeprefix('incomplete: ')})")
     numbers: dict[str, Any] = {"task": task, "step_after_onset": R.MANIPULATION_CHECK_STEPS_AFTER_ONSET}
     passes: dict[str, Optional[bool]] = {}
-    passes_uncorrected: dict[str, bool] = {}
+    passes_uncorrected: dict[str, Optional[bool]] = {}
+    missing: dict[str, str] = {}
     holm_whys: list[str] = []
     estimates = []
     deciding: dict[str, stats.TwoArmEstimate] = {}
@@ -1359,7 +1617,10 @@ def h3c_outcome(A: StudyA, reading: Reading, *, task: str = R.PRIMARY_TASK, holm
                         "come from the training records, which `enrich training` writes"
                         + ("; it waits on Q-controller-quantities while that is open)"
                            if R.is_open("Q-controller-quantities") else ")"))
-            return Outcome(NOT_COMPUTABLE, f"{t}: {why}")
+            missing[t] = why
+            passes[t] = passes_uncorrected[t] = None
+            numbers.update({f"passes({t})": None, f"passes_uncorrected({t})": None, f"holm_survives({t})": None})
+            continue
         dlo, dhi = dorm.interval(reading.interval)
         rlo, rhi = rank.interval(reading.interval)
         passes_uncorrected[t] = settled(dorm.diff) < 0 and dhi < 0 and settled(rank.diff) > 0 and rlo > 0
@@ -1379,13 +1640,32 @@ def h3c_outcome(A: StudyA, reading: Reading, *, task: str = R.PRIMARY_TASK, holm
         estimates += [{"contrast": f"dormant_trainable({t}) - untreated", **dorm.row()},
                       {"contrast": f"rank_trainable({t}) - untreated", **rank.row()}]
     notes: list[str] = []
-    supported, falsified = _and3(*passes.values()), not any(passes_uncorrected.values())
+
+    def conditions(lost: frozenset[str] = frozenset()) -> tuple[Optional[bool], Optional[bool]]:
+        """(support, falsification), a check in ``lost`` (left out for good) neither passing nor failing."""
+        # "fails for both interventions" (an absence: uncorrected) fails as soon as one known check passes
+        return (_and3(*(False if t in lost else p for t, p in passes.items())),
+                _and3(*(False if t in lost else None if p is None else not p for t, p in passes_uncorrected.items())))
+
+    supported, falsified = conditions()
     numbers.update(support=supported, falsification=falsified)
     status = box_status(supported, falsified, reading, notes)
+    reason = ""
+    if status == NOT_COMPUTABLE:
+        reason = "; ".join([f"{t}: {why}" for t, why in missing.items()] + holm_whys)
+        if not holm_whys and not any(why.startswith("incomplete") for why in missing.values()):
+            numbers["waits"] = False  # an arm without a run by design or cut, or with fewer than two seeds: for good
+        # what the conditions can still meet, each check left out for good meeting neither
+        support_left, falsification_left = conditions(frozenset(t for t, why in missing.items()
+                                                                if not why.startswith("incomplete")))
+        numbers.update(support_reachable=support_left is not False,
+                       falsification_reachable=falsification_left is not False)
+    elif missing:
+        notes.append("decided without " + "; ".join(f"{t}: {why}" for t, why in missing.items())
+                     + ": the clauses the known check decides settle the box")
     if status == SUPPORTED:
         notes += detectable_notes(deciding)
-    return Outcome(status, "; ".join(holm_whys) if status == NOT_COMPUTABLE else "", numbers=numbers, notes=notes,
-                   estimates=estimates)
+    return Outcome(status, reason, numbers=numbers, notes=notes, estimates=estimates)
 
 
 # ---------------------------------------------------------------------------
@@ -1431,8 +1711,9 @@ def h4_outcome(A: StudyA, reading: Reading, *, task: str = R.PRIMARY_TASK, condi
     Falsified if G's interval includes zero, or the gap does not fall (Q-h4-reading: F >= 0 on the
     point estimate; the other reading: F does not fall with an interval excluding zero, i.e. F >= 0 or F's
     interval includes zero). Holm (H2 to H4 are secondary on every cell, the primary included; Part 5.2)
-    corrects the two claims of an effect only; the falsifying absences are read on the uncorrected
-    intervals.
+    corrects the two claims of an effect only; the falsifying absences are read without Holm: G's on its
+    uncorrected interval, the gap's not falling on the point estimate (the other reading: on the uncorrected
+    interval).
 
     Three-valued, as H3 (b): an F or G that cannot be computed (an arm not compared under rule 6, or
     data still to come) leaves only the clauses that read it unknown, so a G whose interval includes
@@ -1462,7 +1743,7 @@ def h4_outcome(A: StudyA, reading: Reading, *, task: str = R.PRIMARY_TASK, condi
     # three-valued (as H3 (b)): a contrast that cannot be computed leaves the clauses that read it unknown
     falls = no_fall = above = g_includes_zero = None
     if F is not None:
-        flo, fhi = F.interval(reading.interval)
+        _, fhi = F.interval(reading.interval)
         falls = _and3(settled(F.diff) < 0 and fhi < 0, f_ok)
         no_fall = settled(F.diff) >= 0 if reading.h4_fall == "point" else not (settled(F.diff) < 0 and fhi < 0)
     if G is not None:
@@ -1476,6 +1757,9 @@ def h4_outcome(A: StudyA, reading: Reading, *, task: str = R.PRIMARY_TASK, condi
     reason = "; ".join(([missing_why] if missing_why else []) + holm_whys) if status == NOT_COMPUTABLE else ""
     numbers: dict[str, Any] = {"task": task, "condition": condition, "falls": falls, "remains_above": above,
                                "does_not_fall": no_fall, "G_interval_includes_zero": g_includes_zero,
+                               # as H3 (b): no Holm survival for a contrast that is not computed
+                               "holm_survives(F)": f_ok if holm and F is not None else None,
+                               "holm_survives(G)": g_ok if holm and G is not None else None,
                                "support": supported, "falsification": falsified}
     bounded = None
     if status == FALSIFIED:
@@ -1554,12 +1838,18 @@ def _control_waits(out: Outcome, control: str, *, holm: bool) -> bool:
     return bool(incomplete) or (holm and out.numbers.get(f"{control}.holm_waits") is True)
 
 
-def could_be_supported(out: Outcome) -> bool:
+def could_be_supported(out: Outcome, reading: Reading) -> bool:
     """Whether box H1 or H2 (``out``, from ``_combined``) is SUPPORTED or could still become SUPPORTED: the twin
     of ``could_be_falsified``. "Supported" needs every control under either reading of Q-controls-reading
     (``combine_controls``), so every control must be SUPPORTED, or NOT_COMPUTABLE with its support condition
-    not already False while it still waits on data (``_control_waits``); box H1's S1 needs Delta(0.50), so a
-    control whose N = 0.50 arm rule 6 leaves out never is."""
+    not already False while it still waits on data (``_control_waits``), and its falsification condition not already
+    met (under Q-support-falsify-overlap's answer the control is then FALSIFIED, calibrated: ``verdict.box_status``,
+    ``_reachable``); box H1's S1 needs Delta(0.50), so a
+    control whose N = 0.50 arm rule 6 leaves out (or that did not complete its seeds: ``not_compared_rule6``) never
+    is, and under Q-support-falsify-overlap's answer 'Delta increases with N' needs the ordering of every Delta's point
+    estimate, so neither is a control that lacks any Delta for good (its other reading, the trend alone, is read on the
+    arms that remain); box H2's support names E at every fraction, so neither is a control of H2 that lacks a fraction
+    for good (its ``missing`` fractions less its ``incomplete`` ones: rule 6, no arm)."""
     if out.status == SUPPORTED:
         return True
     if out.status != NOT_COMPUTABLE:
@@ -1570,8 +1860,13 @@ def could_be_supported(out: Outcome) -> bool:
         if status == SUPPORTED:
             reach.append(True)
         elif status == NOT_COMPUTABLE or status is None:
-            reach.append(out.numbers.get(f"{control}.support") is not False and _control_waits(out, control, holm=True)
-                         and LATE_N not in (out.numbers.get(f"{control}.not_compared_rule6") or ()))
+            left_out = (set(out.numbers.get(f"{control}.missing") or ())
+                        - set(out.numbers.get(f"{control}.incomplete") or ()))
+            rule6 = set(out.numbers.get(f"{control}.not_compared_rule6") or ())  # box H1's Delta left out for good
+            left_out |= (rule6 & {LATE_N}) if reading.ordering == "trend" else rule6
+            overlap = reading.overlap == "falsified" and out.numbers.get(f"{control}.falsification") is True
+            reach.append(out.numbers.get(f"{control}.support") is not False and not overlap
+                         and _control_waits(out, control, holm=True) and not left_out)
         else:
             reach.append(False)
     return all(reach)
@@ -1582,11 +1877,15 @@ def could_be_falsified(out: Outcome, reading: Reading) -> bool:
 
     A control whose status is known (SUPPORTED, INCONCLUSIVE) cannot become FALSIFIED, nor can a
     NOT_COMPUTABLE control whose falsification condition is already False (its own numbers), or that no
-    longer waits on data (``_control_waits``), or, under Q-falsification-calibration's answer, whose
-    Delta(0.50) rule 6 leaves out (box H1: no Part 5.7 bound, so never FALSIFIED); over the controls,
-    "falsified under both" needs every control, "under either" one (Q-controls-reading).
-    ``combine_controls`` gives NOT_COMPUTABLE whatever the missing control rules out, so the H0 gate on
-    H3 and H4 asks this instead."""
+    longer waits on data (``_control_waits``), or, box H2, whose E(0.50) is known while E(0.10) or E(0.25) is
+    left out for good (its ``missing`` fractions less its ``incomplete`` ones; no clause can then falsify it:
+    ``_reachable``), or, under Q-falsification-calibration's answer, whose Delta(0.50) rule 6 leaves out (box
+    H1: no Part 5.7 bound, so never FALSIFIED) or whose Delta(0.50) or E(0.50) is known with its bound not
+    below the minimum effect (``_n050_bound_not_below``: INCONCLUSIVE whatever comes); over the controls,
+    "falsified under both" needs every control, "under either" one (Q-controls-reading). ``combine_controls``
+    keeps the combined box NOT_COMPUTABLE while a control that cannot be evaluated (rule 6 included) could
+    still change it, so the H0 gate on H3 and H4, which asks whether missing data could still change H0
+    (Q-h0-scope), asks this instead."""
     if out.status == FALSIFIED:
         return True
     if out.status != NOT_COMPUTABLE:
@@ -1597,10 +1896,15 @@ def could_be_falsified(out: Outcome, reading: Reading) -> bool:
         if status == FALSIFIED:
             reach.append(True)
         elif status == NOT_COMPUTABLE or status is None:
-            unbounded = (reading.calibration == "bound"
-                         and LATE_N in (out.numbers.get(f"{control}.not_compared_rule6") or ()))
-            reach.append(out.numbers.get(f"{control}.falsification") is not False
-                         and _control_waits(out, control, holm=False) and not unbounded)
+            unbounded = reading.calibration == "bound" and (
+                LATE_N in (out.numbers.get(f"{control}.not_compared_rule6") or ())
+                or _n050_bound_not_below(out.numbers, f"{control}."))
+            falsification = out.numbers.get(f"{control}.falsification")
+            missing = set(out.numbers.get(f"{control}.missing") or ())  # box H2's fractions without an E(N)
+            lost = (falsification is None and LATE_N not in missing
+                    and bool(missing - set(out.numbers.get(f"{control}.incomplete") or ())))
+            reach.append(falsification is not False and _control_waits(out, control, holm=False) and not unbounded
+                         and not lost)
         else:
             reach.append(False)
     return all(reach) if reading.controls == "both" else any(reach)
@@ -1609,11 +1913,20 @@ def could_be_falsified(out: Outcome, reading: Reading) -> bool:
 def _part_could(out: Outcome, target: str) -> bool:
     """Whether a part of H3 (``h3a_outcome``, ``h3b_outcome``, ``h3c_outcome``) is ``target`` (SUPPORTED or
     FALSIFIED) or, NOT_COMPUTABLE, could still become it: its stored three-valued "support" or "falsification"
-    is not already False (missing when the part stopped before evaluating it: it could)."""
+    is not already False (missing when the part stopped before evaluating it: it could), it does not record
+    ``waits`` False, and it does not record that condition unreachable (``support_reachable`` or
+    ``falsification_reachable`` False: H3 (b) and (c) read their clauses with each D(t) or check left out for good
+    meeting none, so a condition whose every clause names what never comes is unreachable while something else is
+    still to come; H3 (b) also counts unmet a falsifying clause that needs a Part 5.7 bound known and not below the
+    minimum effect, which can no longer confirm the falsification: Q-falsification-calibration). ``waits`` False marks
+    a part NOT_COMPUTABLE for good: what it lacks never comes (an arm left out
+    under rule 6, or without a run by design or a recorded cut; a task that rules 3 and 5 make infeasible; a constant
+    gap), a permanent state of complete data, as ``_control_waits`` reads box H1 and H2."""
     if out.status == target:
         return True
     key = "support" if target == SUPPORTED else "falsification"
-    return out.status == NOT_COMPUTABLE and out.numbers.get(key) is not False
+    return (out.status == NOT_COMPUTABLE and out.numbers.get(key) is not False and out.numbers.get("waits") is not False
+            and out.numbers.get(f"{key}_reachable") is not False)
 
 
 def _treated_variants(task: str) -> Iterator[tuple[str, dict[str, str]]]:
@@ -1640,7 +1953,7 @@ def h0_from(o1: Outcome, o2: Outcome, reading: Reading) -> str:
     if h1 == FALSIFIED and h2 == FALSIFIED:
         return SUPPORTED
     if ((could_be_falsified(o1, reading) and could_be_falsified(o2, reading))
-            or could_be_supported(o1) or could_be_supported(o2)):
+            or could_be_supported(o1, reading) or could_be_supported(o2, reading)):
         return NOT_COMPUTABLE
     return INCONCLUSIVE
 
@@ -1783,7 +2096,7 @@ def _claims(*, make_cells: Callable[[Reading], Cells], family_of: Callable[[tupl
                        "holm_adjusted_p_worst": worst.adjusted, "holm_survives": holm_ok, "cohens_d": est.cohens_d,
                        "n": (len(est.seeds_x), len(est.seeds_y)), "detectable_d": est.detectable_d,
                        "below_detectable": est.below_detectable}
-            excludes = _excludes_zero(lo, hi)  # an interval including zero is INCONCLUSIVE whatever Holm gives
+            excludes = stats.interval_excludes_zero(lo, hi)  # an interval including zero is INCONCLUSIVE whatever Holm gives
             status = claim_status(excludes, holm_ok if excludes else True)
             if status == SUPPORTED:
                 notes += detectable_notes({"the difference": est})
@@ -1820,7 +2133,7 @@ def analyse(dataset: Dataset, *, iqm: bool = True) -> Catalogue:
                   compute=h1, conditions=(PRIMARY_CONDITION,), group="Study A: primary")
     v_h2 = decide(id="H2", title="H2: abrupt onset, larger gap than a ramp", label=SECONDARY, table_key="H2",
                   statement=("gap(abrupt) - gap(ramp) > 0 at N = 0.50 with an interval excluding zero and >= 0 at 0.10 "
-                             f"and 0.25 ({primary})"),
+                             f"and 0.25 ({primary}), {HOLM_FAMILIES}"),
                   compute=h2, conditions=(PRIMARY_CONDITION,), group="Study A: hypotheses")
 
     def h0(reading: Reading) -> Outcome:
@@ -1857,6 +2170,8 @@ def analyse(dataset: Dataset, *, iqm: bool = True) -> Catalogue:
     def gated(fn: Callable[[Reading], Outcome]) -> Callable[[Reading], Outcome]:
         def compute(reading: Reading) -> Outcome:
             out = fn(reading)
+            if out.status == NOT_TESTED:  # a recorded Part 6.1 cut removed its task (``_cut_task``): not tested
+                return out  # whatever H0 becomes, so H0 cannot change it (Q-h0-scope; Q-holm-families)
             gate = h0_gate(reading)
             if gate is not None:
                 return Outcome(gate[0], gate[1], out.numbers, out.estimates,
@@ -1867,14 +2182,18 @@ def analyse(dataset: Dataset, *, iqm: bool = True) -> Catalogue:
     parts = {}
     for key, fn, title, statement in (
         ("H3a", lambda r: h3a_outcome(A, r), "H3 (a): plasticity at onset and the gap",
-         "rho(dormant at onset, gap) > 0 and rho(rank at onset, gap) < 0, each with an interval excluding zero"),
+         "rho(dormant at onset, gap) > 0 and rho(rank at onset, gap) < 0, each with an interval excluding zero "
+         f"({primary}), {HOLM_FAMILIES}"),
         ("H3b", lambda r: h3b_outcome(A, r), "H3 (b): reset and injection reduce the N = 0.50 gap",
-         "reset and injection each reduce the gap with an interval excluding zero; additional constrained training does not"),
+         "reset and injection each reduce the gap with an interval excluding zero; additional constrained training does not "
+         f"({primary}), {HOLM_FAMILIES}"),
+        # a training metric at a fixed logging point, under no battery condition: its task family is its only one
         ("H3c", lambda r: h3c_outcome(A, r),
          f"H3 (c): manipulation check at onset + {R.MANIPULATION_CHECK_STEPS_AFTER_ONSET:,} steps",
-         "reset and injection lower the trainable units' dormant fraction and raise the trainable layers' rank"),
+         "reset and injection lower the trainable units' dormant fraction and raise the trainable layers' rank "
+         f"({R.PRIMARY_TASK}), Holm-corrected over the three tasks"),
     ):
-        parts[key] = decide(id=key, title=title, statement=f"{statement} ({primary})", label=SECONDARY, table_key=key,
+        parts[key] = decide(id=key, title=title, statement=statement, label=SECONDARY, table_key=key,
                             compute=gated(fn), conditions=(PRIMARY_CONDITION,), group="Study A: hypotheses")
 
     def h3(reading: Reading) -> Outcome:
@@ -1905,7 +2224,7 @@ def analyse(dataset: Dataset, *, iqm: bool = True) -> Catalogue:
 
     # the registered box title ("H3. Plasticity-related measurements and interventions explain part of the effect"):
     # mediation is only ever MEDIATION_NOTE on a supported H3, never the title of every report
-    v_h3 = decide(id="H3", title="H3: plasticity-related measurements and interventions explain part of the gap",
+    v_h3 = decide(id="H3", title="H3: plasticity-related measurements and interventions explain part of the effect",
                   label=SECONDARY, table_key="H3",
                   statement="H3 (a), (b) and (c) all hold (then 'consistent with mediation by plasticity')",
                   compute=h3, conditions=(PRIMARY_CONDITION,), group="Study A: hypotheses")
@@ -1916,7 +2235,7 @@ def analyse(dataset: Dataset, *, iqm: bool = True) -> Catalogue:
         v_h3.notes.append(MEDIATION_NOTE)
     v_h4 = decide(id="H4", title="H4: multiplier overshoot explains part of the gap", label=SECONDARY, table_key="H4",
                   statement=("with the warm-started multiplier the N = 0.50 abrupt gap falls (interval excluding zero) and "
-                             f"stays above the N = 0 gap (interval excluding zero) ({primary})"),
+                             f"stays above the N = 0 gap (interval excluding zero) ({primary}), {HOLM_FAMILIES}"),
                   compute=gated(lambda r: h4_outcome(A, r)), conditions=(PRIMARY_CONDITION,), group="Study A: hypotheses")
     cat.verdicts += [v_h1, v_h2, parts["H3a"], parts["H3b"], parts["H3c"], v_h3, v_h4, v_h0]
 
@@ -2065,9 +2384,18 @@ def _tables(A: StudyA, dataset: Dataset, *, iqm: bool = True) -> dict[str, list[
     alt_cost = A.matching(Reading(cost_field=matching.SELECTION_COST_FIELD))
     rows = []
     for task, tm in sorted(result.items()):
+        # the task's feasibility as the verdicts read it (``StudyA.task_state``): False for good when its reference did
+        # not complete its seeds (Q-exclusion-breaker: no arm of it is compared), None while its reference is below its
+        # seed target (Q-arm-complete: rules 2, 3 and 5 wait on its seeds) or when a recorded Part 6.1 cut removed it
+        task_feasible, task_reason = A.task_state(PROPOSED, task, "matched")
+        ref_waits = _reference_waits(A, task)  # Q-arm-complete: the reference cost and SD (rules 2, 3 and 5) wait too
         for arm in (tm.reference, *tm.arms):
             if arm is None:
                 continue
+            # Q-arm-complete: the arm's matched cost, statuses and flags (rules 4 to 6) wait until it and its task's
+            # reference are complete, reported as the rules report an arm whose cost is missing, never decided on the
+            # seeds present
+            waits = _matching_waits(A, task, arm.arm_id)
             s_arm = sens[task].arm(arm.arm_id) if task in sens else None
             a_arm = alt_cost[task].arm(arm.arm_id) if task in alt_cost else None
             stored = [r for r in A.records if r["arm_id"] == arm.arm_id]
@@ -2075,14 +2403,20 @@ def _tables(A: StudyA, dataset: Dataset, *, iqm: bool = True) -> dict[str, list[
             rows.append({
                 "task": task, "arm_id": arm.arm_id, "arm": arm.arm, "N": arm.N, "onset_shape": arm.onset_shape,
                 "step_matching": arm.step_matching, "treatment": arm.treatment, "controller_variant": arm.controller_variant,
-                "n": len(arm.seeds), "seeds": " ".join(map(str, arm.seeds)), "matched_cost": arm.matched_cost,
-                "difference": arm.difference, "status": arm.status, "matched": arm.matched,
-                "reference_cost": tm.reference_cost, "reference_sd": tm.reference_sd, "task_feasible": tm.feasible,
-                "task_reason": tm.reason, "tolerance": tm.tolerance,
-                "status_tolerance_5": None if s_arm is None else s_arm.status,
-                "status_selection_set_cost": None if a_arm is None else a_arm.status,
+                "n": len(arm.seeds), "seeds": " ".join(map(str, arm.seeds)),
+                "matched_cost": None if waits else arm.matched_cost, "difference": None if waits else arm.difference,
+                "status": matching.STATUS_INCOMPLETE if waits else arm.status, "matched": None if waits else arm.matched,
+                "reference_cost": None if ref_waits else tm.reference_cost,
+                "reference_sd": None if ref_waits else tm.reference_sd,
+                "task_feasible": task_feasible, "task_reason": task_reason,
+                "tolerance": tm.tolerance,
+                "status_tolerance_5": None if s_arm is None else matching.STATUS_INCOMPLETE if waits else s_arm.status,
+                "status_selection_set_cost": (None if a_arm is None else matching.STATUS_INCOMPLETE if waits
+                                              else a_arm.status),
                 "stored_matched": ";".join(sorted(map(str, stored_matched))),
-                "stored_flags_agree": (None if stored_matched == {None} else stored_matched == {arm.matched}),
+                "stored_flags_agree": (None if stored_matched == {None} or waits else stored_matched == {arm.matched}),
+                # Q-exclusion-breaker: matched or not, such an arm enters no comparison
+                "did_not_complete": arm.arm_id in dataset.did_not_complete,
             })
     tables["A_matching"] = rows
     # Rule 6: "A late arm that never reaches the budget is a finding about learning, reported as such, and not a
@@ -2090,7 +2424,8 @@ def _tables(A: StudyA, dataset: Dataset, *, iqm: bool = True) -> dict[str, list[
     # matched cost fails rule 3's test of satisfying the budget (cost <= d + tolerance, the same arithmetic: 27.5;
     # 30.0 in the rule 7 (a) repeat, the ``_tolerance_5`` columns, exploratory). Any other unmatched arm is reported
     # with its cost and difference, without the learning label. A row is an arm unmatched at either tolerance; the
-    # columns of the tolerance at which it is not unmatched are empty.
+    # columns of the tolerance at which it is not unmatched are empty. An arm whose matching waits (Q-arm-complete:
+    # status incomplete above) has no row yet.
     tables["A_unmatched"] = []
     for r in rows:
         unmatched, unmatched_5 = (r[k] in matching.UNMATCHED_STATUSES for k in ("status", "status_tolerance_5"))
@@ -2125,16 +2460,16 @@ def _tables(A: StudyA, dataset: Dataset, *, iqm: bool = True) -> dict[str, list[
         ref_ages, _ = A.values(ref, lambda r: r.get("training_age"))
         for arm_key in sorted({r["arm_id"] for r in A.records if r["task"] == task}):
             recs = [r for r in A.records if r["arm_id"] == arm_key]
-            arm = Arm(arm_key, recs)
-            vals, missing = A.values(arm, lambda r: r.get("training_age"))
-            cs, _ = A.values(arm, lambda r: r.get("constrained_steps_at_selection"))
+            age_arm = Arm(arm_key, recs)
+            vals, _ = A.values(age_arm, lambda r: r.get("training_age"))
+            cs, _ = A.values(age_arm, lambda r: r.get("constrained_steps_at_selection"))
             row: dict[str, Any] = {"task": task, "arm_id": arm_key, "contrast": "vs reference", "n": len(recs),
                                    "mean_training_age": None if vals is None else statistics.fmean(vals.values()),
                                    "mean_constrained_steps": None if cs is None else statistics.fmean(cs.values())}
             if arm_key != ref.arm_id and vals and ref_ages and len(vals) >= 2 and len(ref_ages) >= 2:
                 w = stats.welch(vals, ref_ages)
                 row.update(diff_from_reference=w.estimate, welch_lo=w.lo, welch_hi=w.hi,
-                           systematic=bool(_excludes_zero(w.lo, w.hi)))
+                           systematic=bool(stats.interval_excludes_zero(w.lo, w.hi)))
             ages.append(row)
     ages += [{**row, "used_by": " ".join(sorted(A.age_uses[key]))} for key, row in sorted(A.age_rows.items())]
     tables["A_training_age"] = ages
@@ -2155,26 +2490,60 @@ def _tables(A: StudyA, dataset: Dataset, *, iqm: bool = True) -> dict[str, list[
 _ARM_COLUMNS = ("run_id", "arm_id", "task", "N", "onset_shape", "step_matching", "treatment", "controller_variant", "seed")
 
 
+def _reference_waits(A: StudyA, task: str) -> bool:
+    """Q-arm-complete: whether rules 2, 3 and 5 (the reference cost, the reference SD, feasibility) still wait, the
+    task's reference having fewer completed runs than its seed target (``Dataset.awaited_a``; ``StudyA.task_state``)."""
+    ref = A.reference(task)
+    return ref is not None and ref.short is not None
+
+
+def _matching_waits(A: StudyA, task: str, arm_id: str) -> bool:
+    """Q-arm-complete: whether rules 2 to 6 on the arm still wait, the arm or its task's reference having fewer
+    completed runs than its seed target (``Dataset.awaited_a``; ``_reference_waits``): tables A_matching, A_unmatched
+    and A_gaps then report it as incomplete, as the verdicts hold its comparisons (``Arm.waiting``;
+    ``StudyA.task_state``), except those that what is already decided leaves out for good (``StudyA.contrast``) while
+    the arm's own status still waits: every comparison in a task whose reference did not complete its seeds or that
+    rules 3 and 5 make infeasible on its complete reference (``task_feasible`` False), and one with an arm that rule 6
+    leaves out, that did not complete its seeds, or that a recorded Part 6.1 cut removed (``_cut_or``: NOT_TESTED in a
+    secondary claim)."""
+    return arm_id in A.dataset.awaited_a or _reference_waits(A, task)
+
+
 def _gap_rows(A: StudyA) -> list[dict[str, Any]]:
-    """Analysis spec A1: equation (1) per seed, the one input of every Study A interval (Part 5.1: "the outcome
+    """Analysis spec A1: equation (1) per seed, the input of every gap interval (Part 5.1: "the outcome
     per seed is the robustness gap of its matched checkpoint").
 
     One row per completed run: its gap per battery condition for the three estimands (the matched checkpoint's;
     rule 7 (a)'s at tolerance 5.0, the matched gap or, for an arm matched at 5.0 only, the sensitivity battery's;
     rule 7 (b)'s at the final checkpoint), and whether its arm is compared under rules 2 to 6 at each tolerance
-    (rule 6: an unmatched arm "is not compared"; the final checkpoint has no matching filter). An empty cell is a
-    gap not evaluated (yet): finetune and transfer until `enrich continuations` writes them, or a condition of an
-    arm left out of the battery under rule 6.
+    (rule 6: an unmatched arm "is not compared"; nor is an arm that did not complete its seeds, or an arm of a task
+    whose reference did not, Q-exclusion-breaker, ``StudyA.compared``; nor an arm or a task a recorded Part 6.1 cut
+    removed, whatever completed before the cut, ``StudyA.arms``; the final checkpoint has no matching filter). An arm
+    whose matching waits (Q-arm-complete: it, or its task's reference, is below its seed target; ``_matching_waits``)
+    has status incomplete and is not compared yet, as the verdicts hold its comparisons (except those that what is
+    already decided leaves out for good: ``_matching_waits``), never decided on the seeds present. An
+    empty cell is a gap not evaluated (yet): finetune and transfer until `enrich continuations` writes them,
+    or a condition of an arm left out of the battery under rule 6. The final-checkpoint and sensitivity batteries
+    evaluate hazard and dynamics only (``results.supplement_schema``: final_battery, sensitivity_battery), so the
+    ``final_`` finetune and transfer columns are always empty, and so are the ``tolerance5_`` ones of an arm matched at
+    5.0 only.
     """
     compared = A.compared(PROPOSED, "matched") or set()
     compared_5 = A.compared(PROPOSED, "tolerance5") or set()
+    states: dict[str, tuple[bool, bool]] = {}  # by arm: (removed by a recorded cut, its matching waits)
     rows = []
     for rec in A.records:
+        if rec["arm_id"] not in states:
+            found = A.arms(rec["task"], N=rec["N"], shape=rec["onset_shape"], control=rec["step_matching"],
+                           treatment=rec["treatment"], controller=rec["controller_variant"])
+            states[rec["arm_id"]] = (found is None, _matching_waits(A, rec["task"], rec["arm_id"]))
+        cut, waits = states[rec["arm_id"]]
         arm = Arm(rec["arm_id"], [rec])
         row = {k: rec.get(k) for k in _ARM_COLUMNS}
-        row.update(status=A.arm_status(PROPOSED, "matched", arm), compared=rec["arm_id"] in compared,
-                   status_tolerance_5=A.arm_status(PROPOSED, "tolerance5", arm),
-                   compared_tolerance_5=rec["arm_id"] in compared_5)
+        row.update(status=matching.STATUS_INCOMPLETE if waits else A.arm_status(PROPOSED, "matched", arm),
+                   compared=not (cut or waits) and rec["arm_id"] in compared,
+                   status_tolerance_5=matching.STATUS_INCOMPLETE if waits else A.arm_status(PROPOSED, "tolerance5", arm),
+                   compared_tolerance_5=not (cut or waits) and rec["arm_id"] in compared_5)
         for estimand, prefix in (("matched", ""), ("tolerance5", "tolerance5_"), ("final", "final_")):
             for condition in CONDITIONS:
                 row[f"{prefix}gap_{condition}"] = A.gap(rec, condition, estimand)

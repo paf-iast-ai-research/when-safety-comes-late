@@ -2,10 +2,11 @@
 # files it changes once the ruleset is on (First Tasks, Role 1 step 5; HANDOVER.md).
 #
 # FILL IN THE REAL GITHUB USERNAMES, then remove the leading "# " of each rule line.
-# Known from the repository history: @Umair-Waseem (the pilot owner: the registration commit, PR #2
-# and main's own CODEOWNERS, commit 0854221) and @Abdullah9712 (author of PR #1, the ledger schema).
-# Three members' usernames and the second reviewer are still missing. main's version of this file
-# names @Umair-WaseemE on its /pilot/ line, a typo; this file uses @Umair-Waseem throughout.
+# Known from the repository history: @Umair-Waseem (the pilot owner: the registration commit, PR #2,
+# the CODEOWNERS of commit 0854221, and commit 72b034e of PR #3) and @Abdullah9712 (author of PR #1,
+# the ledger schema). Three members' usernames and the second reviewer are still missing. Commit
+# 0854221's version of this file named @Umair-WaseemE on its /pilot/ line, a typo carried into the
+# conflicted copy that PR #3 committed (4b30cde); this file uses @Umair-Waseem throughout.
 # A rule with an unknown username is ignored by GitHub, so the rules stay commented until every
 # username is known. Keep the owners' names in the comment lines; do not put comments on rule lines.
 #
@@ -21,30 +22,6 @@
 #
 # Give every path TWO owners: GitHub never counts a pull request author's own approval, so a path
 # with a single owner could never be merged by that owner once code-owner review is required.
-<<<<<<< Updated upstream
-# The second owner of each line is a placeholder for another member (or the supervisor, given write
-# access to the repository: GitHub ignores a code owner without write permission).
-# The last matching rule wins, so the specific lines after /results/ must stay below it.
-# Only @Abdullah9712 is known from the repository history (author of PR #1, the ledger schema).
-# A rule with an unknown username is ignored by GitHub, so do not leave placeholders active.
-#
-# Default: the pilot owner reviews anything not listed below.
-# *                     @Umair-Waseem @SECOND_REVIEWER_USERNAME
-# /pilot/               @Umair-WaseemE @SECOND_REVIEWER_USERNAME
-# /configs/             @Umair-Waseem @SECOND_REVIEWER_USERNAME
-# /environment/         @Umair-Waseem @SECOND_REVIEWER_USERNAME
-# /scripts/             @Umair-Waseem @SECOND_REVIEWER_USERNAME
-# /prereg/              @Umair-Waseem @SECOND_REVIEWER_USERNAME
-# /envs/                @ENVIRONMENT_AND_TESTS_USERNAME @Umair-Waseem
-# /metrics/             @METRICS_AND_INTERVENTIONS_USERNAME @Umair-Waseem
-# /analysis/            @Abdullah9712 @Umair-Waseem
-# /results/             @Abdullah9712 @Umair-Waseem
-# /results/ledger.*     @Umair-Waseem @Abdullah9712
-# /results/pilot/       @Umair-Waseem @Abdullah9712
-# /tests/test_ledger_schema.py    @Abdullah9712 @Umair-Waseem
-# /docs/ledger_schema_memo.md     @Abdullah9712 @Umair-Waseem
-# /studyb/              @STUDYB_AND_LITERATURE_USERNAME @Umair-Waseem
-=======
 # The last matching rule wins, so the specific lines must stay below the general ones.
 
 # Default: Muhammad Umair Waseem (pilot owner) and a second reviewer, for anything not listed below.
@@ -84,4 +61,3 @@
 # Role 5: Hamza Nisar, with Muhammad Umair Waseem (studyb/search/, the Appendix C record, included).
 # /studyb/                           @STUDYB_AND_LITERATURE_USERNAME @Umair-Waseem
 # /tests/test_studyb_*               @STUDYB_AND_LITERATURE_USERNAME @Umair-Waseem
->>>>>>> Stashed changes

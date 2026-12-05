@@ -26,7 +26,8 @@ The steps, in order (HANDOVER.md section 4 task numbers; ``STEPS``):
   registration-record  task 3       a people's step: Tables 9.0 and 9.1 filled and committed, the tag pushed,
                                     before any pilot run (X-registration)
   pilot-runs           task 20      ``python -m pilot schedule add --design pilot``, then ``python -m pilot
-                                    schedule run --max-concurrent K`` (Part 3.6)
+                                    schedule run --max-concurrent K`` (Part 3.6); refused until
+                                    registration-record is done (X-registration)
   pilot-enrich         tasks 21-23  ``python -m pilot enrich select``, ``enrich measure``, ``enrich battery``,
                                     ``python -m pilot g4-measure``
   go                   tasks 24-26  ``python -m pilot go``, ``python -m analysis --mode pilot``, and
@@ -47,8 +48,9 @@ When a step is done, read from HEAD through git (``Head``):
                        (not a rehearsal, from a clean tree, both runs on the commit it names); the report in the
                        working tree of a check that failed on HEAD's commit blocks it, as it blocks the
                        determinism step for its plug-in (never retried on the same commit, Table 3.1);
-  determinism          ``pilot.scheduler.committed_determinism_reports(HEAD)`` holds each plug-in, the
-                       scheduler's own fact for its determinism_missing gate;
+  determinism          ``pilot.scheduler.committed_determinism_reports(HEAD)`` holds each plug-in, and no key
+                       of the check's own configuration is open (``pilot.scheduler.determinism_open_keys``):
+                       the scheduler's own facts for its determinism_missing gate;
   search               ``pilot.scheduler.search_record_status(HEAD)`` releases the search_record_missing gate;
   registration-record  the two registration files at HEAD (the docx and its PDF) differ from the registration
                        commit's (Tables 9.0 and 9.1 filled); the runbook cannot see whether the tag is pushed;
@@ -57,16 +59,20 @@ When a step is done, read from HEAD through git (``Head``):
                        none waiting for a decision (``schedule status``: an exclusion without its replacement
                        or not yet in the ledger, a held, blocked or failed run);
   pilot-enrich         results/pilot/ledger.parquet and results/pilot/g4_moderate.json are committed;
-  go                   a go report of the pilot and the output of the analysis test run are committed, and the
-                       latest such output passed its test (its go-report check found no mismatch and compared
-                       something: ``python -m analysis`` exit 0, not 3 or 4).
+  go                   a go report of the pilot and the output of its analysis test run are committed (revision
+                       0: a re-pilot's report or test run, revision 1, is not the pilot's), and the latest such
+                       output passed its test (its go-report check found no mismatch and compared something:
+                       ``python -m analysis`` exit 0, not 3 or 4).
 
 ``status`` runs nothing, and never fails on a missing file, a missing or unreadable data root, or a
 directory that is not a Git repository: it says so. ``next`` runs the first step that is not done
-and stops at a people's step, with two exceptions where the scheduler itself holds the runs that
-wait: the search record holds only the pilot's Study B runs (search_record_missing), so ``next``
-reports it and goes on to queue and run the pilot; and a determinism report other than study_a's
-holds only that plug-in's runs (determinism_missing), so ``next`` goes on once study_a's is committed.
+and stops at a people's step, except where the scheduler itself holds the runs that wait: an
+incomplete search record holds only the pilot's Study B runs (search_record_missing), and a
+determinism check other than study_a's that an open key refuses holds only that plug-in's runs
+(determinism_missing). ``next`` reports such a step and goes on to the steps after it (after the
+search, it stops at registration-record until that is done). With every key answered no check is
+refused, so ``next`` runs every missing determinism check. When every other step is done and such a
+step is still blocked, ``next`` says so and exits 3.
 
 The script never commits, tags or pushes, and changes Git state only through the tools it calls (the
 tag script creates the local tag). A step whose output must be committed ends by printing the exact
@@ -102,12 +108,13 @@ Where the pre-registration decides what a step does:
   (exit 4) holds the step until the error is fixed and the analysis run again by hand.
 
 Exit status: 0 the step ran, or was done already (``status``: always 0); 2 a usage error, or a value
-only the group or the operator can give is missing (``allocation`` without ``--hours`` or ``--basis``,
-``pilot-runs`` without ``--max-concurrent``); 3 the step cannot go on now (a people's step, an open
+only the group or the operator can give is missing (``allocation`` without ``--hours``, ``--basis`` or
+``--date``, ``pilot-runs`` without ``--max-concurrent``, ``go`` with only one of ``--hours-per-run``
+and ``--concurrent``); 3 the step cannot go on now (a people's step, an open
 question, a failed check, an uncommitted tree, HEAD that moved, an output that must not be written
 twice): what was not run is said; 130 interrupted (Ctrl-C). Otherwise the exit status of the called command that
-failed, printed with it (the tools' own codes: HANDOVER.md section 7); the go step repeats the
-analysis test run's 3 or 4 while that output holds it.
+failed (the tools' own codes: HANDOVER.md section 7; 128 + N for a command killed by signal N, as a shell
+reports it); the go step repeats the analysis test run's 3 or 4 while that output holds it.
 
 Owner: pilot owner (Role 1).
 """
@@ -166,13 +173,11 @@ FIXED_BATCH_COMMAND = ("-m", "metrics.collect_fixed_batch", "--all", "--check")
 FIXED_BATCH_MISMATCH = 1  # metrics.collect_fixed_batch.EXIT_MISMATCH: the check ran and a re-collection differs
 # Table 9.1 (Q-appendix-a), recorded with a check whose re-collection differs
 FIXED_BATCH_READING = ("Table 9.1 (Q-appendix-a): the committed batches are the fixed batches (Table 2.3: collected "
-                       "once, never resampled); this check is a reproducibility check, and its mismatch is reported in "
-                       "Table 9.1 without replacing them")
+                       "once; First Tasks section 9 step 1: never resampled); this check is a reproducibility check, "
+                       "and its mismatch is reported in Table 9.1 without replacing them")
 # The packages the record of the fixed-batch check names (the stack that produces the states, and torch)
 FIXED_BATCH_PACKAGES = ("omnisafe", "safety-gymnasium", "mujoco", "gymnasium", "numpy", "torch")
-# The "check" of a report scripts/determinism_check.py writes without --registered-form (tests compare the two)
-DEFAULT_FORM = "bitwise form (First Tasks, Role 1 step 10)"
-DEFAULT_FORM_PLUGIN = "ppolag"
+DEFAULT_FORM_PLUGIN = "ppolag"  # the plug-in of the default form (its "check": ``default_form``)
 # HANDOVER task 12a: the pilot needs the first three; the 15 PID-check runs (Table 3.3) wait on the last
 DETERMINISM_ORDER = ("study_a", "unconstrained_ppo", "study_b", "study_a_pid")
 PILOT_STUDY_A_PLUGIN = "study_a"  # the plug-in of the pilot's six Study A runs (manifest.pilot)
@@ -233,8 +238,9 @@ REGISTRATION_RECORD = (
     "registration), before any pilot run (X-registration)")
 
 # When pilot.scheduler.search_record_status releases the search_record_missing gate (Q-search-before-pilot)
-SEARCH_RELEASE = ("HEAD holds the complete record, with a 'partial' outcome also its committed narrowing amendment "
-                  "(an 'included' outcome withdraws Study B and holds them for good)")
+SEARCH_RELEASE = ("HEAD holds the complete record, with a 'partial' outcome also its narrowing amendment, ratified and "
+                  "recorded in the committed analysis/AMENDMENTS.json (an 'included' outcome withdraws Study B and "
+                  "holds them for good)")
 
 GO_MEETING = (
     "The go meeting (HANDOVER task 27) is a people's step: the group enters the Table 8.1 values in Part 8 (with the "
@@ -251,8 +257,9 @@ class Head:
     """The facts of the commit at HEAD that the steps read (``commit`` is None outside a Git repository).
 
     Files are read with ``git cat-file`` (``provenance.file_committed_at``) and listed with ``git
-    ls-tree`` (``pilot.scheduler.committed_files``); the determinism reports and the search record are
-    judged by the scheduler's own functions, so a step is done exactly when its launch gate is released.
+    ls-tree`` (``pilot.scheduler.committed_files``); the determinism reports (with the open keys of each
+    check's own configuration: ``released_plugins``) and the search record are judged by the scheduler's
+    own functions, so a step is done exactly when its launch gate is released.
     """
 
     def __init__(self, root: Path) -> None:
@@ -327,9 +334,11 @@ def python(*args: str) -> list[str]:
 
 
 def call(cmd: Sequence[str]) -> int:
-    """Run ``cmd`` from the repository root, printed first (``+ cmd``); its exit status."""
+    """Run ``cmd`` from the repository root, printed first (``+ cmd``); its exit status, 128 + N when signal N
+    killed it (as a shell reports it; the negative returncode would leave this script as 256 - N)."""
     print("+ " + shlex.join(cmd), flush=True)
-    return subprocess.run(list(cmd), cwd=REPO).returncode
+    code = subprocess.run(list(cmd), cwd=REPO).returncode
+    return 128 - code if code < 0 else code
 
 
 def commit_lines(paths: Sequence[str], message: str) -> list[str]:
@@ -384,8 +393,10 @@ def interpreter_note() -> str | None:
 
 
 def data_root_of(args: argparse.Namespace) -> str:
-    """The scheduler's data root (``--data-root``; default ``$WSCL_DATA_ROOT`` or /data, as ``python -m pilot``)."""
-    return str(getattr(args, "data_root", None) or DEFAULT_DATA_ROOT)
+    """The scheduler's data root (``--data-root``; default ``$WSCL_DATA_ROOT`` or /data, as ``python -m pilot``),
+    absolute and not resolved, as pilot.scheduler.SchedulerConfig makes it: the commands run from the repository
+    root, so a relative one would name another directory there than the runbook reads."""
+    return os.path.abspath(getattr(args, "data_root", None) or DEFAULT_DATA_ROOT)
 
 
 def written(rel: str) -> bool:
@@ -479,7 +490,7 @@ def registration_run(head: Head, args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
-# -- the registration record (task 3; Table 9.0; X-registration): a people's step before the pilot runs --
+# -- 8. registration-record (task 3; Table 9.0; X-registration): a people's step before the pilot runs --
 
 
 def registration_record_verdict(head: Head, args: argparse.Namespace) -> Verdict:
@@ -507,7 +518,7 @@ def registration_record_verdict(head: Head, args: argparse.Namespace) -> Verdict
 
 def registration_record_run(head: Head, args: argparse.Namespace) -> int:
     verdict = registration_record_verdict(head, args)
-    print(f"registration-record (HANDOVER task 3) is a people's step, not done at HEAD: {verdict.why}")
+    print(f"registration-record (HANDOVER task 3) is not done at HEAD: {verdict.why}")
     print("The scheduler does not check the tag or the tables (X-registration): no pilot run before they are done.")
     return EXIT_BLOCKED
 
@@ -568,8 +579,8 @@ def allocation_run(head: Head, args: argparse.Namespace) -> int:
         return EXIT_USAGE
     by = getattr(args, "by", None) or DEFAULT_BY
     options = ["--confirm"] if getattr(args, "confirm", False) else []
-    for root in getattr(args, "smoke_root", None) or ():
-        options += ["--smoke-root", root]
+    for root in getattr(args, "smoke_root", None) or ():  # absolute: the command runs from the repository root
+        options += ["--smoke-root", os.path.abspath(root)]
     code = call(python("-m", "pilot", "allocate", "--hours", number(hours), "--basis", basis, "--by", by,
                        "--date", date, *options))
     if code:
@@ -690,10 +701,10 @@ def fixed_batch_run(head: Head, args: argparse.Namespace) -> int:
     if written(FIXED_BATCH_CHECK):
         print(f"{FIXED_BATCH_CHECK} exists already (written once, after the check); not checked again.")
         try:
-            record = json.loads((REPO / FIXED_BATCH_CHECK).read_text(encoding="utf-8"))
+            existing = json.loads((REPO / FIXED_BATCH_CHECK).read_text(encoding="utf-8"))
         except (OSError, ValueError):
-            record = None
-        mismatch = isinstance(record, Mapping) and not_reproduced(record) is not None
+            existing = None
+        mismatch = isinstance(existing, Mapping) and not_reproduced(existing) is not None
         print_commit([FIXED_BATCH_DIR + "/", FIXED_BATCH_CHECK],
                      FIXED_BATCH_MISMATCH_MESSAGE if mismatch else FIXED_BATCH_MESSAGE)
         return EXIT_OK
@@ -781,13 +792,18 @@ def fixed_batch_run(head: Head, args: argparse.Namespace) -> int:
 # -- 5. determinism-default (task 9) and 6. determinism (task 12a; Table 3.1) --
 
 
+def default_form() -> str:
+    """The "check" of a report scripts/determinism_check.py writes without --registered-form (its DEFAULT_FORM)."""
+    return _script("determinism_check").DEFAULT_FORM
+
+
 def default_report_passed(report: Any) -> bool:
     """True for a passing report of ``python scripts/determinism_check.py`` (default form, plug-in ppolag):
     not a rehearsal, from a clean tree, and both runs trained on the commit it names."""
     if not isinstance(report, Mapping):
         return False
     result, commit = report.get("result"), report.get("commit_hash")
-    return (report.get("check") == DEFAULT_FORM and report.get("plugin", DEFAULT_FORM_PLUGIN) == DEFAULT_FORM_PLUGIN
+    return (report.get("check") == default_form() and report.get("plugin", DEFAULT_FORM_PLUGIN) == DEFAULT_FORM_PLUGIN
             and report.get("passed") is True and report.get("rehearsal_only") is False
             and report.get("allow_pending") is not True and report.get("worktree_dirty") is False
             and provenance.is_full_commit_hash(commit) and report.get("run_commits") == [commit, commit]
@@ -826,6 +842,36 @@ def failed_text(failed: Mapping[str, str]) -> str:
               "the commit that records the failed report)")
 
 
+def not_passed_text(code: int, new: Sequence[str], head: Head, form: str, plugin: str) -> str:
+    """What scripts/determinism_check.py exiting ``code`` (not 0) for ``form`` and ``plugin`` means: with a report
+    written (``new``) that ``failed_check`` counts, a check that did not pass (Table 3.1: raised with the group); with
+    a report it does not count, a check during which HEAD or a tracked file changed (``same_commit`` false; the
+    runbook never runs a rehearsal), which is run again, as the step's verdict then says; without one, a check that
+    stopped before a result (its own message says why: a refusal, a missing harness, a training run that failed),
+    which the operator fixes."""
+    if any(failed_check(read_worktree_json(rel), form, plugin, head.commit) for rel in new if rel.endswith(".json")):
+        return (f"the determinism check did not pass (exit {code}); its report is written: {', '.join(new)}. Stop and "
+                "raise it with the group (Table 3.1) before any other step.")
+    if new:
+        return (f"the determinism check did not pass (exit {code}), but its report ({', '.join(new)}) records that "
+                "HEAD or a tracked file changed while it ran (same_commit false), so it is no failure of Table 3.1: "
+                "commit or revert the change, then run this step again.")
+    return (f"the determinism check stopped before a result (exit {code}; no report was written): its message above "
+            "says why; fix the cause and run this step again.")
+
+
+def tree_unclean() -> bool:
+    """True (and says so) while tracked files differ from HEAD: the check refuses to run on them (its report names
+    HEAD's commit), and committing them is the operator's fix, not a failed check."""
+    try:
+        provenance.require_clean_worktree(REPO)
+    except provenance.DirtyWorktreeError as exc:
+        print(f"refused: {exc}. The determinism check runs from a clean commit, which its report names; nothing was "
+              "run")
+        return True
+    return False
+
+
 def report_files() -> set[str]:
     """The determinism reports (.json and .md) in the working tree's ledger/determinism/."""
     return files_in(S.DETERMINISM_DIR, "determinism-*.json") | files_in(S.DETERMINISM_DIR, "determinism-*.md")
@@ -861,6 +907,14 @@ def uncommitted_plugin_reports(head: Head) -> dict[str, str]:
     return found
 
 
+def released_plugins(head: Head) -> dict[str, str]:
+    """{plug-in: its report} of the plug-ins whose runs the determinism_missing gate releases at HEAD: a passing
+    registered-form report committed (``Head.determinism_plugins``), and no open key of the check's own configuration
+    (``pilot.scheduler.determinism_open_keys``: while Q-determinism-late-onset is open, the gate holds the study_a_pid
+    runs whatever report HEAD holds)."""
+    return {p: rel for p, rel in head.determinism_plugins().items() if not S.determinism_open_keys(p)}
+
+
 def determinism_waiting(plugin: str) -> tuple[str, ...]:
     """The open questions that hold the registered-form check of ``plugin``, before anything is trained.
 
@@ -883,7 +937,7 @@ def determinism_default_verdict(head: Head, args: argparse.Namespace) -> Verdict
     found = [p for p in head.files(S.DETERMINISM_DIR) if p.endswith(".json") and default_report_passed(head.json(p))]
     if found:
         return Verdict(DONE, f"a passing default-form report is committed: {found[0]}")
-    failed = failed_checks(head, DEFAULT_FORM, (DEFAULT_FORM_PLUGIN,))
+    failed = failed_checks(head, default_form(), (DEFAULT_FORM_PLUGIN,))
     if failed:
         return Verdict(BLOCKED, failed_text(failed))
     pending = [rel for rel, report in uncommitted_reports(head).items() if default_report_passed(report)]
@@ -907,19 +961,17 @@ def determinism_default_run(head: Head, args: argparse.Namespace) -> int:
         print(f"a passing default-form report is written already: {pending[0]}; not checked again.")
         print_commit(with_markdown(pending[0]), DEFAULT_DETERMINISM_MESSAGE)
         return EXIT_OK
-    failed = failed_checks(head, DEFAULT_FORM, (DEFAULT_FORM_PLUGIN,))
+    failed = failed_checks(head, default_form(), (DEFAULT_FORM_PLUGIN,))
     if failed:
         print(f"refused: {failed_text(failed)}")
         return EXIT_BLOCKED
-    if allocation_missing(head):
+    if allocation_missing(head) or tree_unclean():
         return EXIT_BLOCKED
     before = report_files()
     code = call(python(DETERMINISM_SCRIPT))
     new = sorted(report_files() - before)
     if code != 0:
-        shown = f"; its report is written: {', '.join(new)}" if new else "; no report was written (see above)"
-        print(f"the determinism check did not pass (exit {code}){shown}. Stop and raise it with the group (Table "
-              "3.1) before any other step.")
+        print(not_passed_text(code, new, head, default_form(), DEFAULT_FORM_PLUGIN))
         return code
     print_commit(new or [S.DETERMINISM_DIR + "/"], DEFAULT_DETERMINISM_MESSAGE)
     return EXIT_OK
@@ -927,7 +979,7 @@ def determinism_default_run(head: Head, args: argparse.Namespace) -> int:
 
 def determinism_verdict(head: Head, args: argparse.Namespace) -> Verdict:
     plugins = selected_plugins(args)
-    have = head.determinism_plugins()
+    have = released_plugins(head)
     missing = [p for p in plugins if p not in have]
     if not missing:
         return Verdict(DONE, "passing registered-form reports committed: " + ", ".join(plugins))
@@ -951,7 +1003,7 @@ def determinism_verdict(head: Head, args: argparse.Namespace) -> Verdict:
 def determinism_run(head: Head, args: argparse.Namespace) -> int:
     if allocation_missing(head):
         return EXIT_BLOCKED
-    have = head.determinism_plugins()
+    have = released_plugins(head)
     failed = failed_checks(head, S.DETERMINISM_REGISTERED_FORM, [p for p in selected_plugins(args) if p not in have])
     if failed:
         print(f"refused: {failed_text(failed)}")
@@ -975,13 +1027,15 @@ def determinism_run(head: Head, args: argparse.Namespace) -> int:
                   "(configs/registered.py PENDING; answered by an amendment, HANDOVER task 11)")
             refused[plugin] = keys
             continue
-        before = report_files()
-        code = call(python(DETERMINISM_SCRIPT, "--registered-form", "--plugin", plugin))
-        new = sorted(report_files() - before)
+        if tree_unclean():  # the reports written before it are untracked, which the clean-tree test ignores
+            code, new = EXIT_BLOCKED, []
+        else:
+            before = report_files()
+            code = call(python(DETERMINISM_SCRIPT, "--registered-form", "--plugin", plugin))
+            new = sorted(report_files() - before)
+            if code != 0:
+                print(f"{plugin}: {not_passed_text(code, new, head, S.DETERMINISM_REGISTERED_FORM, plugin)}")
         if code != 0:
-            shown = f"; its report is written: {', '.join(new)}" if new else "; no report was written (see above)"
-            print(f"{plugin}: the determinism check did not pass (exit {code}){shown}. Stop and raise it with the "
-                  "group (Table 3.1).")
             if to_commit:
                 print("The reports that passed before it:")
                 print_commit(to_commit, determinism_message(checked))
@@ -1026,7 +1080,7 @@ def search_run(head: Head, args: argparse.Namespace) -> int:
     return EXIT_BLOCKED
 
 
-# -- 8. pilot-runs (task 20; Part 3.6) -----------------------------------------
+# -- 9. pilot-runs (task 20; Part 3.6) -----------------------------------------
 
 
 def pilot_run_ids() -> list[str]:
@@ -1057,8 +1111,9 @@ def held_reasons(head: Head, rows: Sequence[Mapping[str, Any]]) -> str | None:
     """Why every one of ``rows`` (unfinished pilot runs) waits on a fact of HEAD, or None when one can move.
 
     The launch gates of pilot/scheduler.py that a people's step releases: the allocation, the
-    determinism report of the run's plug-in, the search record (Study B) and the run's open questions.
-    ``schedule status`` gives the scheduler's own reasons.
+    determinism report of the run's plug-in, the search record (Study B) and the run's open questions
+    as the scheduler reads them (``manifest.open_run_gates``: the keys stored in the spec and the run
+    gates the current code derives). ``schedule status`` gives the scheduler's own reasons.
     """
     if any(row["status"] != "pending" for row in rows):
         return None
@@ -1075,8 +1130,9 @@ def held_reasons(head: Head, rows: Sequence[Mapping[str, Any]]) -> str | None:
             search = head.search_record()[0] if search is None else search
             if not search:
                 why.append("search_record_missing")
-        if spec.open_questions:
-            why.append("waiting on " + ", ".join(spec.open_questions))
+        keys = manifest.open_run_gates(spec)  # a registered data root: the scheduler's own test (not smoke)
+        if keys:
+            why.append("waiting on " + ", ".join(keys))
         if not why:
             return None
         reasons.update(why)
@@ -1098,23 +1154,34 @@ def pilot_runs_verdict(head: Head, args: argparse.Namespace) -> Verdict:
     prefix = manifest.pilot_prefix(0)
     pilot = {run_id: row for run_id, row in runs.items() if run_id.startswith(prefix)}  # replacements included
     counts = ", ".join(f"{status} {n}" for status, n in sorted(Counter(r["status"] for r in pilot.values()).items()))
-    # as Scheduler.status_report lists them: an exclusion without its replacement or not yet in the ledger
+    # the decisions Scheduler.status_report lists from the run's status alone: DECISION_STATUSES, and an exclusion
+    # without its replacement or not yet in the ledger. Those it reads from elsewhere (a pending run whose dependency
+    # is not queued, whose restart waits, restart_commit_mismatch, or whose directory a live launcher of it uses,
+    # run_dir_holds_output; an evaluated run whose last event is ledger_waiting) count here as unfinished runs;
+    # `schedule status` gives their reasons.
     decisions = [run_id for run_id, row in pilot.items() if row["status"] in DECISION_STATUSES
                  or (row["status"] == "excluded" and not (row["replaced_by"] and row["ledger_written"]))]
     if decisions:
-        return Verdict(BLOCKED, f"{len(decisions)} pilot runs wait for a decision (e.g. {decisions[0]}): see "
+        waits = "run waits" if len(decisions) == 1 else "runs wait"
+        return Verdict(BLOCKED, f"{len(decisions)} pilot {waits} for a decision (e.g. {decisions[0]}): see "
                                 f"`python -m pilot schedule status --data-root {data_root}` ({counts})")
     unfinished = [run_id for run_id, row in pilot.items() if row["status"] not in FINISHED_STATUSES]
     if not unfinished:
         return Verdict(DONE, f"all {len(pilot)} pilot runs finished on {data_root} ({counts})")
     held = held_reasons(head, [pilot[r] for r in unfinished])
     if held:
-        return Verdict(BLOCKED, f"{len(unfinished)} pilot runs are held: {held} ({counts})")
+        are = "run is" if len(unfinished) == 1 else "runs are"
+        return Verdict(BLOCKED, f"{len(unfinished)} pilot {are} held: {held} ({counts})")
     return Verdict(TODO, f"{len(pilot) - len(unfinished)} of {len(pilot)} pilot runs finished on {data_root} "
                          f"({counts})")
 
 
 def pilot_runs_run(head: Head, args: argparse.Namespace) -> int:
+    record = registration_record_verdict(head, args)
+    if record.state != DONE:  # the scheduler does not check it (X-registration): this step does
+        print(f"refused: registration-record (HANDOVER task 3) is not done at HEAD: {record.why}. X-registration: "
+              "the registration is complete before any pilot run; nothing was run")
+        return EXIT_BLOCKED
     data_root = data_root_of(args)
     concurrent = getattr(args, "max_concurrent", None)
     if concurrent is None or concurrent < 1:
@@ -1153,7 +1220,7 @@ def pilot_runs_run(head: Head, args: argparse.Namespace) -> int:
     return EXIT_BLOCKED
 
 
-# -- 9. pilot-enrich (tasks 21 to 23) ------------------------------------------
+# -- 10. pilot-enrich (tasks 21 to 23) -----------------------------------------
 
 
 def pilot_enrich_verdict(head: Head, args: argparse.Namespace) -> Verdict:
@@ -1187,13 +1254,13 @@ def pilot_enrich_run(head: Head, args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
-# -- 10. go (tasks 24 to 26; Part 6; Part 5.8; Part 5.5) -------------------------
+# -- 11. go (tasks 24 to 26; Part 6; Part 5.8; Part 5.5) -------------------------
 
 
 def go_revision(report: Any) -> int | None:
     """The pilot revision a go report records, read as ``pilot.enrichment.list_go_reports`` reads it for ``python -m
-    pilot freeze`` (None: unreadable). A copy: pilot.enrichment imports the ledger writer's libraries, and this
-    script runs with the standard library before the env step."""
+    pilot freeze`` (None: unreadable). A copy of that function's rule for one report (it lists a directory and
+    has no function for one report), kept equal to it by tests/test_workstation_runbook.py."""
     generated = report.get("generated") if isinstance(report, Mapping) else None
     if not isinstance(generated, Mapping) or not generated:
         return None
@@ -1217,23 +1284,45 @@ def worktree_go_reports() -> list[str]:
     return found
 
 
+def of_the_pilot(analysis: Any) -> bool:
+    """False for a pilot-mode analysis.json of the re-pilot: ``python -m analysis --mode pilot --revision 1`` writes
+    to the same results/analysis/pilot-<UTC>/ and records ``provenance.revision`` (analysis/__main__.py). An
+    output that records no revision, or cannot be read, stays the pilot's (and is judged by ``analysis_failure``)."""
+    provenance_value = analysis.get("provenance") if isinstance(analysis, Mapping) else None
+    revision = provenance_value.get("revision") if isinstance(provenance_value, Mapping) else None
+    return not isinstance(revision, int) or isinstance(revision, bool) or revision == 0
+
+
+def read_worktree_json(rel: str) -> Any:
+    """The JSON value of the working tree's ``rel`` (None: absent, or not JSON)."""
+    try:
+        return json.loads((REPO / rel).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
 def worktree_pilot_analyses() -> list[str]:
-    """The output directories of pilot-mode analyses in the working tree's results/analysis/."""
+    """The output directories of the pilot's analysis test runs in the working tree's results/analysis/ (a
+    re-pilot's left out: ``of_the_pilot``)."""
     root = REPO / ANALYSIS_DIR
     if not root.is_dir():
         return []
-    return sorted(f"{ANALYSIS_DIR}/{p.parent.name}" for p in root.glob("pilot-*/analysis.json"))
+    found = sorted(f"{ANALYSIS_DIR}/{p.parent.name}" for p in root.glob("pilot-*/analysis.json"))
+    return [rel for rel in found if of_the_pilot(read_worktree_json(f"{rel}/analysis.json"))]
 
 
-def analysis_failure(value: Any) -> tuple[int, str] | None:
+def analysis_failure(value: Any) -> tuple[int | None, str] | None:
     """(exit status, why) when a pilot-mode analysis.json records a test run that did not pass, as ``python -m
     analysis`` judged it after writing it: 3 its go-report check found a mismatch, 4 it compared nothing
-    (analysis/__main__.py; ``pilot.mismatches`` and ``pilot.compared``, analysis/pilot_check.py); None: it passed."""
+    (analysis/__main__.py; ``pilot.mismatches`` and ``pilot.compared``, analysis/pilot_check.py); (None, why) when
+    it records no such check at all (unreadable, or not an output of ``python -m analysis --mode pilot``), which
+    no exit status of the analysis judged; None: it passed."""
     pilot = value.get("pilot") if isinstance(value, Mapping) else None
     mismatches = pilot.get("mismatches") if isinstance(pilot, Mapping) else None
     compared = pilot.get("compared") if isinstance(pilot, Mapping) else None
     if not isinstance(mismatches, list) or isinstance(compared, bool) or not isinstance(compared, int):
-        return EXIT_BLOCKED, "its check against the go report is missing or unreadable"
+        return None, ("cannot be read as an output of python -m analysis --mode pilot (its analysis.json records no "
+                      "check against the go report: pilot.mismatches and pilot.compared)")
     if mismatches:
         return 3, f"{ANALYSIS_EXITS[3]} ({'; '.join(str(m) for m in mismatches)})"
     if compared < 1:
@@ -1243,14 +1332,19 @@ def analysis_failure(value: Any) -> tuple[int, str] | None:
 
 def go_verdict(head: Head, args: argparse.Namespace) -> Verdict:
     reports = [p for p in head.files(PILOT_RESULTS) if GO_REPORT.match(p) and go_revision(head.json(p)) == 0]
-    analyses = sorted(p for p in head.files(ANALYSIS_DIR) if PILOT_ANALYSIS.match(p))
+    analyses = sorted(p for p in head.files(ANALYSIS_DIR) if PILOT_ANALYSIS.match(p) and of_the_pilot(head.json(p)))
+    latest = analyses[-1].rsplit("/", 1)[0] if analyses else None  # its UTC stamp: the latest test run decides
     failed = analysis_failure(head.json(analyses[-1])) if analyses else None
-    if failed:  # the latest test run (its UTC stamp) did not pass: Part 5.8, the error is fixed, then run again
-        return Verdict(BLOCKED, f"the analysis test run {analyses[-1].rsplit('/', 1)[0]}/ at HEAD did not pass (exit "
-                                f"{failed[0]}: {failed[1]}): fix the error (Part 5.8; recorded in Part 9), then python "
-                                f"-m analysis --mode pilot --ledger {PILOT_LEDGER}")
+    if failed and failed[0] is None:  # no check recorded: nothing the analysis judged, so nothing to run again
+        return Verdict(BLOCKED, f"the analysis test run {latest}/ at HEAD {failed[1]}: raise it with Role 4 "
+                                "(Part 5.8)")
+    if failed:  # the latest test run did not pass: Part 5.8, the error is fixed, then the analysis run again
+        return Verdict(BLOCKED, f"the analysis test run {latest}/ at HEAD did not pass (exit {failed[0]}: "
+                                f"{failed[1]}): fix the error (Part 5.8; recorded in Part 9), then python -m analysis "
+                                f"--mode pilot --ledger {PILOT_LEDGER}")
     if reports and analyses:
-        return Verdict(DONE, f"{reports[0]} and the analysis test run {analyses[0].rsplit('/', 1)[0]}/ are committed")
+        return Verdict(DONE, f"{reports[0]} and the analysis test run {latest}/ (the latest, which passed) are "
+                             "committed")
     missing = ([] if reports else ["a go report of the pilot"]) + ([] if analyses else ["the analysis test run"])
     return Verdict(TODO, "not committed at HEAD: " + " and ".join(missing))
 
@@ -1270,11 +1364,11 @@ def go_run(head: Head, args: argparse.Namespace) -> int:
             return code
     analyses = worktree_pilot_analyses()
     if analyses:
-        try:
-            latest = json.loads((REPO / analyses[-1] / "analysis.json").read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            latest = None
-        failed = analysis_failure(latest)
+        failed = analysis_failure(read_worktree_json(f"{analyses[-1]}/analysis.json"))
+        if failed and failed[0] is None:  # no check recorded: nothing the analysis judged, so nothing to run again
+            print(f"the analysis test run {analyses[-1]}/ {failed[1]}: raise it with Role 4 (Part 5.8). Nothing more "
+                  "is run.")
+            return EXIT_BLOCKED
         if failed:
             print(f"the analysis test run {analyses[-1]}/ did not pass (exit {failed[0]}: {failed[1]}): Part 5.8, fix "
                   "the error (recorded in Part 9), then run it again: python -m analysis --mode pilot --ledger "
@@ -1332,7 +1426,7 @@ STEPS: tuple[Step, ...] = (
     Step("allocation", "12", "record the group's machine-hour allocation (Part 6 G2; Table 8.1)",
          allocation_verdict, allocation_run, _allocation_command,
          _plain("python -m pilot allocate --hours H --basis TEXT --by BY --date YYYY-MM-DD [--confirm] "
-                "[--smoke-root DIR ...]"), ("allocation",)),
+                "[--smoke-root DIR (repeatable)]"), ("allocation",)),
     Step("fixed-batch", "8a", "re-check the fixed batches on the workstation (Table 2.3; Appendix A)",
          fixed_batch_verdict, fixed_batch_run, _plain("python scripts/workstation.py fixed-batch"),
          _plain("python " + " ".join(FIXED_BATCH_COMMAND) + f"; then the runbook writes {FIXED_BATCH_CHECK}")),
@@ -1368,13 +1462,23 @@ STEP_BY_NAME = {step.name: step for step in STEPS}
 
 
 def choose(head: Head, args: argparse.Namespace) -> tuple[list[tuple[Step, Verdict]], tuple[Step, Verdict] | None]:
-    """Every step with its verdict, and the next one: the first not done and not skippably blocked (None: all done)."""
+    """Every step with its verdict, and the next one: the first not done and not skippably blocked (None: every
+    step is done, or skippably blocked: ``still_blocked``)."""
     judged = [(step, judge(step, head, args)) for step in STEPS]
     for step, verdict in judged:
         if verdict.state == DONE or (verdict.state == BLOCKED and verdict.skippable):
             continue
         return judged, (step, verdict)
     return judged, None
+
+
+def still_blocked(judged: Sequence[tuple[Step, Verdict]]) -> str:
+    """The BLOCKED steps of a runbook with no next step (``choose``): what the scheduler still holds ("": none)."""
+    held = [f"{step.name} (task {step.tasks})" for step, verdict in judged if verdict.state == BLOCKED]
+    if not held:
+        return ""
+    return (f"{', '.join(held)} {'is' if len(held) == 1 else 'are'} BLOCKED, and the scheduler holds the runs that "
+            "wait for " + ("it" if len(held) == 1 else "them"))
 
 
 def cmd_status(args: argparse.Namespace) -> int:
@@ -1393,7 +1497,9 @@ def cmd_status(args: argparse.Namespace) -> int:
         if verdict.warning:
             print(f"    warning: {verdict.warning}")
     if chosen is None:
-        print("next: " + GO_MEETING)
+        held = still_blocked(judged)
+        print("next: " + (f"nothing the runbook runs: every other step is done; {held}. " if held else "")
+              + GO_MEETING)
     elif chosen[1].state == BLOCKED:
         print(f"next: {chosen[0].name} (task {chosen[0].tasks}) is BLOCKED: {chosen[1].why}")
     else:
@@ -1419,6 +1525,10 @@ def cmd_next(args: argparse.Namespace) -> int:
             print(f"{step.name} (task {step.tasks}): BLOCKED, going on (the scheduler holds the runs that wait for "
                   f"it): {verdict.why}")
     if chosen is None:
+        held = still_blocked(judged)
+        if held:  # not all done: say so, and exit 3 (the step cannot go on now)
+            print(f"Every other step of the runbook is done; {held} (above). " + GO_MEETING)
+            return EXIT_BLOCKED
         print("Every step of the runbook is done. " + GO_MEETING)
         return EXIT_OK
     step, verdict = chosen

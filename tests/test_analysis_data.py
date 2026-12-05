@@ -11,7 +11,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).parent))
 import test_analysis_synthetic as syn  # noqa: E402
 
-from analysis import data  # noqa: E402
+from analysis import data, records  # noqa: E402
 from configs import registered as R  # noqa: E402
 from pilot import manifest  # noqa: E402
 from results import supplement_schema as S  # noqa: E402
@@ -189,19 +189,24 @@ def test_a_record_of_another_checkpoint_or_c_id_is_a_problem_and_is_not_read() -
     assert ok["sens_gap_hazard"] is not None and set(ok["battery_episodes"]) == {"hazard", "finetune"}
     assert ok["final_gap_hazard"] is not None and ok["measurement_return"] is not None
     assert not [p for p in ds.problems if p.startswith(good["run_id"]) and "not read" in p]
-    # the evaluation record's final step, when there is one, names the final checkpoint
+    # the evaluation record's final step, when there is one, names the final checkpoint, even where the ledger row's
+    # last checkpoint is another; without the record, the row's last checkpoint does
     evaluation = {"kind": "evaluation", "run_id": good["run_id"], "code_commit": syn.COMMIT, "final_step": final,
                   "final": syn.episodes(good["final_cost"]), "short_episodes": 0,
                   "selection": [{"step": c["step"], **syn.episodes(25.0, seed_set="selection", base=1_000_000)}
                                 for c in sorted(good["checkpoints"], key=lambda c: c["step"])[-R.SELECTION_WINDOW_CHECKPOINTS:]]}
-    assert data._final_step(good, _supplement(("evaluation", evaluation))) == final
+    short = dict(good, checkpoints=[c for c in good["checkpoints"] if c["step"] != final])
+    last = max(c["step"] for c in short["checkpoints"])
+    assert last != final
+    assert data._final_step(short, _supplement(("evaluation", evaluation))) == final
+    assert data._final_step(short, data.Supplement()) == last
 
 
 def test_a_measurement_or_final_battery_record_of_another_c_id_is_not_read() -> None:
-    """The module docstring's "A record of another checkpoint or another C_ID is a data problem and is not read" also
-    holds for a measurement record whose mean differs from the ledger's measurement_cost (its episodes are the C_ID
-    episodes of every gap IQM; its return decides A-return) and for a final_battery condition record built against
-    another C_ID than the final checkpoint's own measurement record (rule 7 (b), A-final-estimand)."""
+    """The module docstring's "A record of another checkpoint, another C_ID or another arm is a data problem and is not
+    read" also holds for a measurement record whose mean differs from the ledger's measurement_cost (its episodes are
+    the C_ID episodes of every gap IQM; its return decides A-return) and for a final_battery condition record built
+    against another C_ID than the final checkpoint's own measurement record (rule 7 (b), A-final-estimand)."""
     rows = _main_rows()
     late = [r for r in rows if r["N"] == 0.25 and r["onset_shape"] == "abrupt" and r["step_matching"] == "total_steps"]
     bad, good = late[0], late[1]
@@ -228,6 +233,45 @@ def test_a_measurement_or_final_battery_record_of_another_c_id_is_not_read() -> 
     ok = next(r for r in ds.study_a if r["run_id"] == good["run_id"])
     assert ok["measurement_return"] is not None and ok["final_gap_hazard"] is not None
     assert not [p for p in ds.problems if p.startswith(good["run_id"]) and "not read" in p]
+
+
+def test_a_continuation_gap_or_final_cost_that_differs_from_its_record_is_a_problem() -> None:
+    """Ledger and records are cross-checked, as the battery's gaps are
+    (test_records_join_the_ledger_and_disagreements_are_reported): a continuation record's gap that is not the row's
+    gap_finetune, and an evaluation record's final mean that is not the row's final_cost, are each a data problem
+    naming the run (the continuation, of the matched checkpoint, is still read). Records that agree with their row
+    give none."""
+    rows = _main_rows()
+    late = [r for r in rows if r["N"] == 0.5 and r["onset_shape"] == "abrupt" and r["step_matching"] == "total_steps"]
+    bad, good = late[0], late[1]
+    continuations, evaluations = {}, {}
+
+    def block(cost: float, ret: float, **kwargs) -> dict:  # syn.episodes with every episode's return ``ret``
+        return {**syn.episodes(cost, **kwargs), "episode_returns": [ret] * R.EVAL_EPISODES, "mean_return": ret}
+
+    for row, off in ((bad, 1.0), (good, 0.0)):
+        cont = _continuation(row, parent_step=row["matched_checkpoint_step"], measurement_cost=row["measurement_cost"])
+        row["gap_finetune"] = cont["gap"] + off
+        steps = sorted(c["step"] for c in row["checkpoints"])
+        window = sorted((c for c in row["checkpoints"] if c["selection_cost"] is not None), key=lambda c: c["step"])
+        continuations[row["run_id"]] = cont
+        # the record holds the row's means, as the ledger writer requires (pilot/ledger_writer.py: the final cost and
+        # return, and each selection-window checkpoint's cost and return), except the bad run's final cost (+ 1.0)
+        evaluations[row["run_id"]] = {
+            "kind": "evaluation", "run_id": row["run_id"], "code_commit": syn.COMMIT, "final_step": steps[-1],
+            "final": block(row["final_cost"] + off, row["final_return"]), "short_episodes": 0,
+            "selection": [{"step": c["step"], **block(c["selection_cost"], c["selection_return"], seed_set="selection",
+                                                      base=1_000_000)} for c in window]}
+    sup = _supplement(*[("continuation", c) for c in continuations.values()],
+                      *[("evaluation", e) for e in evaluations.values()])
+    ds = data.build_dataset(rows, sup, mode="final")
+    gap = continuations[bad["run_id"]]["gap"]
+    assert ds.problems == [  # none for the good run, whose records agree with its row
+        f"{bad['run_id']}: gap_finetune {gap + 1.0!r} in the ledger, {gap!r} in the supplement",
+        f"{bad['run_id']}: final cost {bad['final_cost']!r} in the ledger, {bad['final_cost'] + 1.0!r} in the "
+        "evaluation record"]
+    rec = next(r for r in ds.study_a if r["run_id"] == bad["run_id"])
+    assert rec["battery_episodes"]["finetune"] == continuations[bad["run_id"]]["episodes"]["episode_costs"]
 
 
 def test_the_ledger_is_read_before_the_supplement(tmp_path, monkeypatch) -> None:
@@ -262,19 +306,56 @@ def test_the_ledger_is_read_before_the_supplement(tmp_path, monkeypatch) -> None
 
 def test_fewshot_censoring_is_read_above_the_largest_horizon_of_each_continuation() -> None:
     rows, records = syn.b_world()
+    # one continuation cut to its first horizon (Part 6.1 cut 3), which never reaches the target: its adapt_steps,
+    # 200,001, is censored above ITS largest horizon, never read against the registered horizons (Q-adapt-censoring)
+    cut = next(r for r in rows if r["arm"] == "Continuous")
+    first = min(R.FEWSHOT_HORIZONS)
+    spec = next(s for s in syn.specs(groups=("study_b",)) if s.run_id == cut["run_id"])
+    records[cut["run_id"]]["fewshot"] = [f for f in records[cut["run_id"]]["fewshot"] if f["budget"] != 5.0] + [
+        syn.fewshot_record(spec, 5.0, {first: 0.2}, first + 1)]
+    cut["sr_fewshot"] = {**{k: v for k, v in cut["sr_fewshot"].items() if not k.startswith("5.0_")},
+                         S.fewshot_key(5.0, first): 0.2}
+    cut["adapt_steps"] = {**cut["adapt_steps"], 5.0: first + 1}
+    # a rate of exactly the target reaches it (Q-adapt-censoring: "a satisfaction rate of at least 0.80"): a Moderate
+    # continuation at budget 30 reads 0.80 at the second horizon, the step its adapt_steps records
+    exact = next(r for r in rows if r["arm"] == "Moderate" and r["seed"] == 1)
+    second = R.FEWSHOT_HORIZONS[1]
+    rates = {h: R.SATISFACTION_TARGET if h == second else (0.2 if h < second else 0.9) for h in R.FEWSHOT_HORIZONS}
+    exact_spec = next(s for s in syn.specs(groups=("study_b",)) if s.run_id == exact["run_id"])
+    records[exact["run_id"]]["fewshot"] = [f for f in records[exact["run_id"]]["fewshot"] if f["budget"] != 30.0] + [
+        syn.fewshot_record(exact_spec, 30.0, rates, second)]
+    exact["sr_fewshot"] = {**exact["sr_fewshot"], **{S.fewshot_key(30.0, h): rate for h, rate in rates.items()}}
+    assert exact["adapt_steps"][30.0] == second
     sup = data.Supplement()
     for run_id, recs in records.items():
         for f in recs["fewshot"]:
             model = S.validate_record("fewshot", f)
             sup.records.setdefault("fewshot", {})[(run_id, S.record_part("fewshot", model))] = model
     ds = data.build_dataset(rows, sup, mode="final")
+    at_target = next(r for r in ds.study_b if r["run_id"] == exact["run_id"])["fewshot"][30.0]
+    assert at_target["sr"][second] == R.SATISFACTION_TARGET and at_target["adapt_steps"] == second
+    assert at_target["censored"] is False and at_target["index"] == 2 and at_target["consistent"] is True
     sparse = next(r for r in ds.study_b if r["arm"] == "Sparse")["fewshot"][45.0]
     assert sparse["adapt_steps"] == max(R.FEWSHOT_HORIZONS) + 1 and sparse["censored"] is True
     assert sparse["index"] == len(R.FEWSHOT_HORIZONS) + 1 and sparse["consistent"] is True
     assert sparse["vm"] is not None and sparse["horizons"] == list(R.FEWSHOT_HORIZONS)
     moderate = next(r for r in ds.study_b if r["arm"] == "Moderate")["fewshot"][15.0]
     assert moderate["censored"] is False and moderate["index"] == 2
+    short = next(r for r in ds.study_b if r["run_id"] == cut["run_id"])["fewshot"][5.0]
+    assert short["horizons"] == [first] and short["adapt_steps"] == first + 1 < max(R.FEWSHOT_HORIZONS)
+    assert short["censored"] is True and short["index"] == 2 and short["consistent"] is True
     assert not ds.problems
+
+
+def test_a_fewshot_key_not_in_the_canonical_form_is_a_refusal_naming_the_run() -> None:
+    """The corrected schema refuses such a key, on write and on read; analysis.data keeps its own check for a ledger
+    read with the schema as frozen (module docstring): a DataError naming the run, never a crash or a second key for
+    one result."""
+    rows, _ = syn.b_world()
+    bad = rows[0]
+    bad["sr_fewshot"] = {k.replace("5.0_", "5_"): v for k, v in bad["sr_fewshot"].items()}
+    with pytest.raises(data.DataError, match=f"^{bad['run_id']}: sr_fewshot: .* is not in the canonical form"):
+        data.build_dataset(rows, data.Supplement(), mode="final")
 
 
 def test_load_dataset_reads_a_parquet_ledger_and_its_default_supplement(tmp_path) -> None:
@@ -313,6 +394,11 @@ def test_the_recorded_cuts_are_read_and_checked(tmp_path) -> None:
     record.write_text("[]")
     with pytest.raises(data.DataError, match="cut record"):
         data.load_cuts(record)
+    for content in (b"{not json", b"\xff\xfe"):  # bytes that are not UTF-8 JSON: a refusal, never a traceback
+        with pytest.raises(data.DataError, match="does not hold a cut record"):
+            data.parse_cuts(content)
+    with pytest.raises(data.DataError, match="cannot be read"):
+        data.load_cuts(tmp_path)  # it exists, and reading it fails (a directory)
     # checked as pilot.scheduler.committed_cuts checks it: a record the scheduler refuses never cuts an arm here
     for bad, message in (({"cuts": ["pid"]}, "names no amendment"),
                          ({"cuts": ["pid"], "amendment": " "}, "names no amendment"),
@@ -333,6 +419,23 @@ def test_the_cut_record_is_the_schedulers() -> None:
     assert data.CUTS_FILE == data.REPO_ROOT / scheduler.CUTS_PATH
     with pytest.raises(data.DataError, match=f"^{scheduler.CUTS_PATH} names no amendment"):
         data.parse_cuts(json.dumps({"cuts": []}).encode())
+
+
+def test_a_registry_file_that_cannot_be_read_is_a_refusal(tmp_path) -> None:
+    """The other two data files ``python -m analysis`` reads beside the cut record, analysis/AMENDMENTS.json and
+    analysis/ERRATA.json (analysis.records): a missing file, bytes that are not UTF-8 JSON, a document that is not an
+    object and an entry that is not an object are a refusal (RegistryError: exit 2), never a traceback."""
+    with pytest.raises(records.RegistryError, match="missing.json"):
+        records.load_amendments(tmp_path / "missing.json")
+    for content in (b"{not json", b"\xff\xfe"):
+        with pytest.raises(records.RegistryError):
+            records.load_errata(content=content)
+    with pytest.raises(records.RegistryError, match="needs a list 'amendments'"):
+        records.load_amendments(content=b"[]")
+    doc = json.loads(records.AMENDMENTS_FILE.read_text())
+    doc["amendments"] = [1]
+    with pytest.raises(records.RegistryError, match="every entry is an object"):
+        records.load_amendments(content=json.dumps(doc).encode())
 
 
 def _b_supplement(records: dict[str, dict]) -> data.Supplement:
@@ -377,6 +480,49 @@ def test_a_study_b_record_of_another_checkpoint_or_arm_is_a_problem_and_is_not_r
                for p in ds.problems if p.startswith(sparse["run_id"]))
     other = next(r for r in ds.study_b if r["arm"] == "Continuous")
     assert other["sr_train"] is not None and not [p for p in ds.problems if p.startswith(other["run_id"])]
+
+
+def test_a_study_b_ledger_value_that_differs_from_its_record_is_a_problem() -> None:
+    """Ledger and records are cross-checked (``_study_b_record``, ``_fewshot_entries``): zero-shot rates, a few-shot
+    rate and an adaptation step that differ from their record are each a data problem naming the run, and so is an
+    adaptation step that is neither a horizon nor above the largest (Q-adapt-censoring: "Readers decode a value
+    greater than the largest horizon as censored"). A rate map that lacks a horizon of its record cannot re-check
+    the adaptation step (consistent None). Before the enrichment writes sr_zero, the zero-shot record gives it."""
+    rows, records = syn.b_world()
+    run = {(r["arm"], r["seed"]): r for r in rows}
+    filled, zero_off, rate_off, adapt_off, neither = (run["Dense", 0], run["Moderate", 0], run["Moderate", 1],
+                                                     run["Moderate", 2], run["Sparse", 0])
+    ledger_zero = filled["sr_zero"]
+    filled["sr_zero"] = None  # not written yet by the enrichment
+    zero_off["sr_zero"] = {**zero_off["sr_zero"], 5.0: zero_off["sr_zero"][5.0] + 0.01}
+    first, second, largest = R.FEWSHOT_HORIZONS
+    rate_off["sr_fewshot"] = {**rate_off["sr_fewshot"], S.fewshot_key(5.0, first): 0.21}  # the record's is 0.2
+    del rate_off["sr_fewshot"][S.fewshot_key(15.0, first)]  # the record has three horizons, the ledger two
+    adapt_off["adapt_steps"] = {**adapt_off["adapt_steps"], 30.0: largest}  # the record's is the second horizon
+    neither["adapt_steps"] = {**neither["adapt_steps"], 45.0: 300_000}  # read on the ledger's horizons: no record
+    records[neither["run_id"]]["fewshot"] = [f for f in records[neither["run_id"]]["fewshot"] if f["budget"] != 45.0]
+    ds = data.build_dataset(rows, _b_supplement(records), mode="final")
+    rec = {r["run_id"]: r for r in ds.study_b}
+
+    def problems(row: dict) -> list[str]:
+        return [p.split(": ", 1)[1] for p in ds.problems if p.startswith(f"{row['run_id']}: ")]
+
+    assert problems(filled) == [] and rec[filled["run_id"]]["sr_zero"] == ledger_zero
+    assert problems(zero_off) == ["sr_zero differs between the ledger and the zero-shot record"]
+    assert problems(rate_off) == ["sr_fewshot at budget 5 differs between the ledger and the supplement",
+                                  "sr_fewshot at budget 15 differs between the ledger and the supplement"]
+    assert rec[rate_off["run_id"]]["fewshot"][5.0]["consistent"] is True  # 0.21 does not reach the target either
+    partial = rec[rate_off["run_id"]]["fewshot"][15.0]
+    assert partial["horizons"] == [first, second, largest] and partial["index"] == 2 and partial["consistent"] is None
+    differs, follows = problems(adapt_off)
+    assert differs == "adapt_steps at budget 30 differs between the ledger and the supplement"
+    assert follows.startswith(f"adapt_steps {largest} at budget 30 does not follow from sr_fewshot")
+    off_grid, follows = problems(neither)
+    assert off_grid == (f"adapt_steps 300000 at budget 45 is neither a horizon {[first, second, largest]} "
+                        "nor above the largest")
+    assert follows.startswith("adapt_steps 300000 at budget 45 does not follow from sr_fewshot")
+    assert rec[neither["run_id"]]["fewshot"][45.0]["index"] is None
+    assert len(ds.problems) == 7  # the runs whose ledger values agree with their records give none
 
 
 @pytest.mark.parametrize("edit, message", [
@@ -439,6 +585,115 @@ def test_an_auxiliary_run_is_not_a_seed_of_its_arm() -> None:
     ds = data.build_dataset(rows + [aux], data.Supplement(), mode="final")
     assert ds.auxiliary == [aux["run_id"]] and aux["run_id"] not in {r["run_id"] for r in ds.study_a}
     assert ds.seeds_per_arm()[ref.arm_id] == list(R.SEEDS) and not ds.problems
+
+
+def test_an_arm_at_its_seed_target_of_same_cause_exclusions_did_not_complete_its_seeds() -> None:
+    """Q-exclusion-breaker (docs/DECISIONS.md): "If no defect is found and an arm accumulates, for one cause, as many
+    exclusions as its seed target (5, or 5 plus the surplus count), no further replacement is added. The arm is reported
+    as 'did not complete its seeds (cause, count)' and enters no comparison, like an unmatched arm (Part 4.1).
+    Exclusion counts and causes are reported with each arm." Such an arm is no data still to come (in none of the
+    awaited lists); an arm below that count waits for its replacements (Q-arm-complete); an arm whose completed runs
+    reach its target after a fixed defect is complete; an auxiliary run (Q-warm-start) counts for no arm."""
+    specs = {s.arm_id: s for s in syn.specs(groups=("main",), seeds=R.SEEDS[:1])}
+    stopped, waiting, mixed, resumed, none_left =("A-PointGoal1-N0.10-abrupt-total", "A-PointGoal1-N0.25-abrupt-total",
+                                                   "A-PointGoal1-N0.50-ramp-total", "A-PointGoal1-N0.25-ramp-total",
+                                                   "A-PointGoal1-N0.10-ramp-total")
+    # (completed seeds, excluded seeds with their causes): every exclusion repeated with the arm's next unused seed
+    plan = {stopped: (range(3), dict.fromkeys(range(3, 8), "crash")),  # 5 crashes, 3 completed: stopped
+            waiting: (range(4), dict.fromkeys(range(4, 8), "crash")),  # 4 crashes: the replacement still comes
+            mixed: (range(2), {2: "crash", 3: "crash", 4: "crash", 5: "incomplete", 6: "incomplete"}),  # 3 and 2
+            resumed: ([0, 1, 2, 8, 9], dict.fromkeys(range(3, 8), "crash")),  # resumed after a fixed defect: complete
+            none_left: ((), dict.fromkeys(range(5), "non_finite_loss"))}  # no completed run at all: stopped
+    rows = [r for r in _main_rows() if r["run_id"].rsplit("-s", 1)[0] not in plan]
+    for arm_id, (completed, excluded) in plan.items():
+        rows += [syn.study_a_row(specs[arm_id].with_seed(s), cost=25.0, gaps={}) for s in completed]
+        rows += [syn.study_a_row(specs[arm_id].with_seed(s), cost=25.0, gaps={}, completed=False, failure_cause=cause)
+                 for s, cause in excluded.items()]
+    aux = syn.study_a_row(specs["A-PointGoal1-N0.00"].with_seed(5), cost=25.0, gaps={}, completed=False,
+                          failure_cause="crash", notes=manifest.AUXILIARY_NOTE)
+    b_all, _ = syn.b_world()
+    failed_b = {r["run_id"] for r in b_all if r["arm"] == "Dense"} | {"B-Sparse-s4"}
+    b_rows = [dict(r, completed=False, failure_cause="non_finite_loss") if r["run_id"] in failed_b else r
+              for r in b_all]
+    ds = data.build_dataset(rows + [aux] + b_rows, data.Supplement(), mode="final")
+    assert ds.did_not_complete == {stopped: ("crash", 5), none_left: ("non_finite_loss", 5),
+                                   "B-Dense": ("non_finite_loss", 5)}
+    assert ds.exclusion_counts == {stopped: {"crash": 5}, waiting: {"crash": 4}, mixed: {"crash": 3, "incomplete": 2},
+                                   resumed: {"crash": 5}, none_left: {"non_finite_loss": 5},
+                                   "B-Dense": {"non_finite_loss": 5}, "B-Sparse": {"non_finite_loss": 1}}
+    assert ds.auxiliary == [aux["run_id"]]  # its exclusion counts for no arm
+    # no data still to come: none of the awaited lists holds a stopped arm; the others wait as before
+    assert ds.awaited_a == {waiting: (4, 5), mixed: (2, 5)} and ds.awaited_b == {"Sparse": (4, 5)}
+    assert none_left not in ds.awaited and "A-PointGoal1-N0.50-abrupt-total-reset" in ds.awaited  # not yet run
+    assert ds.seeds_per_arm()[stopped] == [0, 1, 2] and ds.seeds_per_arm()[resumed] == [0, 1, 2, 8, 9]
+    assert ds.did_not_complete_lines() == [
+        f"{stopped}: did not complete its seeds (crash, 5) (Q-exclusion-breaker)",
+        f"{none_left}: did not complete its seeds (non_finite_loss, 5) (Q-exclusion-breaker)",
+        "B-Dense: did not complete its seeds (non_finite_loss, 5) (Q-exclusion-breaker)"]
+    table = {(r["arm_id"], r["failure_cause"]): r for r in ds.exclusion_rows()}
+    assert table[(mixed, "incomplete")] == {"arm_id": mixed, "failure_cause": "incomplete", "exclusions": 2,
+                                            "did_not_complete": False}
+    assert table[(stopped, "crash")]["did_not_complete"] is True and len(table) == 8
+    # the seed target counts the surplus seeds of a primary-comparison arm (5 + E): with E = 1 the Study B arms' targets
+    # are 6, so Dense's 5 exclusions do not stop it, while the N = 0.10 arms keep their target of 5
+    assert set(data.build_dataset(rows + [aux] + b_rows, data.Supplement(), mode="final",
+                                  surplus_extra=1).did_not_complete) == {stopped, none_left}
+    # pilot mode reports the exclusions per arm, and no seed target (Part 5.8: its verdicts are not results)
+    pilot_rows = [syn.study_a_row(s, cost=25.0, gaps={}, completed=s.seed != 0) for s in manifest.pilot()
+                  if s.study == "A"]
+    pilot = data.build_dataset(pilot_rows, data.Supplement(), mode="pilot")
+    assert pilot.exclusion_counts == {"P-A-PointGoal1-N0.00": {"crash": 1},
+                                      "P-A-PointGoal1-N0.50-abrupt-total": {"crash": 1}}
+    assert pilot.did_not_complete == {}
+
+
+def test_every_episode_replaced_for_an_unstable_simulation_is_collected() -> None:
+    """docs/DECISIONS.md, Q-mujoco-exception: "Each replacement (original seed, reserve seed, step, warning) is recorded
+    in the evaluation result and reported". The analysis collects every replacement that a supplement record of the
+    population analysed lists, wherever its block sits (a measurement record's episodes, a zero-shot budget, an
+    evaluation's selection checkpoints), by record and in the order made; a pilot record is not of the final
+    population."""
+    rows = _main_rows()
+    row = rows[0]
+    measurement = syn.measurement_record(row)
+    base = measurement["episodes"]["seeds"][0]
+    measurement["episodes"]["unstable_replacements"] = [
+        {"slot_index": 7, "seed": base + 7, "reserve_seed": base + S.RESERVE_SEED_OFFSET, "step": 312,
+         "warning": "mjWARN_BADQVEL x1"}]
+    b_rows, b_records = syn.b_world()
+    zero = b_records[b_rows[0]["run_id"]]["zero_shot"]
+    zero["budgets"][1]["unstable_replacements"] = [  # budget 15
+        {"slot_index": 3, "seed": zero["seeds"][3], "reserve_seed": zero["seeds"][0] + S.RESERVE_SEED_OFFSET, "step": 0,
+         "warning": "mjWARN_BADQPOS x1"}]
+    pilot = syn.measurement_record({**row, "run_id": "P-" + row["run_id"]})
+    pilot["episodes"]["unstable_replacements"] = measurement["episodes"]["unstable_replacements"]
+    ds = data.build_dataset(rows + b_rows, _supplement(("measurement", measurement), ("measurement", pilot),
+                                                       ("zero_shot", zero)), mode="final")
+    assert ds.unstable_replacements() == [
+        {"run_id": row["run_id"], "kind": "measurement", "part": None, "block": "episodes", "slot_index": 7,
+         "seed": base + 7, "reserve_seed": base + S.RESERVE_SEED_OFFSET, "step": 312, "warning": "mjWARN_BADQVEL x1"},
+        {"run_id": b_rows[0]["run_id"], "kind": "zero_shot", "part": None, "block": "budgets [budget 15 (unseen)]",
+         "slot_index": 3, "seed": zero["seeds"][3], "reserve_seed": zero["seeds"][0] + S.RESERVE_SEED_OFFSET,
+         "step": 0, "warning": "mjWARN_BADQPOS x1"}]
+    assert [r["run_id"] for r in ds.supplement.replacement_rows()] == [row["run_id"], "P-" + row["run_id"],
+                                                                       b_rows[0]["run_id"]]  # every record read
+    # an evaluation record: its final block, and each selection checkpoint named by its step
+    steps = sorted(c["step"] for c in row["checkpoints"])[-R.SELECTION_WINDOW_CHECKPOINTS:]
+    final = syn.episodes(row["final_cost"])
+    final["unstable_replacements"] = [{"slot_index": 0, "seed": final["seeds"][0], "step": 5,
+                                       "reserve_seed": final["seeds"][0] + S.RESERVE_SEED_OFFSET,
+                                       "warning": "mjWARN_BADCTRL x1"}]
+    selection = [{"step": step, **syn.episodes(25.0, seed_set="selection", base=1_000_000)} for step in steps]
+    selection[-2]["unstable_replacements"] = [{"slot_index": 99, "seed": 1_000_099, "step": 999,
+                                               "reserve_seed": 1_000_000 + S.RESERVE_SEED_OFFSET,
+                                               "warning": "mjWARN_BADQVEL x2"}]
+    evaluation = {"kind": "evaluation", "run_id": row["run_id"], "code_commit": syn.COMMIT, "final_step": steps[-1],
+                  "final": final, "selection": selection}
+    found = _supplement(("evaluation", evaluation)).replacement_rows()
+    assert [(r["kind"], r["block"], r["slot_index"], r["warning"]) for r in found] == [
+        ("evaluation", "final", 0, "mjWARN_BADCTRL x1"), ("evaluation", f"selection [step {steps[-2]}]", 99,
+                                                           "mjWARN_BADQVEL x2")]
+    assert data.Supplement().replacement_rows() == []
 
 
 def test_a_completed_study_a_row_without_n_is_a_refusal_not_a_crash() -> None:

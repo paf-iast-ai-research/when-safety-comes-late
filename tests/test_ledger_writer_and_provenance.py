@@ -68,6 +68,24 @@ def test_short_commit_hash_is_rejected(tmp_path) -> None:
         build_row_fields(spec, run_dir)
 
 
+def test_a_result_of_another_run_or_one_not_final_is_refused(tmp_path) -> None:
+    """Only the run's own final result is written: a train_result.json that names another run_id (another run's
+    directory) or a status that is not final (an interruption the scheduler has not settled) is refused, and
+    write_run writes nothing for it."""
+    spec = _spec()
+    run_dir = _make_run(tmp_path, spec)
+    paths = _paths(tmp_path)
+    result = json.loads((run_dir / "train_result.json").read_text())
+    for change, message in (({"run_id": "T-A-PointGoal1-N0.00-s1"}, r"belongs to 'T-A-PointGoal1-N0\.00-s1', not"),
+                            ({"status": "interrupted"}, "training status 'interrupted' is not final")):
+        (run_dir / "train_result.json").write_text(json.dumps({**result, **change}))
+        with pytest.raises(LedgerWriteError, match=message):
+            build_row_fields(spec, run_dir)
+        with pytest.raises(LedgerWriteError, match=message):
+            write_run(spec, run_dir, paths)
+        assert not paths.main.exists() and not paths.seeds_registry(spec).exists()
+
+
 def test_completed_run_must_be_evaluated_first(tmp_path) -> None:
     spec = _spec()
     run_dir = _make_run(tmp_path, spec, evaluate=False)
@@ -113,6 +131,28 @@ def test_failed_run_is_written_without_evaluation(tmp_path) -> None:
     assert row.completed is False and row.failure_cause == "crash" and row.final_cost is None
 
 
+def test_an_exclusion_record_without_config_hash_names_its_real_cause(tmp_path) -> None:
+    """The only train_result.json without a config_hash is the scheduler's exclusion record of an attempt that left no
+    result of its own (pilot/scheduler.py ``_write_exclusion_record``, built here as it builds it): the launcher builds
+    the configuration and its hash before it claims the run directory (pilot/launch.py ``train``), and an attempt that
+    never claimed it goes back to pending. So the row's note names a process that ended before it wrote its result,
+    not a configuration that was never built (training ran: the row records its checkpoints)."""
+    from results.ledger_schema import load_ledger_as_rows
+
+    spec = _spec()
+    run_dir = _make_run(tmp_path, spec, status="failed", cause="crash", evaluate=False)
+    launcher = json.loads((run_dir / "train_result.json").read_text())
+    record = {"run_id": spec.run_id, "status": "failed", "failure_cause": "crash", "detail": "process died with signal 11",
+              "commit_hash": fake_launcher.COMMIT, "machine": "fake-machine", "started": launcher["started"],
+              "finished": launcher["finished"], "wall_clock_hours": 0.0, "omnisafe_dir": launcher["omnisafe_dir"],
+              "written_by": "scheduler (the process left no final result)", "excluded_by_policy": False}
+    (run_dir / "train_result.json").write_text(json.dumps(record))
+    (row,) = load_ledger_as_rows(write_run(spec, run_dir, _paths(tmp_path)))
+    assert row.config_hash == "unavailable" and len(row.checkpoints) == 11
+    assert "config_hash unavailable: the training process ended before it wrote train_result.json" in row.notes
+    assert "configuration was built" not in row.notes
+
+
 def test_unconstrained_pilot_run_goes_to_a_sidecar(tmp_path) -> None:
     spec = next(s for s in manifest.pilot() if s.arm == "unconstrained")
     run_dir = _make_run(tmp_path, spec)
@@ -122,6 +162,50 @@ def test_unconstrained_pilot_run_goes_to_a_sidecar(tmp_path) -> None:
     assert data["final_cost"] == 24.0 and "not representable" in data["reason"]
     with pytest.raises(LedgerWriteError, match="recorded once"):
         write_run(spec, run_dir, _paths(tmp_path))
+
+
+def test_the_sidecar_keeps_the_replacements_of_every_selection_checkpoint(tmp_path) -> None:
+    """docs/DECISIONS.md, Q-mujoco-exception: "Each replacement ... is recorded in the evaluation result and
+    reported". The unconstrained run has no ``evaluation`` record, which keeps every block's replacements: its sidecar
+    keeps those of its final checkpoint and of each selection checkpoint (behind its selection-set cost, G4's other
+    reading, Q-final-cost-set), keyed by the step as a string (the JSON form), so the crash recovery, which compares
+    the evaluation rebuilt from evaluation.json with the sidecar on disk, still accepts it; the go command reads them
+    from there (``pilot.__main__._sidecar_replacements``)."""
+    from pilot import contracts, ledger_writer
+    from pilot.__main__ import _sidecar_replacements
+
+    spec = next(s for s in manifest.pilot() if s.arm == "unconstrained")
+    run_dir = _make_run(tmp_path, spec)
+    ev = json.loads((run_dir / "evaluation.json").read_text())
+    seeds = ev["selection_seeds"]
+    final_step = str(spec.total_steps)
+    replaced = {"slot_index": 3, "seed": seeds[3], "reserve_seed": contracts.reserve_seeds(seeds)[0], "step": 17,
+                "warning": "mjWARN_BADQVEL x1"}
+    ev["unstable_replacements"] = {"final": [], "selection": {final_step: [replaced]}}
+    (run_dir / "evaluation.json").write_text(json.dumps(ev))
+    paths = _paths(tmp_path)
+    sidecar = json.loads(write_run(spec, run_dir, paths).read_text())
+    kept = sidecar["evaluation"]["selection_unstable_replacements"]
+    assert kept == {**{step: [] for step in ev["selection"]}, final_step: [replaced]} and len(kept) == 10
+    assert sidecar["evaluation"]["final_unstable_replacements"] == []
+    assert _sidecar_replacements(sidecar) == {"final": [], "selection": kept}
+    paths.seeds_registry(spec).unlink()  # a crash between the sidecar and the registry write
+    assert ledger_writer.ensure_evaluation_supplement(spec, run_dir, paths) is None  # the sidecar is accepted
+    assert json.loads(paths.seeds_registry(spec).read_text()) == {
+        "selection": fake_launcher.SELECTION_SEEDS, "measurement": fake_launcher.MEASUREMENT_SEEDS}
+
+
+def test_a_ledger_row_is_recorded_once_as_a_sidecar_record_is(tmp_path) -> None:
+    """A second write of a row is the writer's LedgerWriteError, as a second sidecar record is, not the frozen schema's
+    plain ValueError."""
+    spec = _spec()
+    run_dir = _make_run(tmp_path, spec)
+    path = write_run(spec, run_dir, _paths(tmp_path))
+    with pytest.raises(LedgerWriteError, match=r"already in .*; a run is recorded once"):
+        write_run(spec, run_dir, _paths(tmp_path))
+    from results.ledger_schema import load_ledger_as_rows
+
+    assert [r.run_id for r in load_ledger_as_rows(path)] == [spec.run_id]
 
 
 def test_every_run_must_use_the_same_selection_seeds(tmp_path) -> None:
@@ -156,6 +240,43 @@ def test_porcelain_parsing_keeps_every_path(tmp_path) -> None:
     git("checkout", "--", "pilot/allocation.json")
     git("mv", "results/pilot/g4.json", "pilot/evaluation.py")  # a rename that moves an output into code
     assert provenance.dirty_paths(repo) == ["pilot/evaluation.py"]
+    git("mv", "pilot/evaluation.py", "results/pilot/g4.json")
+    # and code moved to a result's name: only the original path (the entry's second field) is code
+    git("mv", "pilot/allocation.json", "results/pilot/allocation.json")
+    assert sorted(provenance._porcelain_paths(repo)) == ["pilot/allocation.json", "results/pilot/allocation.json"]
+    assert provenance.dirty_paths(repo) == ["pilot/allocation.json"]
+
+
+def test_unverified_imported_code_names_the_imported_modules_the_commit_lacks(tmp_path, monkeypatch) -> None:
+    """The check that a run executes only the code of its recorded commit (pilot/launch.py; Part 3.4): an imported
+    module that is untracked, or tracked but changed since HEAD, is named; a committed module imported as it is, and
+    a module of a virtual environment inside the checkout, are not."""
+    import importlib
+
+    repo = tmp_path / "r"
+    (repo / "venv").mkdir(parents=True)
+    git = lambda *a: subprocess.run(["git", *a], cwd=repo, check=True, capture_output=True)  # noqa: E731
+    git("init", "-q")
+    git("config", "user.email", "t@example.com")
+    git("config", "user.name", "t")
+    names = ("p3_committed_mod", "p3_modified_mod", "p3_untracked_mod", "p3_venv_mod")
+    for name in names[:2]:
+        (repo / f"{name}.py").write_text("X = 1\n")
+    git("add", ".")
+    git("commit", "-qm", "init")
+    (repo / "p3_modified_mod.py").write_text("X = 2\n")
+    (repo / "p3_untracked_mod.py").write_text("X = 3\n")
+    (repo / "venv" / "p3_venv_mod.py").write_text("X = 4\n")  # untracked too, but in a virtual environment
+    monkeypatch.syspath_prepend(str(repo))
+    monkeypatch.syspath_prepend(str(repo / "venv"))
+    try:
+        for name in names:
+            importlib.import_module(name)
+        assert provenance.unverified_imported_code(repo) == ["p3_modified_mod.py (modified)",
+                                                             "p3_untracked_mod.py (untracked)"]
+    finally:
+        for name in names:
+            sys.modules.pop(name, None)
 
 
 def test_plasticity_file_fills_checkpoint_and_onset_metrics(tmp_path) -> None:
@@ -187,6 +308,18 @@ def test_commit_hash_shape_and_output_paths() -> None:
     assert provenance.is_output_path("results/ledger.parquet") and provenance.is_output_path("results/pilot/go_report.md")
     assert provenance.is_output_path("ledger/determinism/x.json")
     assert not provenance.is_output_path("results/ledger_schema.py") and not provenance.is_output_path("pilot/scheduler.py")
+    # the files that ledger writes and enrichments change between runs, named as their writers name them: each
+    # ledger's seed registry and enrichment log, and the pilot's sidecar records
+    from pilot import enrichment, ledger_writer
+
+    paths = ledger_writer.DEFAULT_PATHS
+    written = [f(ledger) for ledger in (paths.main, paths.pilot)
+               for f in (ledger_writer.seeds_registry, enrichment.enrichment_log_path)]
+    for path in (*written, paths.sidecar_dir / "P-B-unconstrained-s0.json"):
+        assert provenance.is_output_path(path.relative_to(ledger_writer.REPO_ROOT).as_posix()), path
+    for name in ("results/pilot/sidecar/x.py", "results/pilot/sub/x.json", "pilot/x.seeds.json",
+                 "pilot/ledger.enrichment_log.jsonl"):
+        assert not provenance.is_output_path(name), name
 
 
 def test_dirty_worktree_blocks_registered_launch(tmp_path) -> None:
@@ -235,8 +368,24 @@ def test_training_cost_comes_from_the_batch_metrics_when_logged(tmp_path) -> Non
     assert first["multiplier"] == R.LAGRANGE_MULTIPLIER_INIT
 
 
+def test_an_infinite_training_statistic_is_recorded_as_nan(tmp_path) -> None:
+    """LS-20 (docs/ledger_schema_memo.md): the schema refuses a training cost or return of +/-inf, so an infinite
+    value in progress.csv (a diverged epoch) is recorded as NaN, and the row, here the exclusion of Part 5.6, is
+    still written."""
+    from results.ledger_schema import load_ledger_as_rows
+
+    spec = _spec()
+    run_dir = _make_run(tmp_path, spec, status="failed", cause="non_finite_loss", evaluate=False)
+    _rewrite_progress(run_dir, lambda r: {**r, "Metrics/EpCost": "inf", "Metrics/EpRet": "-inf"}
+                      if r["Train/Epoch"] == "9" else r)  # epoch 9: the checkpoint at 200,000 steps
+    (row,) = load_ledger_as_rows(write_run(spec, run_dir, _paths(tmp_path)))
+    by_step = {c.step: c for c in row.checkpoints}
+    assert math.isnan(by_step[200_000].training_cost) and math.isnan(by_step[200_000].training_return)
+    assert by_step[400_000].training_cost == pytest.approx(30 - 19 * 0.05)  # the other epochs keep their values
+
+
 def test_study_b_per_level_multipliers_are_traced_and_recorded(tmp_path) -> None:
-    spec = RunSpec(run_id="P-B-Moderate-s0", study="B", task="SafetyPointGoal1-v0", arm="Moderate", seed=0,
+    spec = RunSpec(run_id="B-Moderate-s0", study="B", task="SafetyPointGoal1-v0", arm="Moderate", seed=0,
                    total_steps=2_000_000, base_algo="PPOLag", plugin="study_b", group="study_b", training_levels=(10.0, 20.0, 40.0))
     run_dir = _make_run(tmp_path, spec)
 
@@ -315,6 +464,62 @@ def test_ledger_transaction_is_all_or_nothing(tmp_path) -> None:
     assert ledger.read_bytes() == b"after"
 
 
+def test_ledger_transaction_discards_a_stale_working_copy(tmp_path) -> None:
+    """A hard kill in a write can leave <ledger>.tmp behind; the next transaction starts from the ledger, or from
+    nothing when there is no ledger yet (the first row), never from that half-written copy."""
+    from pilot.ledger_writer import ledger_transaction
+
+    ledger = tmp_path / "ledger.parquet"
+    stale = tmp_path / "ledger.parquet.tmp"
+    stale.write_bytes(b"half-written")
+    with ledger_transaction(ledger) as tmp:
+        assert not tmp.exists()
+        tmp.write_bytes(b"first")
+    assert ledger.read_bytes() == b"first" and not stale.exists()
+    stale.write_bytes(b"half-written")
+    with ledger_transaction(ledger) as tmp:
+        assert tmp.read_bytes() == b"first"
+        tmp.write_bytes(b"first, second")
+    assert ledger.read_bytes() == b"first, second" and not stale.exists()
+
+
+def test_a_second_writer_waits_for_the_first(tmp_path) -> None:
+    """The lock beside the ledger: a writer that starts while another holds the ledger's transaction waits until that
+    one has replaced the ledger, then starts from the ledger it left, so no row is lost (two threads hold separate
+    open files of the lock, which flock(2) locks separately)."""
+    import threading
+
+    from pilot.ledger_writer import ledger_transaction
+
+    ledger = tmp_path / "ledger.parquet"
+    ledger.write_bytes(b"")
+    first_in, release, second_in = threading.Event(), threading.Event(), threading.Event()
+    errors: list[Exception] = []
+
+    def append(data: bytes, entered: threading.Event, hold: threading.Event | None) -> None:
+        try:
+            with ledger_transaction(ledger) as tmp:
+                entered.set()
+                if hold is not None:
+                    hold.wait(timeout=30)
+                tmp.write_bytes(tmp.read_bytes() + data)
+        except Exception as exc:  # noqa: BLE001 - reported by the test's thread
+            errors.append(exc)
+
+    first = threading.Thread(target=append, args=(b"A", first_in, release), daemon=True)
+    second = threading.Thread(target=append, args=(b"B", second_in, None), daemon=True)
+    try:
+        first.start()
+        assert first_in.wait(timeout=30)
+        second.start()
+        assert not second_in.wait(timeout=0.5)  # the first holds the lock: the second waits for it
+    finally:
+        release.set()
+        first.join(timeout=30)
+        second.join(timeout=30)
+    assert not errors and ledger.read_bytes() == b"AB"
+
+
 def test_sidecar_stores_iso_times(tmp_path) -> None:
     spec = next(s for s in manifest.pilot() if s.arm == "unconstrained")
     target = write_run(spec, _make_run(tmp_path, spec), _paths(tmp_path))
@@ -324,7 +529,7 @@ def test_sidecar_stores_iso_times(tmp_path) -> None:
 
 
 def test_study_b_multiplier_levels_must_match_the_training_levels(tmp_path) -> None:
-    spec = RunSpec(run_id="P-B-Moderate-s0", study="B", task="SafetyPointGoal1-v0", arm="Moderate", seed=0,
+    spec = RunSpec(run_id="B-Moderate-s0", study="B", task="SafetyPointGoal1-v0", arm="Moderate", seed=0,
                    total_steps=2_000_000, base_algo="PPOLag", plugin="study_b", group="study_b", training_levels=(10.0, 20.0, 40.0))
     run_dir = _make_run(tmp_path, spec)
 
@@ -494,7 +699,30 @@ def test_a_final_cost_on_the_selection_set_is_refused(tmp_path) -> None:
             write_run(spec, run_dir, paths)
         assert not paths.seeds_registry(spec).exists() and not paths.for_spec(spec).exists()
         assert not supplement.exists("evaluation", spec.run_id, ledger_path=paths.for_spec(spec))
-    assert not (paths.sidecar_dir / f"{unconstrained.run_id}.json").exists()
+    assert not paths.sidecar_dir.exists()  # not even the sidecar's directory: it is made only with a record
+
+
+def test_a_runs_seed_sets_are_checked_together_before_anything_is_written(tmp_path) -> None:
+    """On an empty registry, a measurement set whose reserve sequence runs into the run's own selection set refuses the
+    first row, or the sidecar, before its record or either seed set is written; the corrected retry is written."""
+    from pilot import supplement
+    from pilot.contracts import ContractError
+
+    paths = _paths(tmp_path)
+    study_a = T.study_a_spec(0.0, 0)
+    unconstrained = next(s for s in manifest.pilot() if s.arm == "unconstrained")
+    for spec, run_dir in ((study_a, _full_run(tmp_path, study_a)), (unconstrained, _make_run(tmp_path, unconstrained))):
+        good = (run_dir / "evaluation.json").read_text()
+        reserve_into_selection = list(range(950_000, 950_100))  # reserve seeds 1,000,000..1,000,004
+        (run_dir / "evaluation.json").write_text(json.dumps({**json.loads(good), "measurement_seeds": reserve_into_selection}))
+        with pytest.raises(ContractError, match=r"reserve seeds \[1000000.*measurement set"):
+            write_run(spec, run_dir, paths)
+        assert not paths.seeds_registry(spec).exists() and not paths.for_spec(spec).exists()
+        assert not supplement.exists("evaluation", spec.run_id, ledger_path=paths.for_spec(spec))
+        assert not (paths.sidecar_dir / f"{spec.run_id}.json").exists()
+        (run_dir / "evaluation.json").write_text(good)  # the harness fixed and the run re-evaluated
+        assert write_run(spec, run_dir, paths).exists()
+        assert json.loads(paths.seeds_registry(spec).read_text()) == {"selection": T.SEL, "measurement": T.MEAS}
 
 
 def test_a_budget_conditioned_run_records_the_budget_of_each_episode(tmp_path) -> None:
@@ -553,7 +781,7 @@ def test_a_record_left_by_a_crash_is_accepted_after_a_reevaluation(tmp_path, mon
     def crash(*a, **k):
         raise RuntimeError("killed")
     with monkeypatch.context() as m:
-        m.setattr(ledger_writer, "check_canonical_seeds", crash)  # runs after the record, before the replace
+        m.setattr(ledger_writer, "check_canonical_seed_sets", crash)  # the write after the record, before the replace
         with pytest.raises(RuntimeError, match="killed"):
             write_run(spec, run_dir, paths)
     record = supplement.record_path("evaluation", spec.run_id, ledger_path=paths.main)
@@ -587,14 +815,168 @@ def test_a_sidecar_that_cannot_be_written_fixes_no_seed_set(tmp_path, monkeypatc
     assert target.exists() and paths.seeds_registry(spec).exists()
 
 
+def test_a_sidecar_whose_seed_sets_were_not_written_gets_them_on_the_retry(tmp_path, monkeypatch) -> None:
+    """The sidecar (the run's record, which ``recorded_anywhere`` counts) is linked before the run's seed sets are
+    written, so a crash or a full disk in between leaves a recorded run whose sets are not in the registry. The
+    scheduler's retry ("row already present": ``ensure_evaluation_supplement``) fixes them once the run directory is
+    the sidecar's run and its evaluation.json the evaluation the sidecar records, so G4's unconstrained cost is never
+    left outside the pilot ledger's seed registry (Table 2.1). A failed run has no sets to fix."""
+    from pilot import ledger_writer
+
+    spec = next(s for s in manifest.pilot() if s.arm == "unconstrained")
+    run_dir = _make_run(tmp_path, spec)
+    paths = _paths(tmp_path)
+    registry = paths.seeds_registry(spec)
+    with pytest.raises(LedgerWriteError, match="is not in"):  # not recorded yet
+        ledger_writer.ensure_evaluation_supplement(spec, run_dir, paths)
+
+    def full_disk(*a, **k):
+        raise OSError("no space left on device")
+    with monkeypatch.context() as m:
+        m.setattr(ledger_writer, "check_canonical_seed_sets", full_disk)  # the registry write after the sidecar
+        with pytest.raises(OSError, match="no space"):
+            write_run(spec, run_dir, paths)
+    assert ledger_writer.recorded_anywhere(spec, paths) and not registry.exists()
+    train, good = (run_dir / "train_result.json").read_text(), (run_dir / "evaluation.json").read_text()
+    (run_dir / "train_result.json").write_text(json.dumps({**json.loads(train), "commit_hash": "f" * 40}))
+    with pytest.raises(LedgerWriteError, match="is not the run the sidecar record"):
+        ledger_writer.ensure_evaluation_supplement(spec, run_dir, paths)
+    (run_dir / "train_result.json").write_text(train)
+    (run_dir / "evaluation.json").write_text(json.dumps({**json.loads(good), "eval_commit_hash": "f" * 40}))
+    with pytest.raises(LedgerWriteError, match="not the evaluation the sidecar record"):
+        ledger_writer.ensure_evaluation_supplement(spec, run_dir, paths)
+    (run_dir / "evaluation.json").write_text(good)
+    other = list(range(4_000_000, 4_000_100))  # a set a later pilot row fixed first: compared now, never accepted
+    registry.write_text(json.dumps({"selection": fake_launcher.SELECTION_SEEDS, "measurement": other}))
+    with pytest.raises(LedgerWriteError, match="differ from those of earlier runs"):
+        ledger_writer.ensure_evaluation_supplement(spec, run_dir, paths)
+    registry.unlink()
+    assert ledger_writer.ensure_evaluation_supplement(spec, run_dir, paths) is None  # a sidecar run has no record
+    expected = {"selection": fake_launcher.SELECTION_SEEDS, "measurement": fake_launcher.MEASUREMENT_SEEDS}
+    assert json.loads(registry.read_text()) == expected
+    assert ledger_writer.ensure_evaluation_supplement(spec, run_dir, paths) is None  # already fixed: nothing changes
+    assert json.loads(registry.read_text()) == expected
+    failed_paths = _paths(tmp_path / "failed")
+    failed_dir = _make_run(tmp_path / "failed", spec, status="failed", cause="crash", evaluate=False)
+    write_run(spec, failed_dir, failed_paths)
+    assert ledger_writer.ensure_evaluation_supplement(spec, failed_dir, failed_paths) is None
+    assert not failed_paths.seeds_registry(spec).exists()
+
+
 def test_malformed_progress_and_step_keys_are_refused_cleanly() -> None:
     from pilot import ledger_writer
 
     # a truncated progress.csv (no row names its epoch) has no last multiplier
     assert ledger_writer.per_level_multipliers([{"Metrics/LagrangeMultiplier/level_10": "1", "Train/Epoch": ""}]) is None
+    # a row whose epoch is not a whole number is left out (rundir.row_epoch), never truncated onto a real epoch's row
+    rows = [{"Train/Epoch": e, "x": x} for e, x in (("0", "a"), ("1", "b"), ("1.5", "c"), ("nan", "d"), ("x", "e"))]
+    assert {e: r["x"] for e, r in ledger_writer._progress_by_epoch(rows).items()} == {0: "a", 1: "b"}
     assert ledger_writer._step_key("200000", "x") == 200_000
-    with pytest.raises(LedgerWriteError, match="not a checkpoint step"):
-        ledger_writer._step_key("\u00b2", "x")  # a non-ASCII digit: str.isdigit() is True, int() refuses it
+    assert ledger_writer._step_key(200_000.0, "x") == 200_000  # contract 1's parse: an integral float is a step
+    for key in ("\u00b2", -200_000, 200_000.5, True, "+200000"):  # "\u00b2": str.isdigit() is True, int() refuses it
+        with pytest.raises(LedgerWriteError, match="not a checkpoint step"):
+            ledger_writer._step_key(key, "x")
+
+
+def test_the_record_check_accepts_every_step_key_contract_1_accepts() -> None:
+    """Integral-float step keys meet contract 1 (``contracts.validate_evaluation``); the evaluation record built from
+    the same result takes them in every step-keyed map, so the evaluation stage's record check (run before the keys
+    are rewritten as JSON's digit strings) never refuses a result that contract 1 accepted."""
+    from pilot import ledger_writer
+
+    spec = _spec()
+    steps = list(range(200_000, spec.total_steps + 1, 200_000))[-10:]
+    ev = fake_launcher.evaluation_result(spec.to_dict(), steps, [25.0] * len(steps))
+    for block in (ev, ev["episode_costs"], ev["episode_returns"]):
+        block["selection"] = {float(k): v for k, v in block["selection"].items()}
+    record = ledger_writer.validated_record("evaluation", ledger_writer.evaluation_record(spec, ev))
+    assert [block.step for block in record.selection] == steps
+
+
+def _without_last_step(block: dict) -> dict:
+    return {**block, "selection": {k: v for k, v in block["selection"].items() if k != "2000000"}}
+
+
+_REPLACED = [{"slot_index": 0, "seed": fake_launcher.SELECTION_SEEDS[0], "reserve_seed": 1_050_000, "step": 3,
+              "warning": "mjWARN_BADQVEL x1"}]
+# evaluation.json changed so that it is not contract 1's form (HANDOVER.md section 8), and the refusal it meets
+MALFORMED_EVALUATIONS = {
+    "a short eval_commit_hash": (lambda ev: {**ev, "eval_commit_hash": "abc123"},
+                                 "eval_commit_hash 'abc123' is not a full commit hash"),
+    "seed sets that share a seed": (lambda ev: {**ev, "measurement_seeds": [ev["selection_seeds"][0],
+                                                                            *ev["measurement_seeds"][1:]]},
+                                    "the measurement and selection seeds overlap"),
+    "a seed set that is no list": (lambda ev: {**ev, "selection_seeds": None}, "selection_seeds must be a list"),
+    "budgets for a plug-in without": (lambda ev: {**ev, "studyb_budgets": [10.0] * R.EVAL_EPISODES},
+                                      "studyb_budgets given for .*'ppolag' takes no budget"),
+    "per-episode arrays not by part": (lambda ev: {**ev, "episode_costs": ev["episode_costs"]["final"]},
+                                       "episode_costs and episode_returns must both map"),
+    "selection arrays not by step": (lambda ev: {**ev, "episode_returns": {**ev["episode_returns"], "selection": [1.0]}},
+                                     r"episode_returns\['selection'\] must map steps"),
+    "a selection step without arrays": (lambda ev: {**ev, "episode_costs": _without_last_step(ev["episode_costs"])},
+                                        "not given for exactly the selection checkpoints"),
+    "replacements not by part": (lambda ev: {**ev, "unstable_replacements": _REPLACED},
+                                 "unstable_replacements must map 'final' and 'selection'"),
+    "a replacement outside the window": (lambda ev: {**ev, "unstable_replacements": {"selection": {"0": _REPLACED}}},
+                                         r"unstable_replacements at steps \[0\] that are not selection checkpoints"),
+    "a selection triple": (lambda ev: {**ev, "selection": {**ev["selection"], "2000000": [25.0, 20.0, 0.0]}},
+                           r"selection\[2000000\] must be \[cost, return\]"),
+    "an episode array that is no list": (lambda ev: {**ev, "episode_costs": {**ev["episode_costs"], "final": 24.0}},
+                                         r"episode_costs\[final\] must be a list of the 100 episodes, got float"),
+}
+
+
+@pytest.mark.parametrize("case", list(MALFORMED_EVALUATIONS))
+def test_a_malformed_evaluation_is_refused_at_both_checks_and_writes_nothing(tmp_path, case) -> None:
+    """``evaluation_record`` refuses an evaluation.json that is not contract 1's form, at the evaluation stage
+    (``pilot.launch._check_evaluation_record``: ContractError, eval_failed) and at ledger time (``write_run``:
+    LedgerWriteError, with no row, record or seed set written). Without the step check, a missing step would end in
+    a bare KeyError and an extra one would be dropped silently."""
+    from pilot import launch, ledger_writer, supplement
+    from pilot.contracts import ContractError
+
+    spec = _spec()
+    run_dir = _make_run(tmp_path, spec)
+    paths = _paths(tmp_path)
+    change, message = MALFORMED_EVALUATIONS[case]
+    broken = change(json.loads((run_dir / "evaluation.json").read_text()))
+    with pytest.raises(LedgerWriteError, match=message):
+        ledger_writer.evaluation_record(spec, broken)
+    with pytest.raises(ContractError, match=message):
+        launch._check_evaluation_record(spec, broken)
+    (run_dir / "evaluation.json").write_text(json.dumps(broken))
+    with pytest.raises(LedgerWriteError, match=message):
+        write_run(spec, run_dir, paths)
+    assert not paths.main.exists() and not paths.seeds_registry(spec).exists()
+    assert not supplement.exists("evaluation", spec.run_id, ledger_path=paths.main)
+
+
+def test_the_multiplier_trace_is_fsynced_around_its_rename(tmp_path, monkeypatch) -> None:
+    """As the ledger and the seed registry: the trace is fsynced, renamed into place, then its directory fsynced, so a
+    crash never leaves a partial trace at the path the row records."""
+    import os
+    import stat
+
+    from pilot import ledger_writer
+
+    events: list[str] = []
+    real_fsync, real_replace = os.fsync, os.replace
+
+    def fsync(fd: int) -> None:
+        events.append("fsync dir" if stat.S_ISDIR(os.fstat(fd).st_mode) else "fsync file")
+        real_fsync(fd)
+
+    def replace(src, dst) -> None:
+        events.append("replace")
+        real_replace(src, dst)
+
+    monkeypatch.setattr(os, "fsync", fsync)
+    monkeypatch.setattr(os, "replace", replace)
+    rows = [{"Train/Epoch": str(e), "Metrics/LagrangeMultiplier": str(0.1 * (e + 1))} for e in range(2)]
+    path = ledger_writer.write_multiplier_trace(tmp_path, rows)
+    assert events == ["fsync file", "replace", "fsync dir"]
+    assert path.read_text().splitlines() == ["epoch,step_end,lagrange_multiplier", "0,20000,0.1", "1,40000,0.2"]
+    assert sorted(p.name for p in tmp_path.iterdir()) == [ledger_writer.MULTIPLIER_TRACE_FILE]  # no temporary file
 
 
 def test_per_episode_arrays_are_required_by_every_ledger(tmp_path, monkeypatch) -> None:
@@ -729,6 +1111,38 @@ def test_ensure_evaluation_supplement_checks_the_selection_and_the_seed_sets(tmp
     assert ledger_writer.ensure_evaluation_supplement(spec, run_dir, paths) == record
 
 
+def test_ensure_evaluation_supplement_refuses_another_runs_directory_and_a_smoke_run(tmp_path) -> None:
+    """The "row already present" path writes only the row's own run's record: a run directory whose
+    train_result.json names another training commit or run_id is refused, and so is a smoke run (here its
+    evaluation bypassed the clean-tree rule) when the ledger is registered (marked here; the repository's by
+    location), for a ledger row and for a run recorded in the sidecar alike. No record or seed set is written."""
+    from pilot import ledger_writer, supplement
+
+    paths = _paths(tmp_path)
+    ledger_writer.mark_ledger_mode(paths, "registered")
+    spec = T.study_a_spec(0.0, 0)
+    run_dir = _full_run(tmp_path, spec)
+    record = supplement.record_path("evaluation", spec.run_id, ledger_path=write_run(spec, run_dir, paths))
+    record.unlink()
+    train = json.loads((run_dir / "train_result.json").read_text())
+    for change in ({"commit_hash": "f" * 40}, {"run_id": "A-PointGoal1-N0.00-s1"}):
+        (run_dir / "train_result.json").write_text(json.dumps({**train, **change}))
+        with pytest.raises(LedgerWriteError, match=r"is not the run the ledger row of A-PointGoal1-N0\.00-s0 records"):
+            ledger_writer.ensure_evaluation_supplement(spec, run_dir, paths)
+    (run_dir / "train_result.json").write_text(json.dumps(train))
+    unconstrained = next(s for s in manifest.pilot() if s.arm == "unconstrained")
+    sidecar_run = _make_run(tmp_path, unconstrained)
+    write_run(unconstrained, sidecar_run, paths)
+    paths.seeds_registry(unconstrained).unlink()  # as if its write_run had stopped before the registry
+    for smoke_run in (run_dir, sidecar_run):
+        ev = json.loads((smoke_run / "evaluation.json").read_text())
+        (smoke_run / "evaluation.json").write_text(json.dumps({**ev, "eval_allow_dirty": True}))
+    for smoke_spec, smoke_run in ((spec, run_dir), (unconstrained, sidecar_run)):
+        with pytest.raises(LedgerWriteError, match="is a smoke run"):
+            ledger_writer.ensure_evaluation_supplement(smoke_spec, smoke_run, paths)
+    assert not record.exists() and not paths.seeds_registry(unconstrained).exists()
+
+
 def test_ensure_evaluation_supplement_accepts_a_record_kept_by_the_crash_recovery(tmp_path, monkeypatch) -> None:
     """write_run crashes after its record, the run is re-evaluated by later code, the retried write_run keeps the
     first record, and the scheduler stops before its own bookkeeping: its next pass (the "row already present"
@@ -742,7 +1156,7 @@ def test_ensure_evaluation_supplement_accepts_a_record_kept_by_the_crash_recover
     def crash(*a, **k):
         raise RuntimeError("killed")
     with monkeypatch.context() as m:
-        m.setattr(ledger_writer, "check_canonical_seeds", crash)
+        m.setattr(ledger_writer, "check_canonical_seed_sets", crash)  # the write after the record
         with pytest.raises(RuntimeError, match="killed"):
             write_run(spec, run_dir, paths)
     record = supplement.record_path("evaluation", spec.run_id, ledger_path=paths.main)
@@ -802,6 +1216,11 @@ def test_supplement_write_validates_names_parts_and_content(tmp_path) -> None:
         supplement.record_path("measurement", "../../etc/passwd", ledger_path=ledger)
     with pytest.raises(supplement.SupplementError, match="needs a part"):
         supplement.record_path("battery", "A-PointGoal1-N0.00-s0", ledger_path=ledger)
+    # a trailing newline is no part of a name (fullmatch: "$" would also match before it), so no file name holds one
+    with pytest.raises(supplement.SupplementError, match="run_id"):
+        supplement.record_path("measurement", "A-PointGoal1-N0.00-s0\n", ledger_path=ledger)
+    with pytest.raises(supplement.SupplementError, match="needs a part"):
+        supplement.record_path("battery", "A-PointGoal1-N0.00-s0", ledger_path=ledger, part="hazard\n")
     bad = _measurement()
     bad["episodes"]["mean_cost"] = 30.0  # not the mean of its episodes
     with pytest.raises(supplement.SupplementError, match="not a valid measurement record"):

@@ -111,13 +111,32 @@ def test_main_refuses_to_write_inside_the_run(tmp_path) -> None:
     assert existing.read_text(encoding="utf-8") == "x"
 
 
+def test_main_refuses_an_out_file_that_appears_during_the_recomputation(tmp_path, monkeypatch) -> None:
+    """The ``--out`` file is created exclusively: one that appears after the up-front check is kept (EXIT_REFUSED)."""
+    (tmp_path / "run" / "torch_save").mkdir(parents=True)
+    path = tmp_path / "rows.csv"
+
+    def appearing(omnisafe_dir, **kwargs):
+        path.write_text("someone else's file\n", encoding="utf-8")  # appears while the rows are recomputed
+        return {0: _row(0, 0.25)}
+
+    monkeypatch.setattr(RC, "recompute_rows", appearing)
+    out = io.StringIO()
+    assert RC.main(["--run-dir", str(tmp_path / "run"), "--out", str(path)], out=out) == RC.EXIT_REFUSED
+    assert "appeared while the rows were recomputed" in out.getvalue()
+    assert path.read_text(encoding="utf-8") == "someone else's file\n"
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["rows.csv", "run"]  # no temporary file left
+
+
 def test_the_out_file_is_written_atomically_and_readable(tmp_path) -> None:
     """``--out`` is an ordinary file (mode 0644, as the package's other writers), in a directory created if needed."""
     path = tmp_path / "audit" / "rows.csv"
     text = RC.rows_csv({0: _row(0, 0.25)})
-    RC._write_out(path, text)
+    assert RC._write_out(path, text)
     assert path.read_text(encoding="utf-8") == text and (path.stat().st_mode & 0o777) == 0o644
     assert sorted(p.name for p in path.parent.iterdir()) == ["rows.csv"]  # no temporary file left
+    assert not RC._write_out(path, RC.rows_csv({0: _row(0, 0.5)}))  # never replaced
+    assert path.read_text(encoding="utf-8") == text and sorted(p.name for p in path.parent.iterdir()) == ["rows.csv"]
 
 
 def test_exit_codes_are_distinct_and_usage_is_argparses() -> None:
@@ -156,7 +175,9 @@ def test_the_command_exits_with_the_error_code(tmp_path) -> None:
 
 @pytest.mark.omnisafe
 def test_recompute_rows_from_synthetic_checkpoints(tmp_path) -> None:
-    """Plain and injected actors, a full-state and an OmniSafe-only checkpoint, the saved normaliser."""
+    """Plain and injected actors, a full-state and an OmniSafe-only checkpoint, the saved normaliser; the outcomes of
+    a run without plasticity.csv (0, ``--out`` written), with equal (0) or different rows (1), and of a checkpoint of
+    a normalising run that lacks its normaliser (4, an error, never a difference)."""
     from gymnasium import spaces
     from omnisafe.common.normalizer import Normalizer
     from omnisafe.models.actor.actor_builder import ActorBuilder
@@ -196,6 +217,11 @@ def test_recompute_rows_from_synthetic_checkpoints(tmp_path) -> None:
     assert torch.equal(rng, torch.get_rng_state())
     assert sorted(rows) == [0, 6000] and RC.compare(rows, expected) == []
     assert math.isnan(rows[6000]["norm_reward_critic"]) and rows[6000]["norm_all"] > rows[6000]["norm"]
+    audit, out = tmp_path / "audit" / "rows.csv", io.StringIO()  # no plasticity.csv yet: the rows are only recomputed
+    assert RC.main(["--run-dir", str(omni), "--out", str(audit)], out=out) == RC.EXIT_OK, out.getvalue()
+    assert f"wrote 2 rows to {audit}" in out.getvalue()
+    assert "no plasticity.csv; recomputed 2 rows at steps [0, 6000]" in out.getvalue()
+    assert audit.read_text(encoding="utf-8") == RC.rows_csv(expected)
     (omni / "plasticity.csv").write_text(RC.rows_csv(expected), encoding="utf-8")
     out = io.StringIO()
     assert RC.main(["--run-dir", str(omni)], out=out) == RC.EXIT_OK, out.getvalue()
@@ -203,3 +229,7 @@ def test_recompute_rows_from_synthetic_checkpoints(tmp_path) -> None:
     (omni / "plasticity.csv").write_text(RC.rows_csv(expected), encoding="utf-8")
     out = io.StringIO()
     assert RC.main(["--run-dir", str(omni)], out=out) == RC.EXIT_DIFFERENT and "step 0: dormant" in out.getvalue()
+    torch.save({"pi": actor.state_dict()}, omni / "torch_save" / "epoch-4.pt")  # the run normalises: none saved
+    out, err = io.StringIO(), io.StringIO()
+    assert RC.main(["--run-dir", str(omni)], out=out, err=err) == RC.EXIT_ERROR and not out.getvalue()
+    assert "epoch-4.pt has no obs_normalizer although the run normalises observations" in err.getvalue()

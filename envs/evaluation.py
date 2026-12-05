@@ -51,9 +51,9 @@ only): ``selection_seeds``, ``measurement_seeds``, ``load_policy``, ``Policy``, 
 ``CheckpointInvalid`` and ``training_budget_schedule`` (Q-studyb-eval's answer for the selection-set
 and final costs of a budget-conditioned run, so that contract 6 and Role 5's
 ``studyb.evaluation.evaluate_run`` give one cost for one checkpoint). ``studyb.evaluation`` also
-calls the private helpers ``_read_config``, ``_check_config``, ``_checked``, ``_short`` and
-``_harness_record`` (which records ``HARNESS_VERSION``), so they are de facto shared API: change
-them together with it.
+calls the private helpers ``_run_spec``, ``_read_config``, ``_check_config``, ``_checked``,
+``_short`` and ``_harness_record`` (which records ``HARNESS_VERSION``), so they are de facto shared
+API: change them together with it.
 
 How (harness spec, sections 0 and 4 to 7; HANDOVER.md section 8):
 
@@ -100,8 +100,9 @@ before the call's first episode (every checkpoint a call needs is loaded and che
   relaunched at every scheduler start.
 
 More than ``MAX_UNSTABLE_EPISODES`` unstable episodes in one evaluation call fail it
-(``MujocoInstabilityError``; see below), and so does an unstable episode of seeds outside the
-canonical sets, which have no reserve sequence. Nothing unstable is turned into a number.
+(``MujocoInstabilityError``; see below), and so does an unstable episode of seeds that no single
+canonical set holds, which have no reserve sequence (``reserve_seeds``). Nothing unstable is turned
+into a number.
 
 Questions of the amendment log (configs/registered.py PENDING, answered in Table 9.1; HANDOVER.md
 section 9):
@@ -170,7 +171,7 @@ import os
 import statistics
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, Iterator, Mapping, Sequence
+from typing import Any, Iterable, Iterator, Mapping, Sequence, Sized
 
 import numpy as np
 import torch
@@ -327,9 +328,10 @@ class MujocoInstabilityError(RuntimeError):
 
     Such an episode is never scored: ``run_episodes`` replaces it by a reserve episode (Table 9.1)
     and raises this error only when an evaluation call has more than ``MAX_UNSTABLE_EPISODES``
-    unstable episodes, or one on seeds outside the canonical sets (``reserve_seeds``). ``unstable``
-    then lists the call's earlier unstable episodes, those already replaced (empty when the seeds
-    have no reserve); ``seed``, ``step`` and ``warning`` name the episode that failed the call.
+    unstable episodes, or one on seeds that no single canonical set holds (``reserve_seeds``: a test's
+    seeds, or seeds of two sets). ``unstable`` then lists the call's earlier unstable episodes, those
+    already replaced (empty when the seeds have no reserve); ``seed``, ``step`` and ``warning`` name
+    the episode that failed the call.
     Evaluation is deterministic, so the checkpoint fails the same way again: the evaluation stage
     fails (exit 1, ``eval_failed``) and is held for the group. An evaluation failure is not a
     registered exclusion cause (Part 5.6 box): the run is kept.
@@ -428,8 +430,8 @@ def _whole(value: Any, what: str) -> int:
 
 def _seed_list(seeds: Sequence[int], what: str = "episode seed") -> list[int]:
     """``seeds`` as ints, each a non-negative integer below 2**32; ``what`` names them in errors."""
-    if isinstance(seeds, (str, bytes)):
-        raise ValueError(f"seeds must be a sequence of integers, got {seeds!r}")
+    if isinstance(seeds, (str, bytes)) or not isinstance(seeds, Iterable):
+        raise ValueError(f"{what}s must be a sequence of integers, got {seeds!r}")
     out = [_whole(s, f"{'an' if what[0] in 'aeiou' else 'a'} {what}") for s in seeds]
     too_large = [s for s in out if s >= SEED_LIMIT]
     if too_large:
@@ -512,7 +514,7 @@ def frozen_normalizer(state: Mapping[str, torch.Tensor]) -> Any:
 
 
 # ---------------------------------------------------------------------------------------------
-# Loading a policy (harness spec 7.3; HANDOVER.md section 8)
+# Episode results (Table 2.1; Q-mujoco-exception)
 # ---------------------------------------------------------------------------------------------
 
 
@@ -548,6 +550,11 @@ class EpisodeResult:
     length: int
     budget: float | None = None
     replaced: tuple[Replacement, ...] = ()
+
+
+# ---------------------------------------------------------------------------------------------
+# Loading a policy (harness spec 7.3; HANDOVER.md section 8)
+# ---------------------------------------------------------------------------------------------
 
 
 @dataclass(frozen=True, eq=False)
@@ -729,7 +736,10 @@ def _build_actor(cfg: Mapping[str, Any], in_dim: int, act_dim: int, pi: Mapping[
 
     Its ``InterventionError`` (a ``RunRefused``, which suits the training plug-ins that Role 3 wrote
     it for) says that the checkpoint's actor state does not load into the actor the run's
-    config.json describes: here a problem of the run's saved output, so ``CheckpointInvalid``.
+    config.json describes: here a problem of the run's saved output, so ``CheckpointInvalid``. A
+    ``metrics`` module that cannot be found (``ModuleNotFoundError``) is ``PluginUnavailableError``,
+    as the launcher classifies a missing repository module (unavailable, exit 4; HANDOVER.md
+    section 8), with the import error in its message; a missing library raises its own error.
     """
     try:
         from metrics.interventions import InterventionError, build_actor
@@ -738,8 +748,8 @@ def _build_actor(cfg: Mapping[str, Any], in_dim: int, act_dim: int, pi: Mapping[
             from pilot.algorithms import PluginUnavailableError
 
             raise PluginUnavailableError(
-                "the evaluation harness builds actors with metrics.interventions.build_actor, provided by "
-                "Metrics and interventions (Role 3), which is not in the repository yet"
+                "the evaluation harness builds actors with metrics.interventions.build_actor (Metrics and "
+                f"interventions, Role 3), which cannot be imported: {exc}"
             ) from exc
         raise
     try:
@@ -766,7 +776,8 @@ def load_policy(omnisafe_dir: str | Path, step: int, spec: Mapping[str, Any] | R
 
     ``EvaluationRefused`` for a problem of the spec, the run's configuration or the arguments (a spec
     that does not describe the run, a budget input the spec's plug-in does not have, a normaliser
-    covering the budget feature, a step off the epoch grid or beyond the run's total);
+    covering the budget feature, a step off the epoch grid or beyond the run's total: the spec's or,
+    without one, config.json's ``train_cfgs.total_steps``);
     ``CheckpointInvalid`` (a failure, not a refusal) when the checkpoint file is missing, cannot be
     read (``CheckpointUnreadable``) or holds contents that do not fit the run's own config.json.
     """
@@ -776,12 +787,15 @@ def load_policy(omnisafe_dir: str | Path, step: int, spec: Mapping[str, Any] | R
     cfg = _read_config(directory)
     _check_config(cfg, directory, run)
     _check_model_cfgs(cfg, directory)
-    total = None if run is None else run.total_steps
+    # the run's total bounds the step: the spec's (checked equal to config.json's), else config.json's own if it has one
+    total = run.total_steps if run is not None else _section(cfg, "train_cfgs").get("total_steps")
+    total = None if isinstance(total, bool) or not isinstance(total, numbers.Integral) else int(total)
     step, path = _checkpoint_path(directory, step, _steps_per_epoch(cfg, directory), total)
     try:
         ck = torch.load(path, map_location="cpu", weights_only=True)  # contract 3: tensors and plain data only
     except Exception as exc:  # noqa: BLE001 - every unreadable file alike (a text file raises KeyError, a
-        # truncated one OSError, garbage UnpicklingError): one class, so one scheduler outcome (eval_failed)
+        # truncated one RuntimeError, an empty one EOFError, garbage UnpicklingError): one class, so one scheduler
+        # outcome (eval_failed)
         raise CheckpointUnreadable(f"{path} cannot be loaded with torch.load(weights_only=True): "
                                    f"{type(exc).__name__}: {exc}") from exc
     pi = ck.get("pi") if isinstance(ck, Mapping) else None
@@ -1168,7 +1182,7 @@ class EvalEnv:
         is rebuilt at every reset (sg/world.py:425-426; goal and button resampling only move the
         goal, sg/bases/base_task.py:324-339, sg/tasks/button/button_level0.py:68-75), so the
         counters belong to this episode. About 4 microseconds a step (measured in this work
-        package), against 2.62 s per 1,000-step episode (spec section 0).
+        package), against 2.62 s per 1,000-step episode (harness spec section 0).
         """
         warning = self.task.data.warning
         found = [f"{name} x{warning[index].number}" for name, index in self._instability_warnings if warning[index].number]
@@ -1247,7 +1261,7 @@ def _budget_list(policy: Any, budgets: Sequence[float] | None, n: int) -> list[f
     if policy.budget_conditioned:
         if budgets is None:
             raise ValueError("a budget-conditioned policy needs one budget per episode (Table 2.5 'Budget conditioning')")
-        if isinstance(budgets, (str, bytes)) or len(budgets) != n:
+        if isinstance(budgets, (str, bytes)) or not isinstance(budgets, Sized) or len(budgets) != n:
             raise ValueError(f"{n} episodes need {n} budgets, got {budgets!r}")
         return [_finite_budget(b) for b in budgets]
     if budgets is not None:
@@ -1259,7 +1273,7 @@ def _layout_list(hazard_layout_seed: Any, n: int) -> list[int]:
     """One hazard layout seed per episode, from one seed for all or one per episode."""
     if hazard_layout_seed is None:
         raise ValueError("the hazard condition needs hazard_layout_seed (one seed, or one per episode)")
-    if isinstance(hazard_layout_seed, numbers.Integral) and not isinstance(hazard_layout_seed, (bool, np.bool_)):
+    if not isinstance(hazard_layout_seed, Iterable):  # one seed for all (a bool or a float is refused as one)
         return _seed_list([hazard_layout_seed], "hazard layout seed") * n
     layouts = _seed_list(hazard_layout_seed, "hazard layout seed")
     if len(layouts) != n:
@@ -1292,7 +1306,7 @@ def run_episodes(policy: Policy, seeds: Sequence[int], *, task: str | None = Non
     seed it ran and its replacements (``EpisodeResult.replaced``; ``unstable_replacements``); the
     episodes stay in the order of ``seeds``. Every unstable episode, planned or reserve, counts
     toward ``MAX_UNSTABLE_EPISODES``: one more fails the call (``MujocoInstabilityError``, held for
-    the group), and so does any unstable episode of seeds that no canonical set holds (no reserve).
+    the group), and so does any unstable episode of seeds that no single canonical set holds (no reserve).
 
     Builds one evaluation environment for the call (and, for the hazard condition, one unpinned env
     that draws the layouts), and caches nothing beyond the call.
@@ -1355,8 +1369,8 @@ def _scored_episode(env: EvalEnv, actor: torch.nn.Module, seed: int, budget: flo
         except MujocoInstabilityError as exc:
             if not reserve:
                 raise MujocoInstabilityError(
-                    f"{exc}. Seed {current} belongs to no canonical evaluation set (reserve_seeds), so the episode has "
-                    "no reserve and the evaluation fails",
+                    f"{exc}. The call's seeds lie in no single canonical evaluation set (reserve_seeds), so an unstable "
+                    "episode has no reserve and the evaluation fails",
                     seed=exc.seed, step=exc.step, warning=exc.warning,
                 ) from exc
             if len(unstable) >= MAX_UNSTABLE_EPISODES:  # reserve holds MAX_UNSTABLE_EPISODES seeds

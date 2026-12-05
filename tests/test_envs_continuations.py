@@ -10,7 +10,8 @@
 * The normaliser mapping: shared statistics copied; a target-only dimension keeps variance 1 after
   OmniSafe's next push (envs/continuations.py).
 * The continuation specs of ``pilot.manifest.battery_continuation`` pass; every other spec and every
-  configuration problem is refused with ``RunRefused`` before anything is built.
+  configuration problem is refused with ``RunRefused`` before anything is built; ``_init`` refuses,
+  naming the run, a transfer map that does not fit the run and a parent the launcher did not resolve.
 """
 
 from __future__ import annotations
@@ -601,3 +602,35 @@ def test_continuation_cfgs_without_the_factorys_settings_are_refused(condition, 
                                     if condition == "finetune" else None)
     with pytest.raises(RunRefused, match=f"^{spec.run_id}: continuation_cfgs"):
         algo._continuation_settings()
+
+
+@pytest.mark.parametrize("damage", ["map not a transfer map", "map of the reverse pair", "observation size",
+                                    "parent not resolved"])
+def test_init_refuses_a_transfer_map_or_parent_that_does_not_fit_the_run(monkeypatch, damage) -> None:
+    """``ContinuationMixin._init`` ties the transfer map to the run (its tasks and the environment's observation
+    size) and needs the launcher's record of the parent: RunRefused naming the run, never another exception.
+    OmniSafe's own ``PPOLag._init`` (buffer, multiplier) is not needed for these checks and is skipped."""
+    from types import SimpleNamespace
+
+    from omnisafe.algorithms.on_policy.naive_lagrange.ppo_lag import PPOLag
+
+    parent = _parents()[0]
+    spec = manifest.battery_continuation(parent, _row(parent), "transfer")
+    tmap = C.transfer_map(parent.task, spec.task)
+    settings = {"condition": "transfer", "parent_run_id": parent.run_id, "parent_step": PARENT_STEP,
+                "source_task": parent.task, "target_task": spec.task, "multiplier": {"rule": "x"},
+                "transfer_map": tmap.to_dict()}
+    obs_dim, reason = tmap.target_dim, "the launcher resolved no parent"
+    if damage == "map not a transfer map":
+        settings["transfer_map"], reason = {**tmap.to_dict(), "shared": ["goal_lidar"]}, "derived fields disagree"
+    elif damage == "map of the reverse pair":
+        settings["transfer_map"], reason = C.transfer_map(spec.task, parent.task).to_dict(), "does not fit this run"
+    elif damage == "observation size":
+        obs_dim, reason = tmap.source_dim, "does not fit this run"
+    monkeypatch.setattr(PPOLag, "_init", lambda self: None)
+    algo = object.__new__(C.TransferPPOLag)
+    algo._continuation_spec = spec
+    algo._cfgs = {"continuation_cfgs": settings, "pilot_cfgs": {"dependencies": {}}}
+    algo._env = SimpleNamespace(observation_space=SimpleNamespace(shape=(obs_dim,)))
+    with pytest.raises(RunRefused, match=f"^{spec.run_id}: .*{reason}"):
+        algo._init()

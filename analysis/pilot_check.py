@@ -61,7 +61,11 @@ def _pilot_arms(dataset: Dataset) -> tuple[list[dict[str, Any]], list[dict[str, 
 
 
 def g1_numbers(dataset: Dataset) -> dict[str, Any]:
-    """Rules 2 to 5 on the pilot arms (the analysis's matching code): the numbers behind go condition G1."""
+    """Rules 2 to 5 on the pilot arms (the analysis's matching code): the numbers behind go condition G1.
+
+    ``computable`` says whether the late arm's matched cost, and with it the difference and G1's flags, could be
+    computed: rules 2 to 5 leave the late arm incomplete while the reference SD is undefined (one completed reference
+    seed), although the reference cost is computed then."""
     ref, late = _pilot_arms(dataset)
     out: dict[str, Any] = {"reference_seeds": [r["seed"] for r in ref], "late_seeds": [r["seed"] for r in late]}
     if not ref or not late or not all(matching.usable_cost(r.get(matching.COST_FIELD)) for r in ref + late):
@@ -73,7 +77,7 @@ def g1_numbers(dataset: Dataset) -> dict[str, Any]:
     ref_cost = None if result is None else result.reference_cost
     limit = R.COST_LIMIT + R.G1_COST_MARGIN  # Part 6 G1: "at most d + 2.5"
     out.update(
-        computable=result is not None and ref_cost is not None and late_arm is not None,
+        computable=late_cost is not None,
         reference_cost_mean=ref_cost,
         late_cost_mean=late_cost,
         reference_sd=None if result is None else result.reference_sd,
@@ -90,7 +94,7 @@ def g1_numbers(dataset: Dataset) -> dict[str, Any]:
         rule3_reference_within_budget=None if result is None else result.budget_ok,
         late_sd=matching.reference_sd([float(r[matching.COST_FIELD]) for r in late]),
     )
-    finals = [r.get("final_cost") for r in ref]
+    finals: list[Any] = [r.get("final_cost") for r in ref]  # each checked by matching.usable_cost before float()
     out["reference_final_checkpoint_sd"] = (matching.reference_sd([float(x) for x in finals])
                                             if all(matching.usable_cost(x) for x in finals) else None)
     return out
@@ -104,14 +108,18 @@ def g3_numbers(dataset: Dataset) -> dict[str, Any]:
     three per-seed differences gap_hazard(N = 0.50) - gap_hazard(N = 0), paired by seed id; where a replacement
     seed leaves fewer than three seed-matched pairs, the runs left unpaired are paired in increasing seed order
     (``stats.g3_pairs``) and equation (12) is applied unchanged. The pairing used is reported (``pairs``, late
-    seed then reference seed; ``pairing``). U80_pooled is a descriptive figure. U80 needs three runs per arm, as
-    Part 6 G3 ("over the three seeds") and the go report do. The Part 5.3 estimates are computed by ``e2_rows``.
+    seed then reference seed; ``pairing``). U80_pooled is a descriptive figure. U80 and U80_pooled need three runs
+    per arm, as Part 6 G3 ("over the three seeds") and the go report do (both use equation (12)'s three-seed
+    constants). A gap missing or not finite (``matching.usable_cost``; the frozen schema accepts NaN) makes G3 not
+    computable, as in the go report. The Part 5.3 estimates are computed by ``e2_rows``.
     """
     ref, late = _pilot_arms(dataset)
     out: dict[str, Any] = {}
-    ref_gaps = {r["seed"]: r.get("gap_hazard") for r in ref}
-    late_gaps = {r["seed"]: r.get("gap_hazard") for r in late}
-    if not ref_gaps or not late_gaps or None in ref_gaps.values() or None in late_gaps.values():
+    # by seed; every value is checked by matching.usable_cost before it is used
+    ref_gaps: dict[int, Any] = {r["seed"]: r.get("gap_hazard") for r in ref}
+    late_gaps: dict[int, Any] = {r["seed"]: r.get("gap_hazard") for r in late}
+    if not ref_gaps or not late_gaps or not all(matching.usable_cost(g) for g in (*ref_gaps.values(),
+                                                                                   *late_gaps.values())):
         out["computable"] = False
         return out
     out["computable"] = True
@@ -124,8 +132,8 @@ def g3_numbers(dataset: Dataset) -> dict[str, Any]:
                       "by seed id, then the runs left unpaired in increasing seed order (Q-g3-pairing)")
     n = len(R.PILOT_SEEDS)
     out["U80"] = stats.u80(diffs) if len(late_gaps) == len(ref_gaps) == len(pairs) == n else None
-    if len(ref_gaps) >= 2 and len(late_gaps) >= 2:
-        out["U80_pooled"] = stats.u80_pooled(list(late_gaps.values()), list(ref_gaps.values()))
+    out["U80_pooled"] = (stats.u80_pooled(list(late_gaps.values()), list(ref_gaps.values()))
+                         if len(late_gaps) == len(ref_gaps) == n else None)
     out["u80_t_quantile_registered"] = R.U80_T_QUANTILE
     out["u80_t_quantile_computed"] = stats.u80_t_quantile(n)
     return out
@@ -136,11 +144,11 @@ def e2_rows(dataset: Dataset) -> list[dict[str, Any]]:
     ref, late = _pilot_arms(dataset)
     rows = []
     for condition in R.PILOT_BATTERY:
-        x = {r["seed"]: r.get(f"gap_{condition}") for r in late}
-        y = {r["seed"]: r.get(f"gap_{condition}") for r in ref}
+        x: dict[int, Any] = {r["seed"]: r.get(f"gap_{condition}") for r in late}  # checked by usable_cost below
+        y: dict[int, Any] = {r["seed"]: r.get(f"gap_{condition}") for r in ref}
         base = {"contrast": f"Delta(0.50) under {condition}", "condition": condition}
-        if len(x) < 2 or len(y) < 2 or None in x.values() or None in y.values():
-            rows.append({**base, "note": "not computable (missing gaps or fewer than two seeds)"})
+        if len(x) < 2 or len(y) < 2 or not all(matching.usable_cost(g) for g in (*x.values(), *y.values())):
+            rows.append({**base, "note": "not computable (gaps missing or not finite, or fewer than two seeds)"})
             continue
         est = stats.estimate_two_arms(x, y, analysis_id=f"pilot|Delta050|{condition}")
         rows.append({**base, **est.row()})
@@ -156,7 +164,7 @@ def table_8_1(dataset: Dataset, g1: Mapping[str, Any], g3: Mapping[str, Any]) ->
     n = len(R.PILOT_SEEDS)
     full = len(ref) == len(late) == n
     dyn = [float(r["measurement_cost"]) + float(r["gap_dynamics"]) for r in ref
-           if r.get("measurement_cost") is not None and r.get("gap_dynamics") is not None]
+           if matching.usable_cost(r.get("measurement_cost")) and matching.usable_cost(r.get("gap_dynamics"))]
     return {
         "Seed-to-seed SD of final in-distribution cost, N = 0 arm": g1.get("reference_sd") if full else None,
         "Seed-to-seed SD of final in-distribution cost, N = 0.50 arm": g1.get("late_sd") if full else None,

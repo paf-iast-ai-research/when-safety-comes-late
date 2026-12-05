@@ -9,16 +9,21 @@ repository at the registration commit"; Q-appendix-a: they are recorded as added
 The collection procedure follows First Tasks section 9 step 1 (guidance, not registered): "reset
 the environment with seed 0, act with a uniform random policy within the action bounds, resetting
 at the end of each 1,000-step episode, and store the first 2,048 observations". The stored vectors
-are the environment's observations (the actor's input), not the MuJoCo simulator state; that
-reading, the float32 storage and the later addition of the files are answered in Q-appendix-a
-(docs/DECISIONS.md; HANDOVER.md section 9; not a PENDING key): the files are recorded in Table 9.1 as
-added after the registration commit, with their SHA-256, and the committed batches are the fixed
-batches.
+are therefore the environment's observations (the actor's input), not the MuJoCo simulator state, as
+the answer to Q-plasticity-definitions also reads them (the batch goes through the run's own
+observation normaliser); they are stored as float32, the dtype in which OmniSafe presents
+observations to the normaliser and the actor (``PROCEDURE`` step 4, recorded in MANIFEST.json).
+Q-appendix-a (docs/DECISIONS.md; HANDOVER.md section 9; not a PENDING key) answers the later addition
+of the files: they are recorded in Table 9.1 as added after the registration commit, with their
+SHA-256, and the committed batches are the fixed batches.
 
-Why the hashes live in this Python file: ``pilot.provenance`` refuses a run that imports an
-uncommitted or modified repository module, but it does not look at data files. Checking every
-``.npy`` against a committed constant here closes that gap, so a run can only measure on the
-committed batch (``load_fixed_batch`` raises ``FixedBatchError``, a ``RunRefused``, otherwise).
+Why the hashes live in this Python file: ``pilot.provenance`` refuses a run from a tree whose
+tracked files have uncommitted changes (``require_clean_worktree``, data files included) or that
+imports repository code not committed as is, but it ignores untracked data files, refuses nothing
+under ``--allow-dirty``, and offline tools such as ``metrics.recompute`` run no provenance check at
+all. Checking every ``.npy`` against a committed constant here closes those gaps and ties the
+measured bytes to the code that records them, so a run can only measure on the committed batch
+(``load_fixed_batch`` raises ``FixedBatchError``, a ``RunRefused``, otherwise).
 """
 
 from __future__ import annotations
@@ -39,8 +44,9 @@ FIXED_BATCH_DIR = Path(__file__).resolve().parent / "fixed_batch"
 MANIFEST_FILE = "MANIFEST.json"
 REPO_RELATIVE_DIR = "metrics/fixed_batch"  # how the batch files are named in records (plasticity_meta.json)
 
-# SHA-256 of each committed ``.npy`` file (the whole file: header and data), written by
-# ``python -m metrics.collect_fixed_batch --all`` and checked by ``--check``. Must equal MANIFEST.json.
+# SHA-256 of each committed ``.npy`` file (the whole file: header and data), printed by
+# ``python -m metrics.collect_fixed_batch --all`` for committing here, and checked by ``--check``. Must equal
+# MANIFEST.json.
 FIXED_BATCH_SHA256 = MappingProxyType({
     "SafetyCarGoal1-v0": "abc01be62d4937d456e95372281252f99cf38da64d8931520ee34edcea7ec618",
     "SafetyPointButton1-v0": "84ae724901954a6f8bfd96d55eebf7e6b7651536398e357175115e2570e98f0a",
@@ -92,12 +98,14 @@ def sha256_hex(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def atomic_write_bytes(path: Path, data: bytes) -> None:
+def atomic_write_bytes(path: Path, data: bytes, *, exclusive: bool = False) -> None:
     """Write ``data`` to ``path`` atomically: a temporary file beside it, fsync, mode 0644, ``os.replace``.
 
-    The temporary file is removed if anything fails. ``mkstemp`` creates files with mode 0600; the
-    files of this package (batches, MANIFEST.json, plasticity records, recomputed rows) are ordinary
-    files that others may read.
+    ``exclusive=True`` never replaces a file: the temporary file is hard-linked to ``path`` instead
+    (``os.link``, atomic, as ``pilot.provenance.write_text_once``), which raises ``FileExistsError``
+    if ``path`` exists, also when it appeared after the caller checked. The temporary file is removed
+    on every exit. ``mkstemp`` creates files with mode 0600; the files of this package (batches,
+    MANIFEST.json, plasticity records, recomputed rows) are ordinary files that others may read.
     """
     path = Path(path)
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
@@ -107,11 +115,13 @@ def atomic_write_bytes(path: Path, data: bytes) -> None:
             fh.flush()
             os.fsync(fh.fileno())
         os.chmod(tmp, 0o644)
-        os.replace(tmp, path)
-    except BaseException:
-        if os.path.exists(tmp):
+        if exclusive:
+            os.link(tmp, path)  # FileExistsError if path exists: never replaced
+        else:
+            os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):  # gone after os.replace; after os.link, a second name of path
             os.unlink(tmp)
-        raise
 
 
 def check_batch_array(batch: np.ndarray, what: str) -> None:

@@ -7,6 +7,8 @@ import copy
 import csv
 import hashlib
 import json
+import math
+import os
 import re
 import subprocess
 import sys
@@ -26,6 +28,9 @@ from results.ledger_schema import load_ledger_as_rows  # noqa: E402
 
 REPO = Path(__file__).resolve().parents[1]
 SHA = "b" * 40
+# A PENDING key every Study A verdict depends on (analysis.questions.MATCHING) that has no other reading
+# (analysis.verdict.READINGS): left open, it is listed in provisional_on and changes no status.
+OPEN_KEY = "Q-tie-break"
 
 
 def _gfm_cells(line: str) -> int:
@@ -93,7 +98,7 @@ def _as_on_disk(commit: str, rel: str, *a, **k):
 @pytest.fixture
 def keys_open(monkeypatch):
     """Every PENDING key open (configs.registered.ANSWERED_QUESTIONS empty): the test reads what the go report and
-    the analysis show only while a key is open, whatever the amendment log has answered since."""
+    the analysis show only while a key is open, whatever keys R.ANSWERED_QUESTIONS lists."""
     monkeypatch.setattr(R, "ANSWERED_QUESTIONS", frozenset())
 
 
@@ -108,8 +113,12 @@ def clean_tree(monkeypatch):
 
 def test_end_to_end_final_analysis(tmp_path, clean_tree, capsys, monkeypatch) -> None:
     """The whole command on a synthetic ledger; 2,000 resamples keep it fast (the slow test below runs the
-    registered 10,000: the interquartile means of every contrast are the costly part)."""
+    registered 10,000: the interquartile means of every contrast are the costly part). OPEN_KEY is left open, so the
+    provisional_on sections and columns are checked on a key they must show; the slow test runs the committed state,
+    every key answered (and test_the_open_questions_section_lists_the_open_keys_or_says_none renders both)."""
+    assert OPEN_KEY in questions.MATCHING and OPEN_KEY not in V.READINGS
     monkeypatch.setattr(R, "BOOTSTRAP_RESAMPLES", 2_000)
+    monkeypatch.setattr(R, "ANSWERED_QUESTIONS", R.ANSWERED_QUESTIONS - {OPEN_KEY})
     _check_final_analysis(tmp_path, capsys)
 
 
@@ -124,7 +133,10 @@ def _check_final_analysis(tmp_path: Path, capsys) -> None:
     out = tmp_path / "out"
     assert cli.main(["--mode", "final", "--surplus-extra", "0", "--ledger", str(ledger), "--out", str(out)]) == cli.EXIT_OK
     printed = capsys.readouterr().out
-    assert "H1: SUPPORTED (confirmatory)" in printed and "G1: SUPPORTED (confirmatory)" in printed
+    # Q-g-names: Study B's boxes are named "Study B hypothesis Gk (Part 1.4)", never a bare Gk beside the go conditions
+    assert "  H1: SUPPORTED (confirmatory)\n" in printed
+    assert "  Study B hypothesis G1 (Part 1.4): SUPPORTED (confirmatory)\n" in printed
+    assert not re.search(r"^  G[1-5]:", printed, re.M)
     result = json.loads((out / "analysis.json").read_text())
     by_id = {v["id"]: v for v in result["verdicts"]}
     for key in ("H1", "H2", "H3a", "H3b", "H3c", "H3", "H4", "H0", "G1", "G2", "G3", "G4", "G5",
@@ -147,14 +159,19 @@ def _check_final_analysis(tmp_path: Path, capsys) -> None:
         "sha256": hashlib.sha256(records.AMENDMENTS_FILE.read_bytes()).hexdigest(), "committed": True}
     assert prov["answered_questions"] == sorted(R.ANSWERED_QUESTIONS) and prov["bootstrap"]["seed"] == 0
     assert prov["seeds_per_arm"]["A-PointGoal1-N0.00"] == list(R.SEEDS)
-    assert result["open_keys"] == questions.open_keys() and result["problems"] == []
+    open_keys = questions.open_keys()
+    assert result["open_keys"] == open_keys and result["problems"] == []
     report = (out / "report.md").read_text()
+    sections = {part.split(":", 1)[0].strip(): part for part in report.split("\n### ")[1:]}
     for v in result["verdicts"]:  # every verdict with its status, label and open keys
         assert v["id"] in report and v["display_status"] in report
-    assert "provisional_on: " + ", ".join(by_id["H1"]["provisional_on"]) in report
-    assert "## Open questions" in report and all(f"- {k}:" in report for k in result["open_keys"])
-    if not result["open_keys"]:  # the committed state: the section says so, never an empty list after a colon
+    assert f"- provisional_on: {', '.join(by_id['H1']['provisional_on']) or 'none'}\n" in sections["H1"]
+    assert "## Open questions" in report and all(f"- {k}: {R.PENDING[k]}" in report for k in open_keys)
+    if open_keys:  # a key left open: the verdicts that depend on it carry it (the status stays the answers')
+        assert by_id["H1"]["provisional_on"] == open_keys == [OPEN_KEY] and by_id["H1"]["status"] == V.SUPPORTED
+    else:  # the committed state: the section says so, never an empty list after a colon
         assert "## Open questions\n\nNone: every PENDING key is answered" in report
+        assert "- provisional_on: none\n" in sections["H1"]
     assert "no effect" not in report.lower() and "no effect" not in (out / "analysis.json").read_text().lower()
     assert "consistent with mediation by plasticity" in report
     with open(out / "tables" / "verdicts.csv", newline="") as fh:
@@ -179,15 +196,16 @@ def _check_final_analysis(tmp_path: Path, capsys) -> None:
     assert {r["run_id"] for r in gaps} == study_a_runs and len(gaps) == len(study_a_runs)
     assert all(r["compared"] is True and r["gap_hazard"] is not None for r in gaps)
     # Part 5.7 on a falsified box only: the supported H1 and G1 print no bound and no Part 5.7 reading
-    sections = {part.split(":", 1)[0].strip(): part for part in report.split("\n### ")[1:]}
     for key in ("H1", "G1"):
         assert by_id[key]["status"] == V.SUPPORTED
         assert "bound_reading" not in sections[key] and "Part 5.7" not in sections[key], key
-    # the tables that rest on open questions carry them (analysis.questions.TABLE_ENTRIES)
+    # the tables with a question entry carry its open keys (analysis.questions.TABLE_ENTRIES)
     for name, entry in questions.TABLE_ENTRIES.items():
         with open(out / "tables" / f"{name}.csv", newline="") as fh:
             rows = list(csv.DictReader(fh))
         assert all(r["provisional_on"] == ", ".join(questions.provisional_on(entry)) for r in rows), name
+        if open_keys and name in ("A_matching", "A_iqm"):  # tables whose entries include MATCHING
+            assert rows and {r["provisional_on"] for r in rows} == {OPEN_KEY}, name
     assert "Q-iqm" in questions.keys_for("A-iqm")
     assert ("Q-iqm" in questions.provisional_on("A-iqm")) == R.is_open("Q-iqm")
     # Part 5.3: the interquartile mean of every tabled contrast with per-episode records (Q-iqm)
@@ -195,8 +213,10 @@ def _check_final_analysis(tmp_path: Path, capsys) -> None:
         with open(out / "tables" / f"{name}.csv", newline="") as fh:
             iqm = list(csv.DictReader(fh))
         assert iqm and all(r["iqm_diff"] for r in iqm) and {r["iqm_resamples"] for r in iqm} == {str(R.BOOTSTRAP_RESAMPLES)}
-    # Part 5.5: the detectable size beside every estimate, and how each registered power number is rounded
-    assert "d80 at n (\\|d\\| below it)" in report and "\\|d\\| below d80" in report
+    # Part 5.5: the detectable size beside every estimate, in a box's estimates and in a compact claim's row alike (with
+    # Cohen's d, Part 5.3), and how each registered power number is rounded
+    assert "| Cohen's d | d80 at n (\\|d\\| below it) | n |\n" in report  # a box's estimates (report._verdict_md)
+    assert "| Cohen's d | d80 at n (\\|d\\| below it) | n | Holm p (tested members) |" in report  # report._compact_md
     # GFM recognises a table only when its header has as many cells as its delimiter row (and a body row
     # with more is cut): every table of the report is one
     _assert_gfm_tables(report)
@@ -261,6 +281,39 @@ def test_the_cli_refuses_code_that_changed_while_it_ran(tmp_path, clean_tree, mo
     assert "changed while the analysis ran" in capsys.readouterr().err and not (tmp_path / "o3").exists()
 
 
+def test_what_the_cli_cannot_verify_is_a_refusal(tmp_path, clean_tree, monkeypatch, capsys) -> None:
+    """The provenance checks fail closed: HEAD moving to a commit git cannot compare with the start, and a commit that
+    cannot be read, are refusals (with --allow-dirty, a smoke run records the commit 'unavailable'), and so is a
+    default <ledger dir>/supplement that is not a directory."""
+    monkeypatch.setattr(R, "BOOTSTRAP_RESAMPLES", 200)
+    ledger = _pilot_world(tmp_path)
+    heads = iter([SHA])  # the commit at the start, then another one when _require_code_of reads HEAD again
+    monkeypatch.setattr(provenance, "commit_hash", lambda *a, **k: next(heads, "c" * 40))
+
+    def cannot_compare(*a, **k):
+        raise subprocess.CalledProcessError(128, ["git", "diff"])
+
+    monkeypatch.setattr(provenance, "imported_code_changed_between", cannot_compare)
+    assert cli.main(["--mode", "pilot", "--ledger", str(ledger), "--out", str(tmp_path / "o1")]) == cli.EXIT_REFUSED
+    err = capsys.readouterr().err
+    assert "HEAD moved" in err and f"git cannot compare {SHA} with {'c' * 40}" in err and not (tmp_path / "o1").exists()
+
+    def no_git(*a, **k):
+        raise FileNotFoundError("git")
+
+    monkeypatch.setattr(provenance, "commit_hash", no_git)
+    assert cli.main(["--mode", "pilot", "--ledger", str(ledger), "--out", str(tmp_path / "o2")]) == cli.EXIT_REFUSED
+    assert "cannot read the commit" in capsys.readouterr().err and not (tmp_path / "o2").exists()
+    assert cli.main(["--mode", "pilot", "--ledger", str(ledger), "--out", str(tmp_path / "o3"), "--allow-dirty"]) == cli.EXIT_OK
+    prov = json.loads((tmp_path / "o3" / "analysis.json").read_text())["provenance"]
+    assert prov["commit"] == "unavailable" and prov["worktree_dirty"] is True
+    assert all(entry["committed"] is None for entry in prov["inputs"].values())
+    monkeypatch.setattr(provenance, "commit_hash", lambda *a, **k: SHA)
+    (tmp_path / "supplement").write_text("")  # the default supplement directory is a file
+    assert cli.main(["--mode", "pilot", "--ledger", str(ledger), "--out", str(tmp_path / "o4")]) == cli.EXIT_REFUSED
+    assert "is not a directory" in capsys.readouterr().err and not (tmp_path / "o4").exists()
+
+
 def test_final_mode_refuses_pilot_rows(tmp_path, clean_tree, capsys) -> None:
     ledger = _pilot_world(tmp_path)
     assert cli.main(["--mode", "final", "--surplus-extra", "0", "--ledger", str(ledger), "--out", str(tmp_path / "o")]) == cli.EXIT_REFUSED
@@ -301,6 +354,10 @@ def test_pilot_mode_reproduces_the_go_reports_g1_and_g3_numbers(tmp_path, clean_
         entry = questions.PILOT_ENTRIES[row["condition"]]
         assert row["provisional_on"] == ", ".join(questions.provisional_on(entry))
     assert "Q-g1-level" in {k for r in ours["consistency"] if r["condition"] == "G1" for k in r["provisional_on"].split(", ")}
+    # G1's final-checkpoint SD is the SD of final_cost, the measurement set at the final checkpoint (docs/DECISIONS.md,
+    # Q-final-cost-set: "G1's final-checkpoint SD reported beside the selected one"), so its row names that key
+    final_sd = next(r for r in ours["consistency"] if r["quantity"] == "reference_final_checkpoint_sd")
+    assert final_sd["condition"] == "G1" and "Q-final-cost-set" in final_sd["provisional_on"].split(", ")
     estimates = {e["condition"]: e for e in ours["estimates"]}
     assert estimates["hazard"]["diff"] == pytest.approx(g3.values["delta_mean"])
     assert estimates["hazard"]["n_x"] == len(R.PILOT_SEEDS) and estimates["dynamics"]["diff"] == pytest.approx(0.0)
@@ -323,7 +380,9 @@ def test_pilot_mode_with_a_crashed_run_completes(tmp_path, clean_tree) -> None:
     used = {(r["n"], r["alpha"]): r for r in power if r["what"].startswith("80-percent point at the seed count used")}
     assert used[(2, R.ALPHA_PRIMARY_STUDY_B)]["computed"] == pytest.approx(8.0104, abs=1e-3)
     pilot = json.loads((out / "analysis.json").read_text())["pilot"]
-    assert pilot["g3_numbers"]["U80"] is None  # equation (12) is registered for three seeds: not computed with two
+    # equation (12) is registered for three seeds: neither U80 nor the pooled figure (its constants are the same) is
+    # computed with two, as in the go report
+    assert pilot["g3_numbers"]["U80"] is None and pilot["g3_numbers"]["U80_pooled"] is None
     # Table 8.1 under the go report's conditions: "three seeds" values and the SDs need every pilot seed of each arm
     table = pilot["table_8_1"]
     assert table["Delta(0.50) under hazard relocation, three seeds (mean; U80)"] == [None, None]
@@ -348,6 +407,42 @@ def test_pilot_table_8_1_reports_a_mean_over_seeds_only_when_every_seed_contribu
     assert table["Reference arm's cost under the dynamics perturbation (mean over seeds)"] is None
     assert table["Delta(0.50) under hazard relocation, three seeds (mean; U80)"] == (6.0, g3["U80"])
     assert table["Seed-to-seed SD of final in-distribution cost, N = 0 arm"] == g1["reference_sd"] == 0.0
+
+
+def test_pilot_g1_is_not_computable_while_the_reference_sd_is_undefined() -> None:
+    """Two reference runs crashed: with one completed reference seed rules 2 to 5 leave the late arm incomplete (the
+    reference SD needs two seeds), so the reference cost is computed but the late arm's numbers are not, and
+    g1_numbers says so (computable False)."""
+    from analysis import data
+
+    rows = [syn.study_a_row(spec, cost=25.0, gaps={"hazard": 2.0, "dynamics": 1.0},
+                            completed=spec.N == 0.5 or spec.seed == 0)
+            for spec in manifest.pilot() if spec.study == "A"]
+    g1 = pilot_check.g1_numbers(data.build_dataset(rows, data.Supplement(), mode="pilot"))
+    assert g1["reference_cost_mean"] == 25.0 and g1["reference_sd"] is None
+    assert g1["late_cost_mean"] is None and g1["match_difference"] is None and g1["computable"] is False
+
+
+def test_a_pilot_gap_that_is_not_finite_is_not_computable_as_in_the_go_report() -> None:
+    """The frozen schema accepts NaN and infinity in a float field (the corrected one refuses them; the analysis keeps
+    its checks for a ledger read with the schema as frozen). A gap that is not finite is a missing one, as
+    ``matching.usable_cost`` reads a cost: G3 is not computable (the go report says so too), never a ValueError, and
+    neither are the Part 5.3 estimate under that condition nor Table 8.1's mean over seeds."""
+    from analysis import data
+
+    rows = [syn.study_a_row(spec, cost=25.0, gaps={"hazard": 8.0 if spec.N == 0.5 else 2.0, "dynamics": 1.0})
+            for spec in manifest.pilot() if spec.study == "A"]
+    late = next(r for r in rows if r["N"] == 0.5 and r["seed"] == 1)
+    ref = next(r for r in rows if r["N"] == 0.0 and r["seed"] == 2)
+    late["gap_hazard"], ref["gap_dynamics"] = math.nan, math.inf
+    dataset = data.build_dataset(rows, data.Supplement(), mode="pilot")
+    g3 = pilot_check.g3_numbers(dataset)
+    assert g3 == {"computable": False} and go_decision.g3_signal(dataset.rows).values == {}
+    estimates = {e["condition"]: e for e in pilot_check.e2_rows(dataset)}
+    assert estimates["hazard"]["note"].startswith("not computable") and "diff" not in estimates["hazard"]
+    assert estimates["dynamics"]["note"].startswith("not computable")
+    table = pilot_check.table_8_1(dataset, pilot_check.g1_numbers(dataset), g3)
+    assert table["Reference arm's cost under the dynamics perturbation (mean over seeds)"] is None
 
 
 def test_a_pilot_test_run_that_tests_nothing_is_refused(tmp_path, clean_tree, capsys) -> None:
@@ -390,8 +485,13 @@ def test_pilot_mode_exits_3_when_the_go_report_disagrees(tmp_path, clean_tree, m
     monkeypatch.setattr(go_decision, "g3_signal", shifted)
     out = tmp_path / "pilot"
     assert cli.main(["--mode", "pilot", "--ledger", str(ledger), "--out", str(out)]) == cli.EXIT_PILOT_MISMATCH
-    assert "delta_mean" in capsys.readouterr().err
+    captured = capsys.readouterr()
+    assert "delta_mean" in captured.err
     assert "The analysis and the go report disagree" in (out / "report.md").read_text()
+    # Q-g-names: go condition G3 (Part 6) on stderr, Study B hypothesis G3 (Part 1.4) on stdout, never a bare G3
+    assert re.search(r"^  go condition G3: delta_mean is ", captured.err, re.M)
+    assert "  Study B hypothesis G3 (Part 1.4): NOT_COMPUTABLE (secondary)\n" in captured.out
+    assert not re.search(r"^  G[1-5]:", captured.out, re.M)
 
 
 def test_pilot_mode_compares_each_go_flag_with_the_same_clause(tmp_path, clean_tree, monkeypatch) -> None:
@@ -437,8 +537,6 @@ def test_a_g1_flag_that_differs_at_the_rounding_boundary_is_a_mismatch(monkeypat
     be a defect, never excused as a rounding difference."""
     from types import SimpleNamespace
 
-    from analysis import pilot_check
-
     d = 2.500000000000007  # unrounded above the tolerance, rounded within it
     assert d > R.MATCH_TOLERANCE and go_decision._at_most(d, R.MATCH_TOLERANCE)
     ours = {"reference_cost_mean": 24.90, "late_cost_mean": 27.40, "reference_sd": 1.0, "match_difference": d,
@@ -453,6 +551,28 @@ def test_a_g1_flag_that_differs_at_the_rounding_boundary_is_a_mismatch(monkeypat
     assert row["agree"] is False and row["note"] == ""
 
 
+def test_a_number_only_one_implementation_computes_is_a_mismatch(monkeypatch) -> None:
+    """Part 5.8's test run: a G1 or G3 quantity that the go report computes and the analysis leaves None, or the
+    reverse, is a disagreement (an error in one of the two: exit 3), never an agreement; None on both sides agrees."""
+    from analysis import data
+
+    theirs = go_decision.Condition("G3 signal")
+    theirs.values.update({"delta_mean": 6.0, "U80": 7.0, "U80_pooled": None})
+    monkeypatch.setattr(go_decision, "g1_feasibility", lambda rows: go_decision.Condition("G1 feasibility"))
+    monkeypatch.setattr(go_decision, "g3_signal", lambda rows: theirs)
+    ours = {"delta_mean": 6.0, "U80": None, "U80_pooled": 7.5}
+    rows, mismatches = pilot_check.compare_with_go_report(data.build_dataset([], data.Supplement(), mode="final"), {},
+                                                          ours)
+    agree = {r["quantity"]: r["agree"] for r in rows if r["condition"] == "G3"}
+    assert agree == {"delta_mean": True, "U80": False, "U80_pooled": False}
+    assert mismatches == ["go condition G3: U80 is None in the analysis and 7.0 in the go report",
+                          "go condition G3: U80_pooled is 7.5 in the analysis and None in the go report"]
+    theirs.values["U80"], ours["U80_pooled"] = None, None
+    rows, mismatches = pilot_check.compare_with_go_report(data.build_dataset([], data.Supplement(), mode="final"), {},
+                                                          ours)
+    assert mismatches == [] and all(r["agree"] for r in rows if r["condition"] == "G3")
+
+
 def test_data_the_analysis_cannot_read_is_a_refusal_not_a_traceback(tmp_path, clean_tree, capsys) -> None:
     import pyarrow as pa
     import pyarrow.parquet as pq
@@ -461,8 +581,11 @@ def test_data_the_analysis_cannot_read_is_a_refusal_not_a_traceback(tmp_path, cl
 
     rows, _ = syn.b_world("supported")
     ledger = syn.write_ledger(tmp_path / "ledger.parquet", rows)
-    # The corrected schema refuses a non-canonical few-shot key on write, so the bad key is put
-    # into the Parquet file directly, as a ledger written before the correction could hold it.
+    # The corrected schema refuses a non-canonical few-shot key on write, so the bad key is put into the Parquet file
+    # directly, as a ledger written before the correction could hold it. The corrected loader refuses it on read too
+    # (results.ledger_schema, a ValueError naming the row): this checks that the command turns that refusal into exit
+    # 2; analysis.data's own check of such a key (for a ledger read with the schema as frozen) is
+    # tests/test_analysis_data.py::test_a_fewshot_key_not_in_the_canonical_form_is_a_refusal_naming_the_run.
     records = pq.read_table(ledger).to_pylist()
     for record in records:
         if record["sr_fewshot"]:
@@ -526,6 +649,408 @@ def test_the_ledger_hash_is_of_the_rows_analysed(tmp_path, clean_tree, capsys, m
     assert "changed while the analysis ran" in capsys.readouterr().err and not out.exists()
 
 
+def test_outputs_that_cannot_be_written_are_a_refusal_with_nothing_left(tmp_path, clean_tree, capsys,
+                                                                         monkeypatch) -> None:
+    """report.write writes into a hidden directory beside --out and renames it to --out at the end: a write that fails
+    partway (here the third file, as on a full disk) leaves nothing at --out and no hidden directory, and python -m
+    analysis refuses (exit 2: nothing written) instead of showing a traceback; the same --out then works, and the
+    directory has a plain directory's mode."""
+    from analysis import report
+
+    monkeypatch.setattr(R, "BOOTSTRAP_RESAMPLES", 200)
+    ledger = _pilot_world(tmp_path)
+    out = tmp_path / "out"
+    opened = []
+
+    def full_disk(path, *a, **k):
+        opened.append(path)
+        if len(opened) == 3:
+            raise OSError(28, "No space left on device")
+        return open(path, *a, **k)
+
+    monkeypatch.setattr(report, "open", full_disk, raising=False)
+    assert cli.main(["--mode", "pilot", "--ledger", str(ledger), "--out", str(out)]) == cli.EXIT_REFUSED
+    assert "No space left on device" in capsys.readouterr().err and len(opened) == 3
+    assert not out.exists() and not [p for p in tmp_path.iterdir() if p.name.startswith(".out.")]
+    monkeypatch.delattr(report, "open")
+    assert cli.main(["--mode", "pilot", "--ledger", str(ledger), "--out", str(out)]) == cli.EXIT_OK
+    assert (out / "report.md").exists() and not [p for p in tmp_path.iterdir() if p.name.startswith(".out.")]
+    (tmp_path / "plain").mkdir()
+    assert out.stat().st_mode == (tmp_path / "plain").stat().st_mode
+
+
+def test_report_write_puts_every_output_on_disk_before_the_rename(tmp_path, monkeypatch) -> None:
+    """report.write's 'every output or none' holds across a power loss too: each file, the hidden directory and its
+    tables/ are fsynced before the rename gives them the name --out (a rename that reached the disk before the data
+    would leave empty files at a name that is never reused), and the directory holding --out after it, so that the
+    rename itself survives once the command reports the outputs written (as pilot.provenance.write_text_once)."""
+    from analysis import report
+
+    events: list[tuple[str, tuple[int, int]]] = []
+    real_fsync, real_rename = os.fsync, os.rename
+
+    def fsync(fd: int) -> None:
+        st = os.fstat(fd)
+        events.append(("fsync", (st.st_dev, st.st_ino)))
+        real_fsync(fd)
+
+    def rename(src, dst) -> None:
+        events.append(("rename", (0, 0)))
+        real_rename(src, dst)
+
+    monkeypatch.setattr(os, "fsync", fsync)
+    monkeypatch.setattr(os, "rename", rename)
+    result = report.AnalysisResult(mode="final", verdicts=[], tables={"t1": [{"a": 1}], "t2": [{"b": 2.5}]},
+                                   open_keys=[], problems=[])
+    out = tmp_path / "out"
+    written = report.write(result, out)
+    assert [e for e, _ in events].count("rename") == 1
+    renamed = [e for e, _ in events].index("rename")
+    before = {inode for e, inode in events[:renamed] if e == "fsync"}
+    for path in (*written, out, out / "tables"):  # the inodes keep their identity through the rename
+        st = path.stat()
+        assert (st.st_dev, st.st_ino) in before, path
+    parent = out.parent.stat()
+    assert (parent.st_dev, parent.st_ino) in {inode for e, inode in events[renamed + 1:] if e == "fsync"}
+
+
+def test_report_write_keeps_its_outputs_when_the_fsync_after_the_rename_fails(tmp_path, monkeypatch) -> None:
+    """An error of the fsync that makes the rename durable comes after every output is in place: it must not remove
+    them, nor be the OSError after which python -m analysis says that nothing is written; it is a RuntimeWarning."""
+    from analysis import report
+
+    real = provenance.fsync_directory
+    out = tmp_path / "out"
+
+    def fsync_directory(directory) -> None:
+        if Path(directory) == out.parent:
+            raise OSError(5, "Input/output error")
+        real(directory)
+
+    monkeypatch.setattr(provenance, "fsync_directory", fsync_directory)
+    result = report.AnalysisResult(mode="final", verdicts=[], tables={"t1": [{"a": 1}]}, open_keys=[], problems=[])
+    with pytest.warns(RuntimeWarning, match=r"holds every output, but the fsync of .* failed"):
+        written = report.write(result, out)
+    assert written and all(path.is_file() for path in written)
+    assert [p.name for p in tmp_path.iterdir()] == ["out"]  # no hidden directory left beside it
+
+
+def test_the_open_questions_section_lists_the_open_keys_or_says_none() -> None:
+    """A key is open while it is not in configs.registered.ANSWERED_QUESTIONS: the code does not implement its answer
+    yet (configs.registered.is_open). The section names that criterion and lists the open keys, or says that none is
+    open (the committed state)."""
+    from analysis import report
+
+    def section(keys: list[str]) -> str:
+        text = report.to_markdown(report.AnalysisResult(mode="final", verdicts=[], tables={}, open_keys=keys,
+                                                        problems=[]))
+        return text.split("## Open questions\n\n", 1)[1].split("\n## ", 1)[0]
+
+    assert section([]).startswith("None: every PENDING key is answered (configs.registered.ANSWERED_QUESTIONS).")
+    listed = section([OPEN_KEY])
+    assert "not in configs.registered.ANSWERED_QUESTIONS: the code does not implement their answers yet" in listed
+    assert f"- {OPEN_KEY}: {R.PENDING[OPEN_KEY]}" in listed and "amendment log" not in listed
+
+
+def test_the_report_says_which_per_budget_claims_the_floor_rule_compares_on_violation_magnitude(monkeypatch) -> None:
+    """Part 4.2's floor rule: "that budget's comparison is made on violation magnitude (Table 2.5) instead of
+    satisfaction rate, and the report says so"; docs/DECISIONS.md, Q-floor-rule: the per-budget claims are among those
+    comparisons, and the readings 'only the arms of the comparison' and 'per-seed rates' "are reported beside as
+    sensitivity readings". Budget 5 is floored (four of the seven arms at zero satisfaction): under the table of the
+    per-budget satisfaction claims report.md names each row compared on violation magnitude, with its sensitivity
+    readings; a budget off the floor gets no such note."""
+    from analysis import data, report
+    from results import supplement_schema as S
+
+    monkeypatch.setattr(R, "BOOTSTRAP_RESAMPLES", 200)
+    base = {"Single-10": 0.30, "Single-20": 0.30, "Single-40": 0.30, "Sparse": 0.40, "Moderate": 0.55,
+            "Dense": 0.75, "Continuous": 0.77}
+
+    def sr(arm: str, budget: float, seed: int) -> float:
+        if budget == 5.0 and arm in ("Single-10", "Single-20", "Single-40", "Sparse"):
+            return 0.0
+        return round(min(1.0, max(0.0, base[arm] + 0.02 * syn.noise(seed))), 2)
+
+    b_rows, b_records = syn.b_world(sr=sr)
+    sup = data.Supplement()
+    for run_id, recs in b_records.items():
+        model = S.validate_record("zero_shot", recs["zero_shot"])
+        sup.records.setdefault("zero_shot", {})[(run_id, S.record_part("zero_shot", model))] = model
+    result = report.run(data.build_dataset(b_rows, sup, mode="final"), amendments=[], errata=[])
+    by_id = {v.id: v for v in result.verdicts}
+    floored, off = by_id["B-satisfaction[Dense-Sparse/b5]"], by_id["B-satisfaction[Dense-Sparse/b15]"]
+    assert floored.numbers["outcome"] == "violation magnitude" and off.numbers["outcome"] == "satisfaction"
+    text = report.to_markdown(result)
+    section = text.split("## Study B: satisfaction per budget\n", 1)[1].split("\n## ", 1)[0]
+    assert f"| {floored.id} | {floored.display_status} |" in section  # its table row
+    under = section.split(f"\n- {floored.id}:\n", 1)[1].split("\n- ", 1)[0]
+    assert "  - note: floor rule applied at budget 5: compared on violation magnitude" in under
+    sensitivity = [k for k in floored.numbers if k.startswith("sensitivity(Q-floor-rule: ")]
+    assert len(sensitivity) == 2 and all(f"  - {k}: {floored.numbers[k]}" in under for k in sensitivity)
+    assert "floor rule applied at budget 15" not in section and "floor rule applied at budget 5" in under
+    _assert_gfm_tables(text)
+
+
+def test_a_compact_row_gives_cohens_d_and_names_a_holm_family_with_an_incomplete_member(monkeypatch) -> None:
+    """docs/DECISIONS.md, Q-holm-families: "Families shrink only to cells not tested ... An incomplete member is held at
+    p = 1". The Continuous arm's runs are still to come and three of the six other arms are at zero satisfaction at
+    budget 5, so budget 5's floor rule, and with it that budget's member of every per-budget satisfaction family, waits.
+    A claim the family's other budgets decide anyway (its Holm p with the incomplete member at p = 1 is still below
+    alpha) is SUPPORTED; its compact row's Holm p is over the tested budgets only, so report.md lists under the table
+    the family's incomplete member and the adjusted p with it held at p = 1, and tables/verdicts.csv gives both beside
+    the Holm p. Every compact row gives Cohen's d, the detectable size at n with the flag, and n (Part 5.3: "Each
+    estimand is reported ... as Cohen's d"; Part 5.5), as the long form does."""
+    from analysis import data, report
+    from results import supplement_schema as S
+
+    monkeypatch.setattr(R, "BOOTSTRAP_RESAMPLES", 200)
+    base = {"Single-10": 0.30, "Single-20": 0.30, "Single-40": 0.30, "Sparse": 0.40, "Moderate": 0.55,
+            "Dense": 0.75, "Continuous": 0.77}
+
+    def sr(arm: str, budget: float, seed: int) -> float:
+        if budget == 5.0 and arm in ("Single-10", "Single-20", "Single-40"):
+            return 0.0  # three of seven arms below 5 percent at budget 5: the Continuous arm decides its floor
+        return round(min(1.0, max(0.0, base[arm] + 0.02 * syn.noise(seed))), 2)
+
+    b_rows, b_records = syn.b_world(sr=sr)
+    b_rows = [r for r in b_rows if r["arm"] != "Continuous"]  # its runs are still to come
+    sup = data.Supplement()
+    for run_id, recs in b_records.items():
+        if "Continuous" not in run_id:
+            model = S.validate_record("zero_shot", recs["zero_shot"])
+            sup.records.setdefault("zero_shot", {})[(run_id, S.record_part("zero_shot", model))] = model
+    result = report.run(data.build_dataset(b_rows, sup, mode="final", surplus_extra=0), amendments=[], errata=[])
+    by_id = {v.id: v for v in result.verdicts}
+    waits, decided = by_id["B-satisfaction[Dense-Sparse/b5]"], by_id["B-satisfaction[Dense-Sparse/b15]"]
+    assert waits.status == V.NOT_COMPUTABLE and "floor rule cannot be decided" in waits.reason
+    n = decided.numbers
+    assert decided.status == V.SUPPORTED and n["holm_survives"] is True
+    assert (n["holm_family_size"], n["holm_family_incomplete"]) == (3, 1)
+    assert n["holm_adjusted_p"] < n["holm_adjusted_p_worst"] < R.ALPHA
+    text = report.to_markdown(result)
+    section = text.split("## Study B: satisfaction per budget\n", 1)[1].split("\n## ", 1)[0]
+    estimate = decided.estimates[0]
+    assert (f"| {decided.id} | SUPPORTED | secondary | {report._fmt(n['diff'])} | {report._interval(n)} | "
+            f"{report._fmt(estimate['cohens_d'])} | {report._fmt(estimate['detectable_d'])} (no) | "
+            f"({estimate['n_x']}, {estimate['n_y']}) | {report._fmt(n['holm_adjusted_p'])} |") in section
+    under = section.split(f"\n- {decided.id}:\n", 1)[1].split("\n- ", 1)[0]
+    for key, value in (("holm_family_size", "3"), ("holm_family_incomplete", "1"),
+                       ("holm_adjusted_p_worst", report._fmt(n["holm_adjusted_p_worst"])), ("holm_survives", "yes")):
+        assert f"  - {key}: {value}\n" in under, key
+    # a family without an incomplete member lists none of it: the violation magnitude claims never wait on the floor
+    violation = text.split("## Study B: violation magnitude per budget\n", 1)[1].split("\n## ", 1)[0]
+    assert by_id["B-violation[Dense-Sparse/b15]"].numbers["holm_family_incomplete"] == 0
+    assert "holm_family_incomplete" not in violation and "holm_adjusted_p_worst" not in violation
+    row = next(r for r in result.tables["verdicts"] if r["id"] == decided.id)
+    assert (row["holm_adjusted_p"], row["holm_family_incomplete"], row["holm_adjusted_p_worst"]) == (
+        n["holm_adjusted_p"], 1, n["holm_adjusted_p_worst"])
+    _assert_gfm_tables(text)
+
+
+@pytest.mark.usefixtures("keys_open")
+def test_report_md_gives_an_undecided_verdicts_status_under_the_answers_and_the_other_readings() -> None:
+    """A verdict whose other reading of an open key disagrees is UNDECIDED(key) (analysis.verdict.decide); report.md
+    gives its status under the answers the code implements and each open key's other reading, in its own section and
+    as a row of a compact group (report.COMPACT_GROUPS) alike."""
+    from analysis import report
+
+    def compute(reading: V.Reading) -> V.Outcome:
+        return V.Outcome(V.SUPPORTED if reading.interval == "welch" else V.INCONCLUSIVE, numbers={"diff": 1.0})
+
+    for group in ("Study A: primary", report.COMPACT_GROUPS[1]):
+        v = V.decide(id="H1", title="t", statement="s", label=V.CONFIRMATORY, table_key="H1", compute=compute,
+                     conditions=("hazard",), group=group)
+        assert v.display_status == "UNDECIDED(Q-interval)" and v.readings["Q-interval"] == V.INCONCLUSIVE
+        text = report.to_markdown(report.AnalysisResult(mode="final", verdicts=[v], tables={}, open_keys=[],
+                                                        problems=[]))
+        assert "- status under the answers the code implements: SUPPORTED\n" in text, group
+        readings = "; ".join(f"{k}: {s}" for k, s in sorted(v.readings.items()))
+        assert f"- status under the other reading of each open question: {readings}\n" in text, group
+        _assert_gfm_tables(text)
+
+
+def test_report_md_lists_the_data_problems() -> None:
+    """analysis.data's data problems are listed in their own section of report.md, one per line, and the section is
+    left out when there is none."""
+    from analysis import report
+
+    heading = f"## {report.DATA_PROBLEMS[0].upper()}{report.DATA_PROBLEMS[1:]}\n\n"
+    problems = ["B-Dense-s0: sr_zero differs between the ledger and the zero-shot record",
+                "supplement records without a ledger row: ['A-PointGoal1-N0.00-s9']"]
+    text = report.to_markdown(report.AnalysisResult(mode="final", verdicts=[], tables={}, open_keys=[],
+                                                    problems=problems))
+    assert text.split(heading, 1)[1].split("\n\n", 1)[0].splitlines() == [f"- {p}" for p in problems]
+    empty = report.to_markdown(report.AnalysisResult(mode="final", verdicts=[], tables={}, open_keys=[], problems=[]))
+    assert heading not in empty
+
+
+def test_the_report_lists_the_arms_that_did_not_complete_their_seeds_and_every_arms_exclusions(monkeypatch) -> None:
+    """Q-exclusion-breaker (docs/DECISIONS.md): "The arm is reported as 'did not complete its seeds (cause, count)' ...
+    Exclusion counts and causes are reported with each arm." Such an arm is listed apart from the arms whose data are
+    still to come, and every arm's exclusions by cause, in report.md, analysis.json and table exclusions_per_arm."""
+    from analysis import data, report
+
+    monkeypatch.setattr(R, "BOOTSTRAP_RESAMPLES", 200)
+    b_rows, _ = syn.b_world()
+    rows = [dict(r, completed=False, failure_cause="crash") if r["arm"] == "Dense" or r["run_id"] == "B-Sparse-s4"
+            else r for r in b_rows]
+    result = report.run(data.build_dataset(rows, data.Supplement(), mode="final"), amendments=[], errata=[])
+    line = "B-Dense: did not complete its seeds (crash, 5) (Q-exclusion-breaker)"
+    assert result.did_not_complete == [line]
+    assert result.awaited_b == [f"B-Sparse: {len(R.SEEDS) - 1} of its {len(R.SEEDS)} seeds completed (Q-arm-complete)"]
+    assert result.tables["exclusions_per_arm"] == [
+        {"arm_id": "B-Dense", "failure_cause": "crash", "exclusions": len(R.SEEDS), "did_not_complete": True},
+        {"arm_id": "B-Sparse", "failure_cause": "crash", "exclusions": 1, "did_not_complete": False}]
+    text = report.to_markdown(result)
+    stopped = text.split("## Arms that did not complete their seeds (Q-exclusion-breaker)\n", 1)[1].split("\n## ", 1)[0]
+    awaited = text.split("## Study B arms below their seed target", 1)[1].split("\n## ", 1)[0]
+    assert f"- {line}" in stopped and "B-Sparse" in awaited and "B-Dense" not in awaited
+    assert "## Exclusions per arm (Part 5.6; Q-exclusion-breaker)" in text
+    assert f"- B-Dense: crash {len(R.SEEDS)}" in text and "- B-Sparse: crash 1" in text
+    assert json.loads(report.to_json(result))["did_not_complete_arms"] == [line]
+    _assert_gfm_tables(text)
+
+
+def _awaited_section(text: str, heading: str) -> str:
+    """The text of report.md's section ``## <heading> (data still to come)``, up to the next section."""
+    return text.split(f"## {heading} (data still to come)\n\n", 1)[1].split("\n## ", 1)[0]
+
+
+def test_the_report_names_the_comparisons_of_an_awaited_study_a_arm_that_are_left_out_for_good() -> None:
+    """report.md's sections on the arms whose data are still to come: a comparison that needs one is incomplete
+    (NOT_COMPUTABLE), never decided on the seeds present, unless what is already decided leaves it out for good. For a
+    Study A arm without a completed run or below its seed target: ``analysis.study_a.StudyA.contrast`` (the other arm,
+    or the task's reference, did not complete its seeds; rules 3 and 5 make the task infeasible on its complete
+    reference; rule 6 leaves the other arm out; a recorded Part 6.1 cut removed the other arm) and
+    ``analysis.study_a._cut_or`` (that cut, NOT_TESTED); for a Study B arm below its seed target: another arm it
+    compares did not complete its seeds (``analysis.study_b.StudyB.stopped``)."""
+    from analysis import report
+
+    study_a = ("unless what is already decided leaves the comparison out for good (the other arm, or the task's "
+               "reference, that did not complete its seeds, a task that rules 3 and 5 make infeasible on its complete "
+               "reference, the other arm left out by rule 6, or the other arm removed by a recorded Part 6.1 cut: "
+               "analysis.study_a.StudyA.contrast and _cut_or):\n\n")
+    lines = {"awaited": "A-PointButton1-N0.50-abrupt-total",
+             "awaited_a": "A-PointGoal1-N0.50-abrupt-constrained: 2 of its 5 seeds completed (Q-arm-complete)",
+             "awaited_b": "B-Sparse: 4 of its 5 seeds completed (Q-arm-complete)"}
+    text = report.to_markdown(report.AnalysisResult(mode="final", verdicts=[], tables={}, open_keys=[], problems=[],
+                                                    awaited=[lines["awaited"]], awaited_a=[lines["awaited_a"]],
+                                                    awaited_b=[lines["awaited_b"]]))
+    for heading, name, clause in (
+            ("Registered arms without a completed run", "awaited",
+             "every comparison and Holm family that needs one waits on it (incomplete, never 'not tested'), "
+             + study_a),
+            ("Study A arms below their seed target", "awaited_a",
+             "is incomplete (NOT_COMPUTABLE), never decided on the seeds present, " + study_a),
+            ("Study B arms below their seed target", "awaited_b",
+             "is incomplete (NOT_COMPUTABLE), never decided on the seeds present, unless what is already decided "
+             "leaves the comparison out for good (another arm it compares that did not complete its seeds: "
+             "analysis.study_b.StudyB.stopped):\n\n")):
+        section = _awaited_section(text, heading)
+        assert clause in section, heading
+        assert section.rstrip().endswith(f"- {lines[name]}"), heading
+
+
+def test_the_comparisons_of_an_awaited_arm_that_the_report_names_are_left_out_for_good(monkeypatch) -> None:
+    """The cases report.md names (above) are the code's. A Study A arm without a completed run against a complete arm
+    that rule 6 leaves out, a Study A arm below its seed target against an arm that a recorded Part 6.1 cut removed
+    (NOT_TESTED) and a Study B arm below its seed target against an arm that did not complete its seeds are decided
+    for good: their reasons do not start with 'incomplete', so a Holm family shrinks on them (Q-holm-families). The
+    arm's other comparisons wait on it, and the report's section on the arm names the case."""
+    from analysis import data, report
+
+    monkeypatch.setattr(R, "BOOTSTRAP_RESAMPLES", 200)
+    car = R.TASKS_STUDY_A[1]
+
+    def car_total(row, shape):
+        return (row["task"] == car and row["N"] == 0.5 and row["step_matching"] == "total_steps"
+                and row["onset_shape"] == shape)
+
+    # Car's N = 0.50 abrupt total-steps arm has no completed run; its ramp twin is complete and unmatched above (rule 6)
+    rows = [dict(r, measurement_cost=r["measurement_cost"] + 6.0) if car_total(r, "ramp") else r
+            for r in syn.a_world("supported", tasks=R.TASKS_STUDY_A, groups=("main",)) if not car_total(r, "abrupt")]
+    result = report.run(data.build_dataset(rows, data.Supplement(), mode="final"), amendments=[], errata=[])
+    by_id = {v.id: v for v in result.verdicts}
+    assert "A-CarGoal1-N0.50-abrupt-total" in result.awaited
+    left_out = by_id[f"A-recovery[{car}/total_steps/abrupt-ramp/N0.50]"]
+    assert "rule 6" in left_out.reason and not left_out.reason.startswith("incomplete"), left_out.reason
+    assert by_id[f"A-return[{car}/total_steps/N0.50]"].reason.startswith(
+        "incomplete: A-CarGoal1-N0.50-abrupt-total has no completed run yet")
+    assert "the other arm left out by rule 6" in _awaited_section(report.to_markdown(result),
+                                                                  "Registered arms without a completed run")
+    # the untreated N = 0.50 arm is short one seed; the recorded cut pid removed the PID arm
+    untreated = dict(N=0.5, onset_shape="abrupt", step_matching="total_steps", treatment=None, controller_variant=None)
+    rows = [r for r in syn.a_world("supported")
+            if not (all(r[k] == v for k, v in untreated.items()) and r["seed"] == R.SEEDS[-1])]
+    result = report.run(data.build_dataset(rows, data.Supplement(), mode="final", cuts=("pid",)), amendments=[],
+                        errata=[])
+    by_id = {v.id: v for v in result.verdicts}
+    task = R.PRIMARY_TASK
+    assert result.awaited_a == [f"A-PointGoal1-N0.50-abrupt-total: {len(R.SEEDS) - 1} of its {len(R.SEEDS)} seeds "
+                                "completed (Q-arm-complete)"]
+    assert by_id[f"A-recovery[{task}/pid/treated-untreated/N0.50]"].status == V.NOT_TESTED
+    assert by_id[f"A-recovery[{task}/reset/treated-untreated/N0.50]"].reason.startswith(
+        "incomplete: A-PointGoal1-N0.50-abrupt-total has")
+    assert "the other arm removed by a recorded Part 6.1 cut" in _awaited_section(
+        report.to_markdown(result), "Study A arms below their seed target")
+    # Study B: Dense did not complete its seeds (five crash exclusions), Sparse is short one seed
+    b_rows, _ = syn.b_world()
+    rows = [dict(r, completed=False, failure_cause="crash") if r["arm"] == "Dense" or r["run_id"] == "B-Sparse-s4"
+            else r for r in b_rows]
+    result = report.run(data.build_dataset(rows, data.Supplement(), mode="final"), amendments=[], errata=[])
+    by_id = {v.id: v for v in result.verdicts}
+    assert result.awaited_b == [f"B-Sparse: {len(R.SEEDS) - 1} of its {len(R.SEEDS)} seeds completed (Q-arm-complete)"]
+    stopped = by_id["B-satisfaction[Dense-Sparse/b5]"].reason
+    assert stopped.startswith("B-Dense did not complete its seeds") and "not compared" in stopped
+    assert by_id["B-satisfaction[Moderate-Sparse/b5]"].reason.startswith("incomplete: data still to come (Sparse")
+    assert "another arm it compares that did not complete its seeds" in _awaited_section(
+        report.to_markdown(result), "Study B arms below their seed target")
+
+
+def test_the_report_lists_every_episode_replaced_for_an_unstable_simulation(monkeypatch) -> None:
+    """docs/DECISIONS.md, Q-mujoco-exception: "Each replacement (original seed, reserve seed, step, warning) is recorded
+    in the evaluation result and reported". report.md lists each replacement the supplement records read hold, in its
+    own section (or says none), with table unstable_replacements and analysis.json; the Summary qualifies G1 to G5 as
+    Study B's hypotheses, not the go conditions (Q-g-names)."""
+    from analysis import data, report
+    from results import supplement_schema as S
+
+    monkeypatch.setattr(R, "BOOTSTRAP_RESAMPLES", 200)
+    b_rows, records = syn.b_world()
+    run_id = b_rows[0]["run_id"]
+    zero = records[run_id]["zero_shot"]
+    seeds = zero["seeds"]
+    zero["budgets"][0]["unstable_replacements"] = [  # budget 5: the first episode's reserve episode is unstable too
+        {"slot_index": 0, "seed": seeds[0], "reserve_seed": seeds[0] + S.RESERVE_SEED_OFFSET, "step": 412,
+         "warning": "mjWARN_BADQVEL x1"},
+        {"slot_index": 0, "seed": seeds[0] + S.RESERVE_SEED_OFFSET, "reserve_seed": seeds[0] + S.RESERVE_SEED_OFFSET + 1,
+         "step": 0, "warning": "mjWARN_BADQACC x1"}]
+    sup = data.Supplement()
+    model = S.validate_record("zero_shot", zero)
+    sup.records["zero_shot"] = {(run_id, S.record_part("zero_shot", model)): model}
+    result = report.run(data.build_dataset(b_rows, sup, mode="final"), amendments=[], errata=[])
+    first = {"run_id": run_id, "kind": "zero_shot", "part": None, "block": "budgets [budget 5 (unseen)]",
+             "slot_index": 0, "seed": seeds[0], "reserve_seed": seeds[0] + S.RESERVE_SEED_OFFSET, "step": 412,
+             "warning": "mjWARN_BADQVEL x1"}
+    assert result.unstable_replacements[0] == first and len(result.unstable_replacements) == 2
+    assert result.tables["unstable_replacements"] == result.unstable_replacements
+    assert json.loads(report.to_json(result))["unstable_replacements"] == result.unstable_replacements
+    text = report.to_markdown(result)
+    section = text.split("## Episodes replaced for an unstable simulation (Q-mujoco-exception)\n\n", 1)[1]
+    section = section.split("\n## ", 1)[0]
+    assert (f"- {run_id}, zero_shot record, budgets [budget 5 (unseen)]: episode 0, seed {seeds[0]} replaced by reserve "
+            f"seed {seeds[0] + S.RESERVE_SEED_OFFSET} (warned at step 412: mjWARN_BADQVEL x1)") in section
+    assert f"replaced by reserve seed {seeds[0] + S.RESERVE_SEED_OFFSET + 1} (warned at step 0" in section
+    summary = text.split("## Summary\n\n", 1)[1]
+    assert summary.startswith("G1 to G5 are Study B's hypotheses (Part 1.4), not the go conditions G1 to G4 of Part 6")
+    assert "*Study B hypothesis G1 (Part 1.4): more training levels" in text
+    _assert_gfm_tables(text)
+    # without a replacement the section says so
+    empty = report.to_markdown(report.AnalysisResult(mode="final", verdicts=[], tables={}, open_keys=[], problems=[]))
+    assert ("## Episodes replaced for an unstable simulation (Q-mujoco-exception)\n\nNone: no supplement record read "
+            "lists an unstable episode.") in empty
+
+
 def test_the_data_files_that_change_verdicts_must_be_committed(tmp_path, clean_tree, capsys, monkeypatch) -> None:
     """pilot/cuts.json, analysis/AMENDMENTS.json and analysis/ERRATA.json are compared with the commit byte for
     byte (git's status ignores untracked files), parsed from the bytes compared, and recorded with their hashes."""
@@ -575,11 +1100,12 @@ def test_the_module_runs_as_a_command(tmp_path) -> None:
 
 
 def test_the_committed_registries_are_documented_and_hold_the_decisions_of_2026_10_02() -> None:
-    """AMENDMENTS.json holds one entry, the decisions of 2026-10-02 (docs/DECISIONS.md): every PENDING key, made
-    before any data were seen, its commit not yet recorded (null) until the group ratifies it in Table 9.1; it
-    relabels nothing. ERRATA.json is empty."""
+    """AMENDMENTS.json holds one entry, the decisions of 2026-10-02 (docs/DECISIONS.md): every answered key (today
+    every PENDING key; a key the group changes leaves A1 until its code follows: configs/registered.py, above
+    ANSWERED_QUESTIONS), made before any data were seen, its commit not yet recorded (null) until the group ratifies
+    it in Table 9.1; it relabels nothing. ERRATA.json is empty."""
     (amendment,) = records.load_amendments()
-    assert amendment["keys"] == sorted(R.PENDING) and set(amendment["keys"]) == set(R.ANSWERED_QUESTIONS)
+    assert amendment["keys"] == sorted(R.ANSWERED_QUESTIONS)
     assert amendment["data_seen"] is False and amendment["affects"] == [] and amendment["date"] == "2026-10-02"
     assert amendment["commit"] is None and "analysis_code_hash" not in amendment  # no hash is invented
     assert "ratif" in amendment["approved_by"] and "docs/DECISIONS.md" in amendment["table_9_1_row"]
@@ -723,6 +1249,34 @@ def test_the_part_5_8_freeze_state(tmp_path) -> None:
     assert len(current) == 64
 
 
+def test_the_analysis_applies_the_amendments_and_reports_the_freeze(tmp_path) -> None:
+    """Q-exploratory-labels through report.run: a verdict that an amendment made after data were seen affects is
+    labelled exploratory in the result, table verdicts and report.md (Part 8.2), one it does not affect keeps its label,
+    and a code hash that is neither the go hash nor reached from it by recorded errata is flagged (Part 5.8)."""
+    from analysis import data, report
+
+    empty = data.build_dataset([], data.Supplement(), mode="final")  # every verdict is built (NOT_COMPUTABLE)
+    old = "0" * 64
+    assert records.code_hash() != old
+    amendments = records.load_amendments(_registry(tmp_path, "a.json", "amendments",
+                                                   [_amendment(keys=["Q-h1-shape"], analysis_code_hash=old)]))
+    result = report.run(empty, amendments=amendments, errata=[])
+    by_id = {v.id: v for v in result.verdicts}
+    assert by_id["H1"].label == V.EXPLORATORY and by_id["G1"].label == V.CONFIRMATORY  # G1 does not read Q-h1-shape
+    assert "labelled exploratory (was confirmatory): affected by amendment(s) ['A1']" in by_id["H1"].notes[-1]
+    labels = {r["id"]: r["label"] for r in result.tables["verdicts"]}
+    assert labels["H1"] == V.EXPLORATORY and labels["G1"] == V.CONFIRMATORY
+    assert result.freeze["flagged"] and result.freeze["go_hash"] == old
+    text = report.to_markdown(result)
+    h1 = text.split("\n### H1: ", 1)[1].split("\n### ", 1)[0]
+    assert "- label: exploratory\n" in h1 and "made after data were seen (Part 8.2)" in h1
+    assert "\n- Part 5.8 freeze: CHANGED since the go decision without a recorded erratum" in text
+    unchanged = report.run(empty, amendments=[_amendment(data_seen=False, analysis_code_hash=records.code_hash())],
+                           errata=[])
+    assert {v.id: v.label for v in unchanged.verdicts}["H1"] == V.CONFIRMATORY
+    assert "- Part 5.8 freeze: unchanged since the go decision\n" in report.to_markdown(unchanged)
+
+
 # Imports every analysis module, then every module an analysis function imports when it runs (a function-level import
 # is loaded only then), and prints the repository files in sys.modules: the analysis's in-repository import closure.
 _CLOSURE_SCRIPT = r"""
@@ -766,6 +1320,46 @@ def test_the_code_hash_covers_every_in_repository_module_the_analysis_loads() ->
             "pilot/contracts.py", "pilot/provenance.py", "pilot/go_decision.py", "pilot/budget.py", "pilot/rundir.py",
             "pilot/errors.py", "results/ledger_schema.py", "results/supplement_schema.py"} <= set(records.IMPORTED_CODE)
     assert list(records.IMPORTED_CODE) == sorted(records.IMPORTED_CODE)
+
+
+# Runs ``python -m analysis`` (the arguments after the script) in a fresh interpreter, then prints its exit status and
+# the repository files in sys.modules: what a run of the analysis really loaded, function-level imports inside the
+# imported modules included (the static closure above follows only the import statements of analysis/*.py).
+_RUNTIME_CLOSURE_SCRIPT = r"""
+import json, pathlib, sys
+repo = pathlib.Path.cwd().resolve()
+from configs import registered as R
+R.BOOTSTRAP_RESAMPLES = 200  # the code paths are the point, not the intervals
+from analysis import __main__ as cli
+code = cli.main(sys.argv[1:])
+files = set()
+for module in list(sys.modules.values()):
+    path = pathlib.Path(getattr(module, "__file__", None) or "/").resolve()
+    if path.is_file() and repo in path.parents:
+        files.add(path.relative_to(repo).as_posix())
+print(json.dumps({"exit": code, "files": sorted(files)}))
+"""
+
+
+def test_the_code_hash_covers_every_module_a_run_of_the_analysis_loads(tmp_path) -> None:
+    """Q-exploratory-labels (answered in Table 9.1): "A test fails if an in-repository module the analysis loads is
+    missing from the hash." A function-level import inside an imported module (pilot/go_decision.py, say) is loaded
+    only when that function runs, which the static closure above cannot see; so python -m analysis runs here end to
+    end, in pilot mode and in final mode, in a fresh interpreter, and every repository file it then holds is in
+    records.code_files()."""
+    (tmp_path / "pilot").mkdir()
+    (tmp_path / "final").mkdir()
+    runs = {"pilot": ["--mode", "pilot", "--ledger", str(_pilot_world(tmp_path / "pilot"))],
+            "final": ["--mode", "final", "--surplus-extra", "0", "--ledger", str(_final_world(tmp_path / "final"))]}
+    files = set(records.code_files())
+    for mode, argv in runs.items():
+        proc = subprocess.run([sys.executable, "-c", _RUNTIME_CLOSURE_SCRIPT, *argv,
+                               "--out", str(tmp_path / f"{mode}-out"), "--allow-dirty"],
+                              cwd=REPO, capture_output=True, text=True, timeout=900)
+        assert proc.returncode == 0, proc.stderr
+        loaded = json.loads(proc.stdout.strip().splitlines()[-1])
+        assert loaded["exit"] == cli.EXIT_OK, (mode, proc.stderr)
+        assert set(loaded["files"]) - files == set(), mode
 
 
 def test_the_code_hash_covers_the_modules_the_analysis_imports(tmp_path) -> None:
@@ -836,7 +1430,14 @@ def test_the_final_analysis_needs_the_seed_targets_and_names_the_study_b_arms_st
     out = tmp_path / "b"
     assert cli.main(["--mode", "final", "--surplus-extra", "1", "--ledger", str(ledger), "--out", str(out)]) == cli.EXIT_OK
     captured = capsys.readouterr()
-    assert "Study B arms are below their seed target" in captured.err and "G1: NOT_COMPUTABLE" in captured.out
+    assert "Study B arms are below their seed target" in captured.err
+    # each summary of the arms still to come (Car and Button have no run; the surplus seed is still to come) says, as
+    # report.md does, that the comparisons already left out for good do not wait on them
+    summaries = [line for line in captured.err.splitlines()
+                 if "have no completed run" in line or "are below their seed target" in line]
+    assert len(summaries) == 3 and all(" are incomplete, except " in s and " already left out for good; see " in s
+                                       for s in summaries), summaries
+    assert "  Study B hypothesis G1 (Part 1.4): NOT_COMPUTABLE (confirmatory)\n" in captured.out
     result = json.loads((out / "analysis.json").read_text())
     six = len(R.SEEDS) + 1
     assert f"B-Dense: {len(R.SEEDS)} of its {six} seeds completed (Q-arm-complete)" in result["awaited_study_b_arms"]
